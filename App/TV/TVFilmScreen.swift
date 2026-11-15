@@ -174,6 +174,9 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
     private var chapters: UIButton!
     private var nextEpisode: UIButton!
     private let spinner = UIActivityIndicatorView(style: .large)
+    /// A short note at the top of the screen for a few seconds (`showNote`).
+    private let note = UILabel()
+    private var noteWork: Task<Void, Never>?
 
     private enum Panel { case info, chapters }
     private var panel: UIView?
@@ -379,6 +382,10 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         let w = view.bounds.width, h = view.bounds.height
+        if note.superview != nil {
+            let size = note.sizeThatFits(CGSize(width: min(1200, w - 2 * Place.side) - 56, height: 400))
+            note.frame = CGRect(x: (w - size.width - 56) / 2, y: 70, width: size.width + 56, height: size.height + 32)
+        }
         controls.frame = view.bounds
         shade.frame = CGRect(x: 0, y: h - 520, width: w, height: 520)
         shadeLayer.frame = shade.bounds
@@ -416,6 +423,34 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
         name.text = card.title
         line.text = card.line
         line.isHidden = (card.line ?? "").isEmpty
+    }
+
+    /// [text] at the top of the screen for [seconds], once a day for each [once] (a hint about a setting, not news).
+    func showNote(_ text: String, for seconds: Double, once: String) {
+        let key = "film.note." + once
+        let last = UserDefaults.standard.double(forKey: key)
+        guard isViewLoaded, Date().timeIntervalSince1970 - last > 86_400 else { return }
+        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: key)
+        if note.superview == nil {
+            note.numberOfLines = 0
+            note.textAlignment = .center
+            note.font = UIFont.systemFont(ofSize: 29, weight: .semibold)
+            note.textColor = .white
+            note.backgroundColor = UIColor(white: 0, alpha: 0.72)
+            note.layer.cornerRadius = 22
+            note.layer.masksToBounds = true
+            note.alpha = 0
+            view.addSubview(note)
+        }
+        note.text = text
+        view.setNeedsLayout()
+        UIView.animate(withDuration: 0.3) { self.note.alpha = 1 }
+        noteWork?.cancel()
+        noteWork = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            guard let self, !Task.isCancelled else { return }
+            UIView.animate(withDuration: 0.4, animations: { self.note.alpha = 0 }, completion: { _ in self.note.removeFromSuperview() })
+        }
     }
 
     /// The film's picture behind the spinner until its first frame shows.
@@ -900,7 +935,37 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
             items.append(item)
         }
         if items.isEmpty { items.append(UIAction(title: "No Sound in This Film", attributes: .disabled) { _ in }) }
+        else { items.append(UIMenu(title: "", options: .displayInline, children: [timingMenu()])) }
         return items
+    }
+
+    // MARK: Sound timing
+
+    /// How much later than the picture the sound is heard, in milliseconds (negative: earlier), as the family set it
+    /// on this Apple TV for every film: a TV that takes a moment over each picture (its own picture processing), or a
+    /// sound system that takes one over the sound, puts lips and words apart, by the same amount in every film.
+    static var soundTiming: Int {
+        get { UserDefaults.standard.integer(forKey: "film.soundTiming") }
+        set { UserDefaults.standard.set(newValue, forKey: "film.soundTiming") }
+    }
+
+    /// "In Time", "80 ms Later", "40 ms Earlier".
+    private static func timingName(_ ms: Int) -> String {
+        ms == 0 ? "In Time" : ms > 0 ? "\(ms) ms Later" : "\(-ms) ms Earlier"
+    }
+
+    /// Sound Timing in the Audio menu: the sound earlier or later than the picture, in steps of 40 ms.
+    private func timingMenu() -> UIMenu {
+        let now = Self.soundTiming
+        let steps = Array(stride(from: -240, through: 240, by: 40))
+        let choices = steps.map { ms in
+            UIAction(title: ms == 0 ? "In Time" : ms > 0 ? "Sound \(ms) ms Later" : "Sound \(-ms) ms Earlier",
+                     state: ms == now ? .on : .off) { [weak self] _ in
+                Self.soundTiming = ms
+                self?.player?.soundTiming(Double(ms) / 1000)
+            }
+        }
+        return UIMenu(title: "Sound Timing", subtitle: Self.timingName(now), children: choices)
     }
 
     private func subtitleItems() -> [UIMenuElement] {

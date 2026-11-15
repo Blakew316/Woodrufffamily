@@ -260,6 +260,9 @@ public final class FilmPlayer: @unchecked Sendable {
     private let clock = AVSampleBufferRenderSynchronizer()
     /// The picture's clock: the host's (the screen's), started with the sound's and kept within a frame of it.
     private let pictureClock = AVSampleBufferRenderSynchronizer()
+    /// How far ahead of the sound the picture is shown (seconds; negative: behind), as the family set it (the Sound
+    /// menu's Sound Timing, `soundTiming`): a TV that takes a moment over each picture puts it behind the sound.
+    private var pictureLead = CMTime.zero
     /// Asked to start then, waiting for both decoders to have what they need (two seconds at most).
     private var startPending: Date?
     /// When the picture's clock was last held up against the sound's, and how far apart they've been lately.
@@ -628,7 +631,8 @@ public final class FilmPlayer: @unchecked Sendable {
             self.sharedNotes.newLayers += 1
             self.lock.unlock()
             if self.opened, self.placed, !self.closed, self.why == nil, !self.ended, let pipe = self.showing {
-                self.reset(pipe, to: self.clock.currentTime())
+                // (Where the picture's clock is: the sound's, and the lead the family set.)
+                self.reset(pipe, to: CMTimeAdd(self.clock.currentTime(), self.pictureLead))
                 self.fill(pipe)
             }
             self.judge()
@@ -648,6 +652,26 @@ public final class FilmPlayer: @unchecked Sendable {
             self.reset(pipe, to: self.clock.currentTime())
             self.fill(pipe)
             self.judge()
+        }
+    }
+
+    /// How much later than the picture the sound is heard ([seconds]; negative: earlier), for lips and words to meet
+    /// on a TV or a sound system that takes a moment over the picture or the sound (the Sound menu's Sound Timing). The
+    /// picture's clock is put that far ahead of the sound's at once, and kept there.
+    public func soundTiming(_ seconds: Double) {
+        queue.async {
+            let lead = CMTime(seconds: max(-1, min(1, seconds.isFinite ? seconds : 0)), preferredTimescale: 1000)
+            guard CMTimeCompare(lead, self.pictureLead) != 0 else { return }
+            self.pictureLead = lead
+            let host = CMClockGetHostTimeClock()
+            if CMTimebaseGetRate(self.clock.timebase) > 0, self.startPending == nil {
+                let at = CMTimeAdd(CMClockGetTime(host), CMTime(value: 1, timescale: 50))
+                self.pictureClock.setRate(1, time: CMTimeAdd(CMSyncConvertTime(at, from: host, to: self.clock.timebase), lead), atHostTime: at)
+            } else {
+                self.pictureClock.setRate(0, time: CMTimeAdd(self.clock.currentTime(), lead))
+            }
+            self.stepCheckedAt = Date()
+            self.pictureOffAverage = 0
         }
     }
 
@@ -1122,10 +1146,10 @@ public final class FilmPlayer: @unchecked Sendable {
         startPending = nil
         if let time {
             clock.setRate(0, time: time)
-            pictureClock.setRate(0, time: time)
+            pictureClock.setRate(0, time: CMTimeAdd(time, pictureLead))
         } else {
             clock.rate = 0
-            pictureClock.setRate(0, time: clock.currentTime())
+            pictureClock.setRate(0, time: CMTimeAdd(clock.currentTime(), pictureLead))
         }
     }
 
@@ -1152,7 +1176,7 @@ public final class FilmPlayer: @unchecked Sendable {
         let at = CMTimeAdd(CMClockGetTime(host), CMTime(value: 1, timescale: 20))
         let from = clock.currentTime()
         clock.setRate(1, time: from, atHostTime: at)
-        pictureClock.setRate(1, time: from, atHostTime: at)
+        pictureClock.setRate(1, time: CMTimeAdd(from, pictureLead), atHostTime: at)
         stepCheckedAt = Date()
         pictureOffAverage = 0
     }
@@ -1166,8 +1190,8 @@ public final class FilmPlayer: @unchecked Sendable {
         stepCheckedAt = Date()
         let host = CMClockGetHostTimeClock()
         let now = CMClockGetTime(host)
-        let off = CMTimeSubtract(CMSyncConvertTime(now, from: host, to: pictureClock.timebase),
-                                 CMSyncConvertTime(now, from: host, to: clock.timebase)).seconds
+        let off = CMTimeSubtract(CMTimeSubtract(CMSyncConvertTime(now, from: host, to: pictureClock.timebase),
+                                                CMSyncConvertTime(now, from: host, to: clock.timebase)), pictureLead).seconds
         guard off.isFinite else { return }
         pictureOffAverage = pictureOffAverage * 0.7 + off * 0.3
         lock.lock()
@@ -1175,7 +1199,7 @@ public final class FilmPlayer: @unchecked Sendable {
         lock.unlock()
         guard abs(pictureOffAverage) > 0.03 else { return }
         let at = CMTimeAdd(now, CMTime(value: 1, timescale: 50))
-        pictureClock.setRate(1, time: CMSyncConvertTime(at, from: host, to: clock.timebase), atHostTime: at)
+        pictureClock.setRate(1, time: CMTimeAdd(CMSyncConvertTime(at, from: host, to: clock.timebase), pictureLead), atHostTime: at)
         pictureOffAverage = 0
         lock.lock()
         sharedNotes.pictureSteps += 1

@@ -206,6 +206,8 @@ final class OwnPlayer {
             indexTook = Date().timeIntervalSince(began)
             // Surround sound is said to be surround before the film starts (`followSound`).
             followSound(player, title: play.title)
+            // The sound's timing the family set on this Apple TV (Audio → Sound Timing), for every film.
+            player.soundTiming(Double(FilmScreen.soundTiming) / 1000)
             screen.attach(player)
             player.seek(to: play.start > 5 ? play.start : 0)
             let waited = await screen.matchDisplay(to: player.film.picture)
@@ -217,6 +219,14 @@ final class OwnPlayer {
             screen.renewPictureLayer()
             noteFormats(player.film, play, matches: screen.matchesContent, screenRate: screen.screenRate)
             screenRateSeen = screen.screenRate
+            // Match Content off in the Apple TV's Settings: a film made at 24 frames a second shows on the menus' 60,
+            // its frames held for two refreshes and three by turns (judder, all the way through, whatever the app
+            // does), and an app can't turn it on. Said on the screen, once a day.
+            if screen.matchesContent == false, let fps = player.film.picture?.framesASecond, fps > 1, let rate = screen.screenRate,
+               rate > 0, abs(Double(rate) / Double(fps) - (Double(rate) / Double(fps)).rounded()) > 0.02 {
+                screen.showNote("For smooth films, turn on Match Frame Rate and Match Dynamic Range in the Apple TV’s Settings > Video and Audio > Match Content.",
+                                for: 10, once: "matchContent")
+            }
             player.play()
             // The TV changing its picture mode again in the film's first fifteen seconds (its second step, to Dolby
             // Vision, after the rate): the film holds on its picture until the TV is done, so none of it plays unseen.
