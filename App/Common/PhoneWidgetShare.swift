@@ -143,7 +143,10 @@ enum PhoneWidgetShare {
     /// Keeps a camera's latest still ([jpeg]) and/or its latest event for the widget. True when the widget should
     /// reload (an event, or a still and the last reload for stills was over a minute ago).
     @discardableResult
-    static func saveCamera(id: String, name: String, doorbell: Bool, jpeg: Data? = nil, event: String? = nil) -> Bool {
+    /// [takenAt]: when [jpeg] was taken, when it wasn't just now (the Mac Studio's kept picture of a camera whose stream
+    /// had stopped): the widget says that time, and a picture older than the one it has is never put in its place.
+    static func saveCamera(id: String, name: String, doorbell: Bool, jpeg: Data? = nil, event: String? = nil,
+                           takenAt: Date? = nil) -> Bool {
         guard let dir = container else { return false }
         let list = dir.appendingPathComponent("cameras.json")
         var saved = false
@@ -154,12 +157,12 @@ enum PhoneWidgetShare {
             var line = all.first { $0.id == id } ?? CameraLine(id: id, name: name, doorbell: doorbell)
             line.name = name
             line.doorbell = doorbell
-            if let jpeg {
+            if let jpeg, !(takenAt.map { taken in line.at.map { $0 > taken } ?? false } ?? false) {
                 let hash = id.utf8.reduce(UInt64(5381)) { ($0 &* 33) &+ UInt64($1) }
                 let file = "cam-\(hash % 100_000_000).jpg"
                 guard (try? jpeg.write(to: dir.appendingPathComponent(file), options: .atomic)) != nil else { return }
                 line.file = file
-                line.at = Date()
+                line.at = takenAt ?? Date()
             }
             if let event {
                 line.event = event

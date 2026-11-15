@@ -139,6 +139,9 @@ final class NativeRTC: NSObject, RTCPeerConnectionDelegate, RTCVideoViewDelegate
         return await Task.detached(priority: .userInitiated) { g.jpeg(maxSide: maxSide) }.value
     }
 
+    /// When the stream's latest frame came (a stream can stay connected and stop sending).
+    var lastFrameAt: Date { grabber.lastFrameAt }
+
     #if os(macOS)
     /// The picture's last few seconds, as the Mac that sends the family's alerts keeps them (`FrameGrabber.keepsMoments`).
     func moments(since: Date) -> [FrameGrabber.Moment] { grabber.moments(since: since) }
@@ -234,18 +237,25 @@ final class PictureStage: StageView {
 final class FrameGrabber: NSObject, RTCVideoRenderer, @unchecked Sendable {
     private let lock = NSLock()
     private var latest: RTCVideoFrame?
+    /// When the latest frame came.
+    private var latestAt = Date.distantPast
+    /// The latest frame is the camera's picture now only while frames keep coming: one older than this isn't handed out.
+    /// A stream that stopped sending while it stayed connected kept handing out its last frame as the picture now: the
+    /// driveway and the doorbell showed the afternoon at a quarter to ten at night, in the widget, on the Apple TVs and
+    /// in alerts.
+    static let freshFor: TimeInterval = 5
 
     func setSize(_ size: CGSize) {}
     func renderFrame(_ frame: RTCVideoFrame?) {
         guard let frame else { return }
-        lock.lock(); latest = frame; lock.unlock()
+        lock.lock(); latest = frame; latestAt = Date(); lock.unlock()
         #if os(macOS)
         keepMoment(frame)
         #endif
     }
 
     func clear() {
-        lock.lock(); latest = nil; lock.unlock()
+        lock.lock(); latest = nil; latestAt = .distantPast; lock.unlock()
         #if os(macOS)
         // The last few seconds stay a little (an alert about them can still come just after a reconnect), then go.
         Self.momentQueue.asyncAfter(deadline: .now() + (Self.momentSpan + 1)) { [weak self] in self?.trimMoments() }
@@ -253,14 +263,21 @@ final class FrameGrabber: NSObject, RTCVideoRenderer, @unchecked Sendable {
     }
 
     var hasFrame: Bool { lock.lock(); defer { lock.unlock() }; return latest != nil }
+    /// When the latest frame came (long ago, before any).
+    var lastFrameAt: Date { lock.lock(); defer { lock.unlock() }; return latestAt }
 
     /// The latest frame, scaled to fit [maxSide] pixels, as a JPEG (via a plain I420 → RGB conversion).
     private static let log = Logger(subsystem: "com.woodruff.family", category: "camera")
     private static let ci = CIContext(options: [.cacheIntermediates: false])
 
     func jpeg(maxSide: Int) -> Data? {
-        lock.lock(); let frame = latest; lock.unlock()
+        lock.lock(); let frame = latest, at = latestAt; lock.unlock()
         guard let frame else { Self.log.notice("native frame: none yet"); return nil }
+        let age = Date().timeIntervalSince(at)
+        guard age < Self.freshFor else {
+            Self.log.notice("native frame: the last came \(Int(age)) s ago (the stream stopped sending): not the picture now")
+            return nil
+        }
         guard let full = Self.decoded(frame, maxSide: maxSide) else {
             Self.log.notice("native frame: couldn't convert a \(Int(frame.width))x\(Int(frame.height)) frame")
             return nil

@@ -639,7 +639,8 @@ final class NestAlerts {
                 if again, made == nil { return nil }
                 // What the picture is, for the alert's line in the family's log.
                 var what = got.map { race.text($0.source) } ?? "none"
-                if made == nil, let jpeg = CameraStreams.shared.latestStill(camera), let u = CameraEventMedia.jpegFile(jpeg, name: "frame-kept-\(short)") {
+                if made == nil, let jpeg = CameraStreams.shared.recentStill(camera, within: EventPicture.keptStillMost),
+                   let u = CameraEventMedia.jpegFile(jpeg, name: "frame-kept-\(short)") {
                     made = await CameraEventMedia.keepEventPicture(u, key: short, title: title, moved: moved)
                     if made != nil { PushRelay.log.notice("picture for \(body, privacy: .public): \(got == nil ? "none came" : "it couldn’t be read", privacy: .public), the camera’s latest picture instead") }
                     what = EventPicture.Source.kept.text
@@ -1004,6 +1005,9 @@ private final class EventPicture {
 
     /// How recent the camera's latest picture must be to stand for the moment (its stream dropped only just now).
     static let freshStill: TimeInterval = 30
+    /// The oldest it's ever used at all: an alert at night once showed the afternoon. Older, the alert goes without a
+    /// picture (and gets one quietly once the stream, started again, brings it).
+    static let keptStillMost: TimeInterval = 600
 
     /// The picture to alert with: Google's as soon as it's there; else, once [googleWait] seconds are up (or Google
     /// has nothing; none at all on a camera Google gives no pictures for), the moment it happened from the stream
@@ -1021,7 +1025,7 @@ private final class EventPicture {
                 if b.source.rawValue <= Source.google.rawValue || ((googleBusy == 0 || waited >= googleWait) && !picking) { return b }
             } else if waited >= cap {
                 let age = CameraStreams.shared.stillAt[camera].map { Date().timeIntervalSince($0) } ?? .infinity
-                if age < Self.freshStill || waited >= staleCap, let jpeg = CameraStreams.shared.latestStill(camera),
+                if age < Self.freshStill || (waited >= staleCap && age < Self.keptStillMost), let jpeg = CameraStreams.shared.latestStill(camera),
                    let u = write(jpeg, "kept") {
                     return (u, .kept)
                 }

@@ -325,7 +325,7 @@ enum CameraStillPull {
         defer { running = false }
         // The first camera finds the address that answers (home, or Tailscale away from home); the rest go at once.
         let order = (good.map { [$0] } ?? []) + hosts.filter { $0 != good }
-        var got: [String: Data] = [:]
+        var got: [String: (jpeg: Data, age: Double)] = [:]
         var host: String?
         for h in order {
             if let d = await fetch(h, first.id, token) { host = h; got[first.id] = d; break }
@@ -333,31 +333,41 @@ enum CameraStillPull {
         guard let host else { return [] }
         good = host
         let rest = cams.dropFirst().map(\.id)
-        await withTaskGroup(of: (String, Data?).self) { g in
+        await withTaskGroup(of: (String, (jpeg: Data, age: Double)?).self) { g in
             for id in rest { g.addTask { (id, await CameraStillPull.fetch(host, id, token)) } }
             for await pair in g { if let d = pair.1 { got[pair.0] = d } }
         }
         var fresh: Set<String> = []
         for cam in cams {
-            guard let jpeg = got[cam.id] else { continue }
-            CameraStreams.shared.keepStill(cam, jpeg)
-            PhoneWidgetShare.saveCamera(id: cam.id, name: cam.name, doorbell: cam.doorbell, jpeg: jpeg)
+            guard let shot = got[cam.id] else { continue }
+            // The Mac's kept picture of a camera whose stream isn't live (it says how old): never taken for the
+            // picture now, and dated when it was taken. (Each was dated when it was fetched: the afternoon's picture
+            // showed in the widget at a quarter to ten at night, as if it were then.)
+            if shot.age > Self.oldest { continue }
+            if shot.age < 5 { CameraStreams.shared.keepStill(cam, shot.jpeg) }
+            PhoneWidgetShare.saveCamera(id: cam.id, name: cam.name, doorbell: cam.doorbell, jpeg: shot.jpeg,
+                                        takenAt: shot.age < 5 ? nil : Date().addingTimeInterval(-shot.age))
             fresh.insert(cam.id)
         }
         return fresh
     }
 
-    /// [id]'s picture now from the Mac Studio at [host], made at most 480 pixels across (as the iPhone's own are).
-    nonisolated private static func fetch(_ host: String, _ id: String, _ token: String) async -> Data? {
+    /// The oldest picture from the Mac put in the widget (a camera that has been off longer keeps what it has).
+    private static let oldest: Double = 15 * 60
+
+    /// [id]'s picture now from the Mac Studio at [host], made at most 480 pixels across (as the iPhone's own are), with
+    /// how old it is: the Mac says so for a picture it kept from before its stream stopped (none: just now).
+    nonisolated private static func fetch(_ host: String, _ id: String, _ token: String) async -> (jpeg: Data, age: Double)? {
         var c = URLComponents()
         c.scheme = "http"; c.host = host; c.port = Int(CameraShareKey.port); c.path = "/still"
         c.queryItems = [URLQueryItem(name: "id", value: id), URLQueryItem(name: "k", value: token)]
         guard let url = c.url else { return nil }
         var r = URLRequest(url: url)
         r.timeoutInterval = 3
-        guard let (d, resp) = try? await URLSession.shared.data(for: r),
-              (resp as? HTTPURLResponse)?.statusCode == 200, d.count > 500 else { return nil }
-        return shrink(d, maxSide: 480)
+        guard let (d, resp) = try? await URLSession.shared.data(for: r), let http = resp as? HTTPURLResponse,
+              http.statusCode == 200, d.count > 500, let small = shrink(d, maxSide: 480) else { return nil }
+        let age = (http.value(forHTTPHeaderField: "X-Frame-Age")).flatMap { Double($0) } ?? 0
+        return (small, age)
     }
 
     nonisolated private static func shrink(_ data: Data, maxSide: Int) -> Data? {

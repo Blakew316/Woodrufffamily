@@ -678,6 +678,14 @@ final class CameraStreams {
         return d
     }
 
+    /// The same, only when it was taken in the last [within] seconds (by this run of the app): an alert's picture
+    /// stands for the moment it alerts for, and one from hours before (the afternoon, for an alert at night) only
+    /// misleads.
+    func recentStill(_ id: String, within: TimeInterval) -> Data? {
+        guard let at = stillAt[id], Date().timeIntervalSince(at) < within else { return nil }
+        return latestStill(id)
+    }
+
     func player(_ cam: NestCameras.Camera) -> LivePlayer {
         if let p = players[cam.id] { return p }
         let p = LivePlayer(camera: cam)
@@ -1564,6 +1572,8 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
     private var renew: Task<Void, Never>?
     private var retry: Task<Void, Never>?
     private var watchdog: Task<Void, Never>?
+    /// While it's live: whether the picture keeps coming (`watchFrames`).
+    private var frameWatch: Task<Void, Never>?
     private var failures = 0
     /// Google's last answer was that the camera is offline (it's tried again every minute, quietly).
     private var offline = false
@@ -1702,7 +1712,7 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
         guard running else { return }
         running = false
         live = false
-        work?.cancel(); renew?.cancel(); nativeWatch?.cancel(); stills?.cancel()
+        work?.cancel(); renew?.cancel(); nativeWatch?.cancel(); stills?.cancel(); frameWatch?.cancel()
         session = nil
         if usingNative { native.stop() } else { madeWeb?.evaluateJavaScript("stop()") }
     }
@@ -1729,7 +1739,7 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
         guard running else { return }
         running = false
         live = false
-        work?.cancel(); renew?.cancel(); watchdog?.cancel()
+        work?.cancel(); renew?.cancel(); watchdog?.cancel(); frameWatch?.cancel()
         session = nil
         failures += 1
         stage("reconnecting (failure \(failures))")
@@ -1765,6 +1775,26 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
             while let self, !Task.isCancelled, self.live, self.running {
                 self.saveStill()
                 try? await Task.sleep(nanoseconds: 120_000_000_000)
+            }
+        }
+    }
+
+    /// While it's live (the native player): a stream that stays connected but stops sending pictures is started again.
+    /// Nothing noticed one: it stayed "live" with its last frame from the afternoon, which went out as the camera's
+    /// picture now (the widget at a quarter to ten at night showed the drive in daylight).
+    private func watchFrames() {
+        frameWatch?.cancel()
+        guard usingNative else { return }
+        frameWatch = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
+                guard let self, !Task.isCancelled, self.running, self.live, self.usingNative else { return }
+                let quiet = Date().timeIntervalSince(self.native.lastFrameAt)
+                guard quiet > 20 else { continue }
+                Self.log.notice("\(self.camera.name, privacy: .public): no picture for \(Int(quiet), privacy: .public) s while live: started again")
+                self.onStatus?("Reconnecting…")
+                self.reconnect()
+                return
             }
         }
     }
@@ -1823,7 +1853,7 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
             if body == "Live" {
                 stage(usingNative ? "live (native)" : "live")
                 reportBreakdown()
-                live = true; failures = 0; offline = false; watchdog?.cancel(); nativeWatch?.cancel(); keepStills()
+                live = true; failures = 0; offline = false; watchdog?.cancel(); nativeWatch?.cancel(); keepStills(); watchFrames()
                 if !usingNative && soundOn { web.evaluateJavaScript("setMuted(false)") }
             }
             // While it's known offline, the page's "Starting…" doesn't replace "Offline".
