@@ -503,11 +503,13 @@ final class NestAlerts {
             let got = shown ? await fetching.value : await Self.value(of: fetching, within: Self.pictureWait)
             var file = got?.file
             var how = got == nil ? "none" : got!.fromMac ? "the Mac’s picture" : file?.pathExtension == "mp4" ? "Google’s clip" : "Google’s snapshot"
-            // Neither: the camera's latest picture (better than none), kept from its stream here, else the one the
-            // widgets show (an earlier alert's: a camera never opened on this iPhone has no other).
-            if file == nil, !shown, let jpeg = CameraStreams.shared.latestStill(camera) ?? Self.widgetStill(camera) {
-                file = CameraEventMedia.jpegFile(jpeg, name: "kept-\(short)")
-                if file != nil { how = "the camera’s latest picture" }
+            // Neither: the camera's latest picture, kept from its stream here or shown on the widgets, but only a recent
+            // one. An older one isn't the camera now: alerts at a quarter to ten at night went with the drive in
+            // daylight, kept from the afternoon, and the widgets were given it as the camera's picture of that moment.
+            var keptAt: Date?
+            if file == nil, !shown, let kept = Self.recentPicture(camera) {
+                file = CameraEventMedia.jpegFile(kept.jpeg, name: "kept-\(short)")
+                if file != nil { how = "the camera’s latest picture"; keptAt = kept.at }
             }
             // The widget's still, and (for an alert shown here) where who or what was seen is, from one decode.
             var look: (still: Data?, focus: CGRect?) = (nil, nil)
@@ -516,7 +518,8 @@ final class NestAlerts {
                 else { look = await CameraEventMedia.stillAndFocus(file, title: title) }
             }
             if let jpeg = look.still {
-                PhoneWidgetShare.saveCamera(id: camera, name: body, doorbell: doorbell, jpeg: jpeg)
+                // A kept picture goes in as what it is: dated when it was taken, and never over a newer one.
+                PhoneWidgetShare.saveCamera(id: camera, name: body, doorbell: doorbell, jpeg: jpeg, takenAt: keptAt)
                 PhoneWidgetShare.reloadWidgets(showing: camera)
             }
             if shown {
@@ -786,11 +789,22 @@ final class NestAlerts {
         await FirstOf<T>(1).run([{ await task.value }], deadline: Date().addingTimeInterval(seconds))
     }
 
-    /// The camera's picture the iPhone's widgets show, if they have one.
-    private static func widgetStill(_ camera: String) -> Data? {
-        guard let name = PhoneWidgetShare.loadCameras().first(where: { $0.id == camera })?.file,
-              let url = PhoneWidgetShare.artURL(name) else { return nil }
-        return try? Data(contentsOf: url)
+    /// The oldest kept picture an alert here goes with (older, it goes without one, and gets one quietly if it comes).
+    static let keptPictureMost: TimeInterval = 600
+
+    /// The camera's latest picture with when it was taken, kept from its stream here, else the one the widgets show
+    /// (an earlier alert's: a camera never opened on this iPhone has no other), only when it's at most
+    /// `keptPictureMost` old.
+    private static func recentPicture(_ camera: String) -> (jpeg: Data, at: Date)? {
+        let now = Date()
+        if let at = CameraStreams.shared.stillAt[camera], now.timeIntervalSince(at) < keptPictureMost,
+           let jpeg = CameraStreams.shared.latestStill(camera) {
+            return (jpeg, at)
+        }
+        guard let line = PhoneWidgetShare.loadCameras().first(where: { $0.id == camera }), let at = line.at,
+              now.timeIntervalSince(at) < keptPictureMost, let name = line.file, let url = PhoneWidgetShare.artURL(name),
+              let jpeg = try? Data(contentsOf: url) else { return nil }
+        return (jpeg, at)
     }
     #endif
 

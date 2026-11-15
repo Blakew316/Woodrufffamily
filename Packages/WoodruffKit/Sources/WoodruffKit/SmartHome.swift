@@ -698,8 +698,15 @@ final class GoveeLAN {
     private var listener: NWListener?
     /// Seconds before trying the port again after it failed (doubling, up to two minutes).
     private var retryDelay: Double = 1
-    /// Each light's own channel to us; closed with the listener so none are left open.
+    /// The channels the lights' answers came on, each closed a few seconds after it opened (`channelFor`), and all of
+    /// them with the listener.
     private var connections: [ObjectIdentifier: NWConnection] = [:]
+    /// How long an answer's channel is kept. A light answers from a port of its own choosing, a new one every time, so
+    /// each answer comes on a channel of its own. They were kept open for good: one every few seconds (the lights are
+    /// asked how they are every five to fifteen), until after about four hours macOS gave the Mac app no network
+    /// connection at all ("Cannot allocate memory"): the Mac Studio's cameras, the alerts' pictures and the iPhones'
+    /// and Apple TVs' pictures stopped for hours, until the app was next started again.
+    static let channelFor: TimeInterval = 10
     var onScan: ((String, String, String) -> Void)?          // ip, device id, sku
     var onStatus: ((String, Bool, Int, LightColor?, Int?) -> Void)? // ip, on, brightness, color, kelvin
 
@@ -721,6 +728,8 @@ final class GoveeLAN {
                 }
                 c.start(queue: .main)
                 self.receive(c)
+                // Answer or not, it's closed a few seconds on (a later answer from the same port opens another).
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.channelFor) { c.cancel() }
             }
         }
         // iOS closes it while the app is in the background; open a new one when that happens. When the port can't be

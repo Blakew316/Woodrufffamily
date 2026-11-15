@@ -186,7 +186,7 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
                 }
             }
             // Nothing of the moment came, and the push had no picture (the Mac had none): the camera's latest picture
-            // on this iPhone, whatever its age, as the Mac itself does when nothing better comes.
+            // on this iPhone when it's recent, as the Mac itself does when nothing better comes.
             if !self.hasPicture, let latest = Self.latestPicture(camera: camera), let a = CameraEventMedia.attachment(latest) {
                 self.set([a], "The camera’s latest picture attached", source: "the camera’s latest picture")
             }
@@ -238,9 +238,12 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
         return CameraEventMedia.attachment(file, identifier: "still")
     }
 
-    /// The camera's latest picture the widgets have (kept by the app and by earlier alerts), if there is one.
+    /// The camera's latest picture the widgets have (kept by the app and by earlier alerts), when it's at most ten
+    /// minutes old. An older one isn't the camera now: alerts at a quarter to ten at night went with the drive in
+    /// daylight.
     private static func latestPicture(camera: String) -> URL? {
-        guard let name = PhoneWidgetShare.loadCameras().first(where: { $0.id == camera })?.file,
+        guard let line = PhoneWidgetShare.loadCameras().first(where: { $0.id == camera }), let name = line.file,
+              let at = line.at, Date().timeIntervalSince(at) < 600,
               let url = PhoneWidgetShare.artURL(name), FileManager.default.fileExists(atPath: url.path) else { return nil }
         return url
     }

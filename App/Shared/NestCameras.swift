@@ -1880,6 +1880,9 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
                 self.stage("offer ready")
                 let (answer, s) = try await NestCameras.shared.startStream(self.camera, offer: body)
                 self.stage("Google answered")
+                #if os(macOS)
+                NetworkExhaustion.worked()
+                #endif
                 guard self.running, !Task.isCancelled else { return }
                 self.offline = false
                 self.onStatus?("Starting…")
@@ -1917,6 +1920,11 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
             } catch {
                 // Only a sign-in problem is worth words; anything else (Google busy, no internet) just retries.
                 let m = error.localizedDescription
+                // In the log, why (it said only "reconnecting" for hours while every connection was being refused).
+                Self.log.notice("\(self.camera.name, privacy: .public): couldn’t start (\(m, privacy: .public))")
+                #if os(macOS)
+                NetworkExhaustion.failed(error)
+                #endif
                 self.onStatus?(m.contains("Connect") || m.contains("refused access") ? m : "Reconnecting…")
                 if m.contains("Connect") { self.pause(); return }   // signed out: wait for a new sign-in
                 self.reconnect()
