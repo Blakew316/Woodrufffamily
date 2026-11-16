@@ -411,13 +411,10 @@ struct BlurredArtwork: View {
             // Made for its size in steps of 64 points (and drawn to the size exactly: a blur this soft can't tell), not
             // for every size: a window being resized had a new one made at each step of the drag, and the live blur
             // drawn meanwhile, on every frame.
-            BlurredArtworkFill(key: BlurKey(url: url, w: Self.step(g.size.width), h: Self.step(g.size.height),
+            BlurredArtworkFill(key: BlurKey(url: url, w: BlurKey.step(g.size.width), h: BlurKey.step(g.size.height),
                                             radius: radius, opaque: opaque, zoom: zoom, saturation: saturation), maxPixel: maxPixel)
         }
     }
-
-    /// [points] rounded up to the next step of 64.
-    private static func step(_ points: CGFloat) -> Int { Int((points / 64).rounded(.up)) * 64 }
 }
 
 struct BlurKey: Hashable, Sendable {
@@ -433,6 +430,10 @@ struct BlurKey: Hashable, Sendable {
     func sameLook(as k: BlurKey) -> Bool {
         url == k.url && radius == k.radius && opaque == k.opaque && zoom == k.zoom && saturation == k.saturation
     }
+
+    /// A size in [points] as a blur is made for it: rounded up to the next step of 64 (`BlurredArtwork`, and Now
+    /// Playing's blurred title tile).
+    static func step(_ points: CGFloat) -> Int { Int((points / 64).rounded(.up)) * 64 }
 }
 
 private struct BlurredArtworkFill: View {

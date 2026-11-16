@@ -108,28 +108,33 @@ private struct BlurredTitleTile: View {
     var radius: CGFloat
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var made: CGImage?
-    @State private var madeFor: String?
+    /// The tile [made] is a blur of (its title, the type size, the radius), whatever size it was made for.
+    @State private var madeOf: String?
 
     var body: some View {
         GeometryReader { g in
-            let w = Int(g.size.width.rounded()), h = Int(g.size.height.rounded())
-            let key = "\(title)|\(w)x\(h)|\(radius)|\(typeSize)"
+            // Made for its size in steps of 64 points (`BlurKey.step`), as `BlurredArtwork`'s pictures are, not for
+            // every size: a window being resized had a new one made at each step of the drag, and the live blur drawn
+            // meanwhile, on every frame.
+            let w = BlurKey.step(g.size.width), h = BlurKey.step(g.size.height)
+            let look = "\(title)|\(radius)|\(typeSize)"
             Group {
-                if madeFor == key, let made {
+                // The last one made of this tile, stretched to fit while one is made for a new size.
+                if madeOf == look, let made {
                     Image(decorative: made, scale: 1).resizable()
-                        .frame(width: g.size.width, height: g.size.height)
                 } else {
                     NoPictureTile(text: title)
-                        .frame(width: g.size.width, height: g.size.height)
                         .blur(radius: radius, opaque: true)
                 }
             }
-            .task(id: key) { await make(key, w: w, h: h) }
+            // All the space it's given (the tile is made for it only in steps of 64).
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .task(id: "\(look)|\(w)x\(h)") { await make(look, w: w, h: h) }
         }
     }
 
     /// The tile drawn at a quarter of [w] by [h], then blurred off the main thread (`BlurStore.blur`).
-    private func make(_ key: String, w: Int, h: Int) async {
+    private func make(_ look: String, w: Int, h: Int) async {
         guard w > 0, h > 0 else { return }
         let renderer = ImageRenderer(content: NoPictureTile(text: title)
             .frame(width: CGFloat(w), height: CGFloat(h))
@@ -141,7 +146,7 @@ private struct BlurredTitleTile: View {
         let blurred = await Task.detached(priority: .utility) { BlurStore.blur(tile, k) }.value
         guard let blurred, !Task.isCancelled else { return }
         made = blurred
-        madeFor = key
+        madeOf = look
     }
 }
 
