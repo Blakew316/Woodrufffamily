@@ -32,7 +32,10 @@ final class SmartThings {
             while !Task.isCancelled {
                 guard let self else { return }
                 if self.connected { await self.refresh(full: self.listedAt.map { $0.timeIntervalSinceNow < -300 } ?? true) }
-                try? await Task.sleep(nanoseconds: 30_000_000_000)
+                // Every 30 seconds while the app is in use, up to three minutes while it isn't: every Mac, Apple TV and
+                // iPhone asked SmartThings about each appliance twice every 30 seconds around the clock, which risks
+                // it refusing for a while. The Mac that sends the family's alerts keeps to 30 seconds (its "done").
+                await Fleet.pause(inUse: 30, idle: PushRelay.shared.isSender ? 30 : 180)
             }
         }
     }

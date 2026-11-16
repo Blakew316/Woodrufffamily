@@ -375,6 +375,12 @@ final class PushRelay {
                         try? await Task.sleep(nanoseconds: 1_000_000_000)
                         (code, reason) = await self.post(message, token: t, env: env, id: id, auth: auth)
                     }
+                    // Still not to Apple at all (this Mac's internet out for a moment): twice more, 5 and then 20
+                    // seconds on, rather than the iPhones never getting it.
+                    for wait: UInt64 in [5, 20] where code == 0 {
+                        try? await Task.sleep(nanoseconds: wait * 1_000_000_000)
+                        (code, reason) = await self.post(message, token: t, env: env, id: id, auth: auth)
+                    }
                     var moved = false
                     // An address for the other service (an iPhone that signed up with the wrong one): try that one, and keep it.
                     if reason == "BadDeviceToken" {
@@ -676,8 +682,11 @@ final class PushRelay {
         guard let l = try? NWListener(using: .tcp) else { return }
         l.service = Self.advertisement()
         l.newConnectionHandler = { $0.cancel() }
-        l.stateUpdateHandler = { [weak self] s in
-            if case .failed = s { Task { @MainActor in self?.listener = nil; try? await Task.sleep(nanoseconds: 5_000_000_000); self?.advertise() } }
+        l.stateUpdateHandler = { [weak self, weak l] s in
+            guard case .failed = s else { return }
+            // Let go of the one that failed (left as it was, it kept itself for good).
+            l?.cancel()
+            Task { @MainActor in self?.listener = nil; try? await Task.sleep(nanoseconds: 5_000_000_000); self?.advertise() }
         }
         l.start(queue: .main)
         listener = l

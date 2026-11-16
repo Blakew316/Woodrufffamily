@@ -106,10 +106,11 @@ struct SpeakerDetailView: View {
                 #endif
                 Slider(value: $volume, in: 0...100) { e in dragging = e; if !e { home.setVolume(r, Int(volume)) } }
                     .tint(.white)
-                    // Dragging sends as it goes; the arrow keys and VoiceOver move it without a drag, and those go too
-                    // (a new level read from the speaker matches it, so it isn't sent back).
+                    // Dragging sends as it goes (the rest of the app is told the level when the drag ends); the arrow
+                    // keys and VoiceOver move it without a drag, and those go too (a new level read from the speaker
+                    // matches it, so it isn't sent back).
                     .onChange(of: volume) { _, v in
-                        if dragging || Int(v) != (home.speaker(r.id)?.volume ?? r.volume) { home.setVolume(r, Int(v)) }
+                        if dragging || Int(v) != (home.speaker(r.id)?.volume ?? r.volume) { home.setVolume(r, Int(v), dragging: dragging) }
                     }
                 Text("\(Int(volume))").font(.subheadline.monospacedDigit()).foregroundStyle(.secondary).frame(width: 28, alignment: .trailing)
             }

@@ -743,6 +743,9 @@ final class GoveeLAN {
                 Task { @MainActor in
                     guard let self, self.listener === l else { return }
                     self.listener = nil
+                    // Let go of the one that failed: left as it was, it kept itself (and whatever it had) for good, one
+                    // more every retry on the Apple TV. Its own "cancelled" that follows finds it no longer the listener.
+                    l.cancel()
                     let wait = self.retryDelay
                     self.retryDelay = min(wait * 2, 120)
                     try? await Task.sleep(nanoseconds: UInt64(wait) * 1_000_000_000)
@@ -1567,16 +1570,24 @@ public final class SmartHome {
 
     @ObservationIgnored private var pendingVolume: [String: Date] = [:]
     @ObservationIgnored private var volumeSends: [String: Task<Void, Never>] = [:]
+    /// The level a slider is being dragged to, by room: what's sent, and put in `speakers` only once the drag ends.
+    /// Each step of a drag written there redrew Home and everything else showing the speakers, many times a second
+    /// (the speaker's page shows its own slider meanwhile).
+    @ObservationIgnored private var draggedVolume: [String: Int] = [:]
 
-    /// Dragging the slider: shows each value at once and sends the newest one about every 150 ms, one send at a
-    /// time (two at once could arrive out of order and leave the speaker on an older value), and the refresh
-    /// leaves the level alone until it settles.
-    public func setVolume(_ room: SonosRoom, _ v: Int) {
+    /// Dragging the slider: sends the newest value about every 150 ms, one send at a time (two at once could arrive
+    /// out of order and leave the speaker on an older value), and the refresh leaves the level alone until it
+    /// settles. [dragging]: a step of a drag, shown in `speakers` when the drag ends.
+    public func setVolume(_ room: SonosRoom, _ v: Int, dragging: Bool = false) {
         let v = max(0, min(100, v))
         let id = room.id
-        // Only a level it doesn't already show (every sample of a drag came through here, each one redrawing the
-        // speaker's page and Home under it).
-        if let i = speakers.firstIndex(where: { $0.id == id }), speakers[i].volume != v { speakers[i].volume = v }
+        if dragging {
+            draggedVolume[id] = v
+        } else {
+            draggedVolume[id] = nil
+            // Only a level it doesn't already show.
+            if let i = speakers.firstIndex(where: { $0.id == id }), speakers[i].volume != v { speakers[i].volume = v }
+        }
         pendingVolume[id] = Date()
         levelsAt[id] = Date()
         if lastSpeakerID != id { lastSpeakerID = id }
@@ -1587,7 +1598,7 @@ public final class SmartHome {
                 try? await Task.sleep(nanoseconds: 150_000_000)
                 guard let home = self else { return }
                 let target = home.speaker(id) ?? room
-                let latest = home.speaker(id)?.volume ?? v
+                let latest = home.draggedVolume[id] ?? home.speaker(id)?.volume ?? v
                 if latest == sent { break }   // the speaker has the newest value
                 do {
                     try await Sonos.setVolume(target, latest)

@@ -46,6 +46,9 @@ final class HelperServer {
                     if self.listener === l {
                         self.listener = nil
                         self.port = nil
+                        // Let go of the one that failed (left as it was, it kept itself for good). Its own "cancelled"
+                        // that follows finds it no longer the listener.
+                        l.cancel()
                         self.retrySoon()
                     }
                 default:

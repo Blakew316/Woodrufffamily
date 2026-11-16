@@ -245,12 +245,30 @@ final class Cync {
         guard let refresh = Keychain.get("cync.refresh") else { throw Failure("Sign in to Cync again.") }
         let (code, j) = try await post("/v2/user/token/refresh", ["refresh_token": refresh])
         guard code == 200, let access = j["access_token"] as? String else {
+            // Another of the family's devices renewed first (the renewal works once) and its new sign-in is here, or
+            // comes in a moment: that one is used, rather than saying Cync signed Woodruff out.
+            if await renewedElsewhere(than: refresh) { return }
             throw Failure("Cync signed Woodruff out. Sign in again in \(devicesSettingsPath).")
         }
         Keychain.set(access, for: "cync.access")
         if let r = j["refresh_token"] as? String { Keychain.set(r, for: "cync.refresh") }
         let life = (j["expire_in"] as? NSNumber)?.doubleValue ?? 3600
         Keychain.set(String(Date().timeIntervalSince1970 + life), for: "cync.expires")
+    }
+
+    /// Whether a newer sign-in than the one with [refresh] has come from another of the family's devices: looked for
+    /// now, in the family's copy on the TVs (at home, or away through Tailscale), then a moment more for one coming
+    /// straight across the Wi‑Fi.
+    private func renewedElsewhere(than refresh: String) async -> Bool {
+        func arrived() -> Bool {
+            guard let r = Keychain.get("cync.refresh"), r != refresh else { return false }
+            return (Double(Keychain.get("cync.expires") ?? "") ?? 0) > Date().timeIntervalSince1970
+        }
+        if arrived() { return true }
+        await SettingsSync.shared.syncNow()
+        if arrived() { return true }
+        try? await Task.sleep(nanoseconds: 4_000_000_000)
+        return arrived()
     }
 
     // MARK: The web API
@@ -400,7 +418,12 @@ final class Cync {
         }
     }
 
+    /// Whether Home's Cync lights have come from here since the app opened. Before that, Home shows them as they were
+    /// last time, which this copy (not yet listed, nor heard from) knows nothing better than.
+    @ObservationIgnored private var shown = false
+
     private func publish() {
+        shown = true
         let list = lights.values.map { l -> GoveeLight in
             var g = GoveeLight(id: l.id, sku: "Cync", name: l.name, cloud: false, on: l.on, brightness: max(1, l.brightness),
                                color: l.color, kelvin: l.color == nil ? (l.kelvin ?? 2700) : nil, source: "cync", zone: l.room,
@@ -469,6 +492,10 @@ final class Cync {
             lost(taken: false)
         case .waiting(let e):
             if case .tls = e { error = Self.tlsRefused }
+            // Network.framework tries a waiting connection again only when this device's own network changes: the
+            // internet back without that (the router's line back up) left it waiting for good, the lights' states
+            // going stale. It's started again on the usual waits instead.
+            lost(taken: false)
         default: break
         }
     }
@@ -718,6 +745,15 @@ final class Cync {
         // Cync pushes the new state; ask too, in case the push doesn't come (once for a burst of changes: turning on
         // and setting the brightness, or a whole room).
         queryStatesSoon(after: 1.5)
+        // Home shows the change at once and holds it six seconds. A light that didn't take it (off the mesh, the packet
+        // lost) says nothing new, so once that's over the lights go back on Home as Cync last said they are (once for a
+        // burst); a change that happened is already there.
+        showAgain?.cancel()
+        showAgain = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 7_000_000_000)
+            guard let self, !Task.isCancelled, self.shown else { return }
+            self.publish()
+        }
         // On a device not in use (a Mac's widget or menu bar), the connection opened for this is given up after.
         if !inUse {
             release?.cancel()
@@ -782,6 +818,8 @@ final class Cync {
             let late = self.waiting
             self.waiting = []
             for w in late { SmartHome.shared.cyncControlFailed(w.light.id, "Cync isn’t answering right now; try again in a moment.") }
+            // The lights go back on Home as Cync last said they are, not as asked (Home changed only its own copy).
+            if self.shown { self.publish() }
             // Away from the front all this while: the connection opened for them isn't kept.
             if !self.inUse { self.disconnect() }
         }
@@ -803,6 +841,8 @@ final class Cync {
     }
 
     @ObservationIgnored private var stateCheck: Task<Void, Never>?
+    /// The lights put back on Home after a change, once Home has stopped holding what was asked (`send`).
+    @ObservationIgnored private var showAgain: Task<Void, Never>?
 
     /// Asks every home's lights how they are in a moment; a newer ask replaces one still waiting.
     private func queryStatesSoon(after seconds: Double) {

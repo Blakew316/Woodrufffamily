@@ -107,6 +107,9 @@ final class DecoWifi {
         Keychain.set(h.isEmpty ? nil : h, for: "deco.host")
         Keychain.set(password, for: "deco.password")
         stok = nil
+        // Connecting by hand trusts the Deco's certificate afresh, as the first time (a Deco replaced or reset has a
+        // new one, refused for good otherwise).
+        LocalTrust.forget()
         await refresh(evenAway: true)
         if nodes.isEmpty {
             if error == "The Deco password changed. Sign in again." { error = "The Deco didn’t accept that password." }
@@ -222,7 +225,17 @@ final class DecoWifi {
                 if !clients.isEmpty { clients = [] }
                 if self.error != nil { self.error = nil }
             } else if Fleet.shared.atHome {
-                self.error = error.localizedDescription
+                // A certificate other than the one trusted before is refused for good (`LocalTrust`): said plainly,
+                // with the way out (it showed only as "cancelled").
+                self.error = LocalTrust.shared.isRefused(host) ? "The Deco’s certificate changed. Disconnect and connect again."
+                    : error.localizedDescription
+                // Nothing read for a few minutes: what the main Deco last said about the internet no longer holds, and
+                // isn't shown (Home went on showing the last "Internet Online" for good).
+                if let u = updated, Date().timeIntervalSince(u) > 300, nodes.contains(where: { $0.internet != nil }) {
+                    var unknown = nodes
+                    for i in unknown.indices { unknown[i].internet = nil }
+                    nodes = unknown
+                }
             }
         }
     }
@@ -427,6 +440,12 @@ final class LocalTrust: NSObject, URLSessionDelegate, @unchecked Sendable {
     private let lock = NSLock()
     /// The last address refused because its certificate changed (Settings says so).
     private(set) var refused: String?
+
+    /// Whether [host] is the address last refused (noted on URLSession's own queue, so read under the lock).
+    func isRefused(_ host: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return refused == host
+    }
 
     /// 172.16.0.0–172.31.255.255 only (the rest of 172.* is the public internet).
     static func private172(_ host: String) -> Bool {
