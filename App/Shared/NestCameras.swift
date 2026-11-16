@@ -1004,10 +1004,11 @@ struct LiveCameraTile: View, Equatable {
         a.camera == b.camera && a.compact == b.compact && a.fill == b.fill
     }
 
-    /// A click on the tile (on the Mac, Space or Return too, with the keyboard on it): the camera, live and large.
+    /// A click on the tile (on the Mac, Space or Return too, with the keyboard on it): the camera, live and large. (Its
+    /// view marks it open as it comes up: marked before, a view the system didn't put up was never asked for again.)
     private func tapped() {
         guard HomeLayout.shared.tapsAllowed else { return }
-        if camera.webRTC && camera.online { streams.expanded = camera.id; open() }
+        if camera.webRTC && camera.online { open() }
         else if !camera.online { checkAgain() }
     }
 
@@ -1065,7 +1066,7 @@ struct LiveCameraTile: View, Equatable {
         #endif
         .contextMenu {
             ArrangeHomeButton()
-            if camera.webRTC && camera.online { Button("Open") { streams.expanded = camera.id; open() } }
+            if camera.webRTC && camera.online { Button("Open") { open() } }
             if !camera.online { Button("Check Again") { checkAgain() } }
             FavoriteButton(id: camera.id)
         }
@@ -1564,6 +1565,9 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
     private var usingNative = false
     /// The native player didn't work for this camera: the web page from now on (until the app restarts).
     private var nativeOff = false
+    /// The native player has played this camera live: a failure after that is the network's (the router restarting),
+    /// so it starts again natively, not on the web page for good (which has no check that its picture is still coming).
+    private var nativeWorked = false
     /// Sound was asked for (the web page needs telling again when it takes over).
     private var soundOn = false
     private var nativeWatch: Task<Void, Never>?
@@ -1586,6 +1590,9 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
     private var offline = false
     /// When this start began, for the stage times in the log (Console: subsystem com.woodruff.family, category camera).
     private var startedAt: Date?
+    /// Each start's number: what an earlier start brings back after a restart (an offer that failed as the restart
+    /// closed its connection) isn't taken for this one's.
+    private var starts = 0
     private static let log = Logger(subsystem: "com.woodruff.family", category: "camera")
     var isRunning: Bool { running }
     /// It failed and is waiting to try again (`reconnect`): whoever keeps it playing leaves it to that.
@@ -1639,6 +1646,7 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
         retry?.cancel(); retry = nil
         running = true
         live = false
+        starts += 1
         startedAt = Date()
         marks = [:]
         stage("start")
@@ -1663,13 +1671,19 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
         show(native: true)
         stage("native start")
         nativeWatch?.cancel()
+        let mine = starts
         Task { [weak self] in
-            guard let self else { return }
+            // The native player's engine is made off the main thread (`NativeRTC.prewarm`, which a camera's first start
+            // can come before): the offer, made on the main thread, waits for it here.
+            await Task.detached(priority: .userInitiated) { _ = NativeRTC.factory }.value
+            guard let self, self.starts == mine, self.running, self.usingNative else { return }
             do {
                 let sdp = try await self.native.offer()
-                guard self.running, self.usingNative else { return }
+                guard self.starts == mine, self.running, self.usingNative else { return }
                 self.received("offer", sdp)
             } catch {
+                // Only this start's own failure: an earlier one's offer fails as a restart (or a pause) closes it.
+                guard self.starts == mine, self.running, self.usingNative else { return }
                 self.fallBack("no offer: \(error.localizedDescription)")
             }
         }
@@ -1792,11 +1806,14 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
     private func watchFrames() {
         frameWatch?.cancel()
         guard usingNative else { return }
+        // A new stream has no frame until its first comes: it has the same time from going live to send one. (A camera
+        // slower than ten seconds to send its first picture was started again every twelve seconds or so, for ever.)
+        let liveAt = Date()
         frameWatch = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 10_000_000_000)
                 guard let self, !Task.isCancelled, self.running, self.live, self.usingNative else { return }
-                let quiet = Date().timeIntervalSince(self.native.lastFrameAt)
+                let quiet = Date().timeIntervalSince(max(self.native.lastFrameAt, liveAt))
                 guard quiet > 20 else { continue }
                 Self.log.notice("\(self.camera.name, privacy: .public): no picture for \(Int(quiet), privacy: .public) s while live: started again")
                 self.onStatus?("Reconnecting…")
@@ -1835,15 +1852,20 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
             #if os(macOS)
             CameraStreams.shared.keepStill(cam, jpeg, large: await frameJPEG(maxSide: 1280))
             #else
-            CameraStreams.shared.keepStill(cam, jpeg)
+            // Decoded off the main thread: made from its bytes there, the picture was decoded on it as its tile drew.
+            let image = await Task.detached(priority: .utility) { () -> UIImage? in
+                guard let i = UIImage(data: jpeg) else { return nil }
+                return i.preparingForDisplay() ?? i
+            }.value
+            CameraStreams.shared.keepStill(cam, jpeg, image: image)
             #endif
             #if os(iOS) || os(tvOS)
-            // The camera widgets reload now if they haven't for a minute, otherwise a moment later (so the latest
-            // picture always gets there).
-            if PhoneWidgetShare.saveCamera(id: cam.id, name: cam.name, doorbell: cam.doorbell, jpeg: jpeg) {
-                PhoneWidgetSync.reloadCameras()
-            } else {
-                PhoneWidgetSync.camerasChanged()
+            // The widgets' copy (their list, shared with the alerts' extension, and the picture) is written off the
+            // main thread too. The camera widgets reload now if they haven't for a minute, otherwise a moment later (so
+            // the latest picture always gets there).
+            Task.detached(priority: .utility) {
+                let now = PhoneWidgetShare.saveCamera(id: cam.id, name: cam.name, doorbell: cam.doorbell, jpeg: jpeg)
+                await MainActor.run { if now { PhoneWidgetSync.reloadCameras() } else { PhoneWidgetSync.camerasChanged() } }
             }
             #endif
         }
@@ -1853,13 +1875,15 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
         if name == "state" {
             // A page being let go still reports ("closed"…): only a running stream speaks.
             guard running else { return }
-            // The native player failed before it was ever live: the web page takes over.
-            if body == "failed", usingNative, !live { fallBack("failed"); return }
+            // The native player failed before it was ever live: the web page takes over. (Once it has played this
+            // camera, a failure is the network's: it starts again, below, as any other does.)
+            if body == "failed", usingNative, !live, !nativeWorked { fallBack("failed"); return }
             if body != "Live" && body != "Starting…" { stage("\(usingNative ? "native" : "web"): \(body)") }
             if body == "failed" { onStatus?("Reconnecting…"); reconnect(); return }
             if body == "Live" {
                 stage(usingNative ? "live (native)" : "live")
                 reportBreakdown()
+                if usingNative { nativeWorked = true }
                 live = true; failures = 0; offline = false; watchdog?.cancel(); nativeWatch?.cancel(); keepStills(); watchFrames()
                 if !usingNative && soundOn { web.evaluateJavaScript("setMuted(false)") }
             }
@@ -1896,14 +1920,24 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
                 self.session = s
                 let js = (try? String(data: JSONSerialization.data(withJSONObject: [answer]), encoding: .utf8)) ?? "[\"\"]"
                 if self.usingNative {
-                    do { try await self.native.answer(answer) } catch { self.fallBack("answer: \(error.localizedDescription)"); return }
-                    // Not live 8 seconds after Google's answer: the web page takes over for this camera. (Counted from
-                    // the answer, not the start: the wait for Google, whose commands go two seconds apart, isn't the
-                    // player's.)
+                    do { try await self.native.answer(answer) } catch {
+                        // Not when a pause or restart closed the connection meanwhile: that's no failure of the player.
+                        if !Task.isCancelled { self.fallBack("answer: \(error.localizedDescription)") }
+                        return
+                    }
+                    // Not live 8 seconds after Google's answer: the web page takes over for this camera, or, once the
+                    // native player has played it, it starts again. (Counted from the answer, not the start: the wait
+                    // for Google, whose commands go two seconds apart, isn't the player's.)
                     self.nativeWatch?.cancel()
                     self.nativeWatch = Task { [weak self] in
                         try? await Task.sleep(nanoseconds: 8_000_000_000)
                         guard let self, !Task.isCancelled, self.running, self.usingNative, !self.live else { return }
+                        if self.nativeWorked {
+                            self.stage("native: not live 8 s after Google answered")
+                            self.onStatus?("Reconnecting…")
+                            self.reconnect()
+                            return
+                        }
                         self.fallBack("not live 8 s after Google answered")
                     }
                 } else {
@@ -1925,6 +1959,9 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
                 self.onStatus?("Offline")
                 self.reconnect(after: 60)
             } catch {
+                // Let go by a pause or a restart (its request to Google is cancelled with it): nothing failed, and the
+                // start a restart has just begun is left to go on.
+                if Task.isCancelled || (error as? URLError)?.code == .cancelled { return }
                 // Only a sign-in problem is worth words; anything else (Google busy, no internet) just retries.
                 let m = error.localizedDescription
                 // In the log, why (it said only "reconnecting" for hours while every connection was being refused).
@@ -1945,8 +1982,10 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 210_000_000_000)   // 3½ minutes, inside Google's five
                 guard let self, self.running, let s = self.session, !Task.isCancelled else { return }
-                if let next = await NestCameras.shared.extend(self.camera, session: s) { self.session = next }
-                else { self.reconnect(); return }
+                let next = await NestCameras.shared.extend(self.camera, session: s)
+                // Let go meanwhile (a pause, or a restart that has begun a new start): not a failure to start again for.
+                guard !Task.isCancelled else { return }
+                if let next { self.session = next } else { self.reconnect(); return }
             }
         }
     }

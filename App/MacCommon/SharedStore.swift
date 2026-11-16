@@ -94,19 +94,21 @@ enum MacCameraShare {
     }
 
     /// Keeps [jpeg] as [id]'s latest picture and/or [event] as its latest event. True when something changed.
+    /// [takenAt]: when [jpeg] was taken, when it wasn't just now (the camera's kept picture an alert went with): the
+    /// widget says that time, and a picture older than the one it has is never put in its place.
     @discardableResult
-    static func save(id: String, name: String, doorbell: Bool, jpeg: Data? = nil, event: String? = nil) -> Bool {
+    static func save(id: String, name: String, doorbell: Bool, jpeg: Data? = nil, event: String? = nil, takenAt: Date? = nil) -> Bool {
         guard let defaults = SharedStore.defaults else { return false }
         var all = load()
         var line = all.first { $0.id == id } ?? Line(id: id, name: name, doorbell: doorbell)
         line.name = name
         line.doorbell = doorbell
-        if let jpeg, let dir = container {
+        if let jpeg, let dir = container, !(takenAt.map { taken in line.at.map { $0 > taken } ?? false } ?? false) {
             let safe = id.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "camera"
             let name = "cam-" + String(safe.suffix(80)) + ".jpg"
             guard (try? jpeg.write(to: dir.appendingPathComponent(name), options: .atomic)) != nil else { return false }
             line.file = name
-            line.at = Date()
+            line.at = takenAt ?? Date()
         }
         if let event {
             line.event = event

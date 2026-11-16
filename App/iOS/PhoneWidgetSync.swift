@@ -337,19 +337,29 @@ enum CameraStillPull {
             for id in rest { g.addTask { (id, await CameraStillPull.fetch(host, id, token)) } }
             for await pair in g { if let d = pair.1 { got[pair.0] = d } }
         }
-        var fresh: Set<String> = []
+        var shots: [(cam: NestCameras.Camera, jpeg: Data, takenAt: Date?)] = []
         for cam in cams {
             guard let shot = got[cam.id] else { continue }
             // The Mac's kept picture of a camera whose stream isn't live (it says how old): never taken for the
             // picture now, and dated when it was taken. (Each was dated when it was fetched: the afternoon's picture
             // showed in the widget at a quarter to ten at night, as if it were then.)
             if shot.age > Self.oldest { continue }
-            if shot.age < 5 { CameraStreams.shared.keepStill(cam, shot.jpeg) }
-            PhoneWidgetShare.saveCamera(id: cam.id, name: cam.name, doorbell: cam.doorbell, jpeg: shot.jpeg,
-                                        takenAt: shot.age < 5 ? nil : Date().addingTimeInterval(-shot.age))
-            fresh.insert(cam.id)
+            shots.append((cam, shot.jpeg, shot.age < 5 ? nil : Date().addingTimeInterval(-shot.age)))
         }
-        return fresh
+        // Decoded, and written for the widgets, off the main thread: there, each picture was decoded as its tile drew
+        // it, and the widgets' list and pictures written one camera after another as the app came back.
+        let ready = shots
+        let images = await Task.detached(priority: .utility) { () -> [String: UIImage] in
+            var images: [String: UIImage] = [:]
+            for s in ready {
+                // Only a picture of now is the tile's (below).
+                if s.takenAt == nil, let i = UIImage(data: s.jpeg) { images[s.cam.id] = i.preparingForDisplay() ?? i }
+                PhoneWidgetShare.saveCamera(id: s.cam.id, name: s.cam.name, doorbell: s.cam.doorbell, jpeg: s.jpeg, takenAt: s.takenAt)
+            }
+            return images
+        }.value
+        for s in ready where s.takenAt == nil { CameraStreams.shared.keepStill(s.cam, s.jpeg, image: images[s.cam.id]) }
+        return Set(ready.map { $0.cam.id })
     }
 
     /// The oldest picture from the Mac put in the widget (a camera that has been off longer keeps what it has).

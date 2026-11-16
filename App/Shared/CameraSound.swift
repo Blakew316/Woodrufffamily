@@ -22,6 +22,9 @@ final class CameraSound: NSObject, RTCAudioDevice {
     private var recordingReady = false
     private var recordingOn = false      // never opens the microphone; only answers WebRTC
     private var speakerOn = false
+    /// The speaker's start stopped another app's sound (a podcast, say): it's told it can carry on once the speaker
+    /// stops. (Only with `speakerLock` held.)
+    private var stoppedOthers = false
     /// Cameras whose sound is on (see `want`).
     private var wanted = 0
     private var observing = false
@@ -115,8 +118,10 @@ final class CameraSound: NSObject, RTCAudioDevice {
 
     private func startSpeaker() {
         let session = AVAudioSession.sharedInstance()
+        let others = session.isOtherAudioPlaying
         try? session.setCategory(.playback, mode: .moviePlayback)
-        try? session.setActive(true)
+        let active = (try? session.setActive(true)) != nil
+        if others && active { stoppedOthers = true }
         guard let u = unit ?? makeUnit() else { return }
         unit = u
         if AudioOutputUnitStart(u) == noErr {
@@ -127,6 +132,13 @@ final class CameraSound: NSObject, RTCAudioDevice {
     private func stopSpeaker() {
         if let u = unit { AudioOutputUnitStop(u) }
         lock.lock(); speakerOn = false; lock.unlock()
+        // The sound the speaker stopped carries on (a podcast the doorbell's sound stopped never came back). Not while
+        // a film is open in the app's player, whose sound would stop with it: its note (`PlayCrumb`) is kept from when
+        // the film opens until it closes.
+        if stoppedOthers, UserDefaults.standard.object(forKey: "playing.crumb") == nil {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+        stoppedOthers = false
     }
 
     /// Apple's RemoteIO unit, output only: 16-bit mono at 48 kHz in (WebRTC's playout format); the unit converts.

@@ -627,6 +627,9 @@ final class NestAlerts {
                 var focus: CGRect?
                 var shown: URL?
                 var made: (file: URL, focus: CGRect?, image: CGImage, still: Data?, clipTime: Double?)?
+                // The camera's kept picture (nothing of the moment came, and it can be ten minutes old): when it was
+                // taken. The push carries it ("pt"), so the widgets here and on the iPhones say that time, not now.
+                var keptAt = got?.source == .kept ? CameraStreams.shared.stillAt[camera] : nil
                 // Where who or what was seen is, so the small picture zooms in there as Google Home's does. A frame
                 // picked from the stream says itself: where the person is in it, or where it differs from the scene.
                 // Any other picture: where the camera's picture changed around the event (the stream's last few seconds,
@@ -644,8 +647,12 @@ final class NestAlerts {
                 var what = got.map { race.text($0.source) } ?? "none"
                 if made == nil, let jpeg = CameraStreams.shared.recentStill(camera, within: EventPicture.keptStillMost),
                    let u = CameraEventMedia.jpegFile(jpeg, name: "frame-kept-\(short)") {
+                    let at = CameraStreams.shared.stillAt[camera]
                     made = await CameraEventMedia.keepEventPicture(u, key: short, title: title, moved: moved)
-                    if made != nil { PushRelay.log.notice("picture for \(body, privacy: .public): \(got == nil ? "none came" : "it couldn’t be read", privacy: .public), the camera’s latest picture instead") }
+                    if made != nil {
+                        keptAt = at
+                        PushRelay.log.notice("picture for \(body, privacy: .public): \(got == nil ? "none came" : "it couldn’t be read", privacy: .public), the camera’s latest picture instead")
+                    }
                     what = EventPicture.Source.kept.text
                 }
                 if made == nil { what = "none" }
@@ -657,13 +664,14 @@ final class NestAlerts {
                     // The picture is a frame of Google's clip: how far in, so an iPhone that attaches the clip itself
                     // (away from home, where this Mac's picture can't be fetched) shows that frame, framed the same.
                     if let t = made.clipTime { c.userInfo["t"] = String(format: "%.2f", t) } else { c.userInfo["t"] = nil }
+                    if let keptAt { c.userInfo["pt"] = String(format: "%.0f", keptAt.timeIntervalSince1970) } else { c.userInfo["pt"] = nil }
                     let info = c.userInfo.reduce(into: [String: String]()) { out, kv in if let k = kv.key as? String, let v = kv.value as? String { out[k] = v } }
                     let budget = PushRelay.thumbnailBudget(id: id, title: c.title, body: c.body, userInfo: info, sound: c.sound != nil, passive: again)
                     // Many small encodes to find the biggest that fits: off the main thread.
                     let image = made.image, framing = focus
                     thumb = await Task.detached(priority: .userInitiated) { CameraEventMedia.pushThumbnail(image, focus: framing, budget: budget) }.value
                 }
-                if let still, MacCameraShare.save(id: camera, name: macCam?.name ?? body, doorbell: macCam?.doorbell ?? false, jpeg: still) {
+                if let still, MacCameraShare.save(id: camera, name: macCam?.name ?? body, doorbell: macCam?.doorbell ?? false, jpeg: still, takenAt: keptAt) {
                     WidgetCenter.shared.reloadTimelines(ofKind: MacCameraShare.kind); WidgetCenter.shared.reloadTimelines(ofKind: "com.woodruff.family.widget.tvs")
                 }
                 // The latest event, for Send Test Camera Alert.

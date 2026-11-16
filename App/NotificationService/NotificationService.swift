@@ -24,6 +24,8 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
     private var widget: WidgetLine?
     /// The alert's picture as a still for the widgets, once a better one than the push's has come.
     private var betterStill: Data?
+    /// When that was taken, when it's the Mac's kept picture of the camera rather than the moment (the push's "pt").
+    private var betterStillAt: Date?
 
     private struct WidgetLine {
         var camera: String
@@ -58,6 +60,9 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
         // More than two minutes after its event: the Mac makes such an alert quiet (it went stale while it was made),
         // and an update that reaches this iPhone that late is old news too. Either stays as quiet as its push.
         let stale = happened.map { Date().timeIntervalSince($0) > 120 } ?? false
+        // The Mac's picture is the camera's kept one, not the moment (nothing newer came): when it was taken. The widgets
+        // say that time, and never put it over a newer picture (it can be ten minutes old).
+        let keptAt = text("pt").flatMap { Double($0) }.map { Date(timeIntervalSince1970: $0) }
         if repeated {
             c.sound = nil
             c.interruptionLevel = .passive
@@ -99,7 +104,8 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
         // The widgets' line has the event and the push's picture at once (they reload when the alert is shown): the
         // doorbell's Live Activity, which the Mac starts a moment after this push, shows this ring, not an older one.
         let line = Self.widgetLine(camera: camera, name: request.content.body, ring: text("ring") != nil)
-        PhoneWidgetShare.saveCamera(id: line.camera, name: line.name, doorbell: line.doorbell, jpeg: thumbStill, event: Self.tag(title))
+        PhoneWidgetShare.saveCamera(id: line.camera, name: line.name, doorbell: line.doorbell, jpeg: thumbStill, event: Self.tag(title),
+                                    takenAt: keptAt)
         lock.lock(); widget = line; lock.unlock()
 
         Task {
@@ -146,8 +152,9 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
                 // than the push's small picture, which is what they showed when the whole picture didn't come.
                 let size = CameraEventMedia.pixelSize(macClose).map { " (\($0.width)x\($0.height))" } ?? ""
                 self.set([a], "The Mac’s close-up of its subject attached\(size)", source: "the Mac’s close-up", cut: true)
-                if let file = got?.file, let still = await CameraEventMedia.still(file, at: clipTime ?? 1) { self.keep(still: still) }
-                else if let still = await CameraEventMedia.still(macClose) { self.keep(still: still) }
+                if let file = got?.file, let still = await CameraEventMedia.still(file, at: clipTime ?? 1) {
+                    self.keep(still: still, takenAt: got?.fromMac == true ? keptAt : nil)
+                } else if let still = await CameraEventMedia.still(macClose) { self.keep(still: still, takenAt: keptAt) }
             } else if let got {
                 let file = got.file
                 let isClip = file.pathExtension == "mp4"
@@ -178,7 +185,7 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
                     if showsClip, let s = Self.stillAttachment(look.still ?? thumbStill) { all.append(s) }
                     self.set(all, shown == file ? "\(source) attached" : "\(source), close on its subject, attached",
                              source: got.fromMac ? "the Mac’s full picture" : isClip ? "Google’s clip" : "Google’s snapshot", cut: shown != file)
-                    if let still = look.still { self.keep(still: still) }
+                    if let still = look.still { self.keep(still: still, takenAt: got.fromMac ? keptAt : nil) }
                 } else if isClip, let still = look.still, let s = Self.stillAttachment(still) {
                     // The clip itself couldn't go in: its picture does.
                     self.set([s], "The clip’s picture attached", source: "Google’s clip, its picture")
@@ -222,10 +229,11 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
         return !(content?.attachments.isEmpty ?? true)
     }
 
-    /// A better still for the widgets than the push's, unless the alert has already gone.
-    private func keep(still: Data) {
+    /// A better still for the widgets than the push's, unless the alert has already gone. [takenAt]: when it was taken,
+    /// when that wasn't the moment (the Mac's kept picture).
+    private func keep(still: Data, takenAt: Date? = nil) {
         lock.lock()
-        if handler != nil { betterStill = still }
+        if handler != nil { betterStill = still; betterStillAt = takenAt }
         lock.unlock()
     }
 
@@ -269,8 +277,8 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
     /// still when a better one than the push's came (the push's, and the red tag, went in when it arrived), and only
     /// the widgets showing this camera reload (the Mac Studio's push reloads them again shortly, in case iOS put this
     /// reload off).
-    private static func updateWidgets(_ line: WidgetLine, still: Data?) {
-        if let still { PhoneWidgetShare.saveCamera(id: line.camera, name: line.name, doorbell: line.doorbell, jpeg: still) }
+    private static func updateWidgets(_ line: WidgetLine, still: Data?, takenAt: Date?) {
+        if let still { PhoneWidgetShare.saveCamera(id: line.camera, name: line.name, doorbell: line.doorbell, jpeg: still, takenAt: takenAt) }
         PhoneWidgetShare.reloadWidgets(showing: line.camera)
     }
 
@@ -283,12 +291,12 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
     /// however it ends (picture, hard stop or out of time): the extension can be stopped once the alert is handed back.
     private func finish(noting: Bool = true) {
         lock.lock()
-        let h = handler, c = content, note = what, line = widget, still = betterStill
+        let h = handler, c = content, note = what, line = widget, still = betterStill, stillAt = betterStillAt
         let alert = entry, picture = source, close = cut
         handler = nil
         lock.unlock()
         guard let h, let c else { return }
-        if let line { Self.updateWidgets(line, still: still) }
+        if let line { Self.updateWidgets(line, still: still, takenAt: stillAt) }
         if noting { CameraEventMedia.noteLastPush(note) }
         // Its line in the family's log, which the app passes on.
         if noting, let alert {

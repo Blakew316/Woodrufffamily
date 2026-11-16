@@ -78,7 +78,10 @@ final class NativeRTC: NSObject, RTCPeerConnectionDelegate, RTCVideoViewDelegate
         DispatchQueue.main.async { [weak self] in self?.onSize?(size) }
     }
 
-    /// A fresh connection and its offer for Google (audio, then video, then a data channel, as Google wants).
+    /// A fresh connection and its offer for Google (audio, then video, then a data channel, as Google wants). On the
+    /// main thread, as everything else that changes the connection is (`stop`, `attach`, `sound`): made anywhere else,
+    /// a pause at the same moment could close the new connection halfway or leave the old one open.
+    @MainActor
     func offer() async throws -> String {
         stop()
         let config = RTCConfiguration()
@@ -108,7 +111,8 @@ final class NativeRTC: NSObject, RTCPeerConnectionDelegate, RTCVideoViewDelegate
         return sdp.sdp
     }
 
-    /// Google's answer.
+    /// Google's answer (on the main thread too).
+    @MainActor
     func answer(_ sdp: String) async throws {
         guard let pc else { return }
         try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
