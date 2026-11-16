@@ -109,6 +109,16 @@ final class CameraShare {
     private var publishing: Task<Void, Never>?
     /// `start` again in a little while, while the share couldn't start (`startLater`).
     private var retrying: Task<Void, Never>?
+    /// When each alert's picture was taken, when it isn't the moment (the camera's kept picture, up to ten minutes old):
+    /// said with it (GET /event and /close), so an iPhone's widgets date it then, not as now.
+    private var pictureTaken: [String: Date] = [:]
+
+    /// The picture this Mac keeps for the alert [key] is the camera's kept one, taken at [at]; nil: it's the moment.
+    func notePictureTaken(_ key: String, at: Date?) {
+        pictureTaken[key] = at
+        // (An iPhone asks within minutes: two hours' worth is plenty.)
+        pictureTaken = pictureTaken.filter { Date().timeIntervalSince($0.value) < 7200 }
+    }
 
     /// An alert went out (its picture already kept for GET /event): the Apple TVs show it on their next ask. Only on
     /// the Mac that shares the cameras (the hub). Kept while the share is being started again too (its network went
@@ -280,7 +290,7 @@ final class CameraShare {
             let what = close ? "close-up" : "picture", who = Self.asker(request)
             let sent = jpeg.map { "\($0.count / 1024) KB sent" } ?? "none kept"
             PushRelay.log.notice("event \(id, privacy: .public): its \(what, privacy: .public) asked for by \(who, privacy: .public), \(sent, privacy: .public)")
-            if let jpeg { return reply(c, "200 OK", jpeg) }
+            if let jpeg { return reply(c, "200 OK", jpeg, taken: pictureTaken[id]) }
             return reply(c, "404 Not Found", nil)
         }
         // GET /history?id=<camera>&k=<key>: the camera's last events, newest first (its page lists them).
@@ -333,8 +343,11 @@ final class CameraShare {
         return jpeg
     }
 
-    private func reply(_ c: NWConnection, _ status: String, _ jpeg: Data?, type: String = "image/jpeg") {
-        var out = Data("HTTP/1.1 \(status)\r\nContent-Type: \(type)\r\nContent-Length: \(jpeg?.count ?? 0)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".utf8)
+    /// [taken]: when the picture was taken, when it isn't the moment, in X-Picture-Taken (seconds since 1970). An iPhone
+    /// from before doesn't look for it.
+    private func reply(_ c: NWConnection, _ status: String, _ jpeg: Data?, type: String = "image/jpeg", taken: Date? = nil) {
+        let when = taken.map { String(format: "X-Picture-Taken: %.0f\r\n", $0.timeIntervalSince1970) } ?? ""
+        var out = Data("HTTP/1.1 \(status)\r\nContent-Type: \(type)\r\nContent-Length: \(jpeg?.count ?? 0)\r\n\(when)Cache-Control: no-store\r\nConnection: close\r\n\r\n".utf8)
         if let jpeg { out.append(jpeg) }
         c.send(content: out, completion: .contentProcessed { _ in c.cancel() })
     }

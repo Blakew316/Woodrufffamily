@@ -114,9 +114,9 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
             // The Mac Studio's own close-up of who or what was seen, asked for at the same time as its whole picture:
             // cut there from the camera's full-size frame, and a small file, so it comes quickly even far from home
             // and nothing large is decoded here (this step has little memory).
-            let closeUp = Slot<URL>(), whole = Slot<(file: URL, fromMac: Bool)>()
+            let closeUp = Slot<URL>(), whole = Slot<(file: URL, fromMac: Bool, takenAt: Date?)>()
             let closeTask: Task<Void, Never>? = thumb != nil && macFocus != nil ? Task {
-                closeUp.set(await CameraEventMedia.fromMac(key: key, deadline: deadline, close: true))
+                closeUp.set(await CameraEventMedia.fromMac(key: key, deadline: deadline, close: true)?.file)
             } : nil
             if closeTask == nil { closeUp.set(nil) }
             // The Mac Studio's full picture of the event (the moment it picked, with where its subject is), else

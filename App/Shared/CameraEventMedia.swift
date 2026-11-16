@@ -186,11 +186,12 @@ enum CameraEventMedia {
 
     /// The event's picture the Mac Studio kept for [key] (full size, the moment it alerted for), from whichever of its
     /// addresses answers first; asked again until [deadline] (the Mac may still be making it, or the network is
-    /// changing). Saved as the event's snapshot, nil when it can't be had.
+    /// changing). Saved as the event's snapshot, nil when it can't be had. [takenAt]: when it was taken, when the Mac
+    /// says it isn't the moment (the camera's kept picture, when nothing of the moment came; a Mac from before never says).
     /// [close]: the Mac's close-up of who or what was seen instead (cut from its full-size frame, a small file that
     /// comes quickly even far from home), saved beside the snapshot. Asked for once: with none, the caller cuts its
     /// own from the whole picture.
-    static func fromMac(key: String, deadline: Date, close: Bool = false) async -> URL? {
+    static func fromMac(key: String, deadline: Date, close: Bool = false) async -> (file: URL, takenAt: Date?)? {
         guard let s = store, let token = s.string(forKey: "cam.shareToken"), !token.isEmpty, let f = folder else { return nil }
         let hosts = (s.string(forKey: "cam.shareHosts") ?? "").split(separator: ",").map(String.init).filter { !$0.isEmpty }
         guard !hosts.isEmpty, key.allSatisfy(\.isHexDigit) else { return nil }
@@ -205,12 +206,12 @@ enum CameraEventMedia {
             // until the deadline.)
             let answered = Answered()
             let idle = min(left, 1.5)
-            let jobs: [@Sendable () async -> Data?] = hosts.map { h in
+            let jobs: [@Sendable () async -> (jpeg: Data, takenAt: Date?)?] = hosts.map { h in
                 { await macEvent(h, key: key, token: token, timeout: idle, close: close, answered: answered) }
             }
-            if let d = await FirstOf<Data>(jobs.count).run(jobs, deadline: deadline) {
+            if let got = await FirstOf<(jpeg: Data, takenAt: Date?)>(jobs.count).run(jobs, deadline: deadline) {
                 let file = f.appendingPathComponent(close ? "close-\(key).jpg" : "\(key).jpg")
-                if (try? d.write(to: file, options: .atomic)) != nil { return file }
+                if (try? got.jpeg.write(to: file, options: .atomic)) != nil { return (file, got.takenAt) }
                 return nil
             }
             // The Mac answered, and has no close-up of this event (it made none): nothing to ask again for. (Its
@@ -230,7 +231,8 @@ enum CameraEventMedia {
         var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
     }
 
-    private static func macEvent(_ host: String, key: String, token: String, timeout: Double, close: Bool, answered: Answered) async -> Data? {
+    private static func macEvent(_ host: String, key: String, token: String, timeout: Double, close: Bool,
+                                 answered: Answered) async -> (jpeg: Data, takenAt: Date?)? {
         var c = URLComponents()
         c.scheme = "http"; c.host = host; c.port = sharePort; c.path = close ? "/close" : "/event"
         c.queryItems = [URLQueryItem(name: "id", value: key), URLQueryItem(name: "k", value: token)]
@@ -239,22 +241,25 @@ enum CameraEventMedia {
         r.cachePolicy = .reloadIgnoringLocalCacheData
         guard let (d, resp) = try? await URLSession.shared.data(for: r), let code = (resp as? HTTPURLResponse)?.statusCode else { return nil }
         guard code == 200, d.count > 500 else { answered.set(); return nil }
-        return d
+        // When the picture was taken, in seconds since 1970, when it isn't the moment (`CameraShare`, X-Picture-Taken).
+        let taken = (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "X-Picture-Taken").flatMap { Double($0) }
+        return (d, taken.map { Date(timeIntervalSince1970: $0) })
     }
 
     /// The first picture of the event there is, by [deadline]: Google's clip or snapshot ([google] when it's already
     /// being fetched) or the Mac Studio's picture of it, asked for at the same time. nil when neither came.
+    /// [takenAt]: when the Mac's picture was taken, when the Mac says it isn't the moment (`fromMac`); never Google's.
     /// [prefersMac]: the Mac Studio's picture is the one wanted, whichever comes first (it's the moment the Mac picked
     /// for the alert, with where its subject is; Google's clip is just the clip). Google's is still asked for at the
     /// same time, and used when it has come and the Mac's hasn't a second and a half on (away from home the Mac
     /// can't be reached).
     static func firstPicture(camera: String, eventID: String?, clipURL: String?, key: String, deadline: Date,
-                             google: Task<URL?, Never>? = nil, prefersMac: Bool = false) async -> (file: URL, fromMac: Bool)? {
-        let fromGoogle: @Sendable () async -> (file: URL, fromMac: Bool)? = {
+                             google: Task<URL?, Never>? = nil, prefersMac: Bool = false) async -> (file: URL, fromMac: Bool, takenAt: Date?)? {
+        let fromGoogle: @Sendable () async -> (file: URL, fromMac: Bool, takenAt: Date?)? = {
             let f: URL?
             if let google { f = await google.value }
             else { f = await fetch(camera: camera, eventID: eventID, clipURL: clipURL, key: key, until: deadline) }
-            return f.map { ($0, false) }
+            return f.map { ($0, false, nil) }
         }
         if prefersMac {
             // The Mac's picture is asked for until the deadline. Google's stands in for it only from a second and a
@@ -262,21 +267,21 @@ enum CameraEventMedia {
             // end. (It was given up after a second and a half whatever Google had, which for most of the family's
             // cameras is nothing: an iPhone still waking its network then showed only the push's small picture.)
             let release = min(deadline, Date().addingTimeInterval(1.5))
-            let held: @Sendable () async -> (file: URL, fromMac: Bool)? = {
+            let held: @Sendable () async -> (file: URL, fromMac: Bool, takenAt: Date?)? = {
                 guard let got = await fromGoogle() else { return nil }
                 let wait = release.timeIntervalSinceNow
                 if wait > 0 { try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000)) }
                 return got
             }
-            let wanted: @Sendable () async -> (file: URL, fromMac: Bool)? = {
-                await fromMac(key: key, deadline: deadline).map { ($0, true) }
+            let wanted: @Sendable () async -> (file: URL, fromMac: Bool, takenAt: Date?)? = {
+                await fromMac(key: key, deadline: deadline).map { ($0.file, true, $0.takenAt) }
             }
-            return await FirstOf<(file: URL, fromMac: Bool)>(2).run([held, wanted], deadline: deadline)
+            return await FirstOf<(file: URL, fromMac: Bool, takenAt: Date?)>(2).run([held, wanted], deadline: deadline)
         }
-        let mac: @Sendable () async -> (file: URL, fromMac: Bool)? = {
-            await fromMac(key: key, deadline: deadline).map { ($0, true) }
+        let mac: @Sendable () async -> (file: URL, fromMac: Bool, takenAt: Date?)? = {
+            await fromMac(key: key, deadline: deadline).map { ($0.file, true, $0.takenAt) }
         }
-        return await FirstOf<(file: URL, fromMac: Bool)>(2).run([fromGoogle, mac], deadline: deadline)
+        return await FirstOf<(file: URL, fromMac: Bool, takenAt: Date?)>(2).run([fromGoogle, mac], deadline: deadline)
     }
 
     // MARK: What each alert brought, kept for the camera's page (iPhone and iPad)

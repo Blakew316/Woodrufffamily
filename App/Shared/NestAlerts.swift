@@ -507,6 +507,8 @@ final class NestAlerts {
             // one. An older one isn't the camera now: alerts at a quarter to ten at night went with the drive in
             // daylight, kept from the afternoon, and the widgets were given it as the camera's picture of that moment.
             var keptAt: Date?
+            // The Mac's picture can be the camera's kept one too (nothing of the moment came there): dated then as well.
+            if let got { keptAt = await Self.macPictureTaken(got, id: id, key: short) }
             if file == nil, !shown, let kept = Self.recentPicture(camera) {
                 file = CameraEventMedia.jpegFile(kept.jpeg, name: "kept-\(short)")
                 if file != nil { how = "the camera’s latest picture"; keptAt = kept.at }
@@ -569,7 +571,8 @@ final class NestAlerts {
             guard got == nil, let late = await fetching.value else { return }
             let lateLook = await CameraEventMedia.stillAndFocus(late.file, title: title)
             if let jpeg = lateLook.still {
-                PhoneWidgetShare.saveCamera(id: camera, name: body, doorbell: doorbell, jpeg: jpeg)
+                let lateTaken = await Self.macPictureTaken(late, id: id, key: short)
+                PhoneWidgetShare.saveCamera(id: camera, name: body, doorbell: doorbell, jpeg: jpeg, takenAt: lateTaken)
                 PhoneWidgetShare.reloadWidgets(showing: camera)
             }
             guard !CameraEventMedia.pushArrived(short) else { return }
@@ -637,6 +640,8 @@ final class NestAlerts {
                 let picked = got?.source == .moment ? race.momentPick : nil
                 let moved = picked?.moved ?? StreamMoment.moved(camera: camera, happened: happened ?? received)
                 if let got {
+                    // Said with the picture to an iPhone that asks for it (`CameraShare`) from the moment it's kept.
+                    if let keptAt { CameraShare.shared.notePictureTaken(short, at: keptAt) }
                     made = await CameraEventMedia.keepEventPicture(got.file, key: short, title: title, moved: moved,
                                                                    subject: picked?.subject ?? (got.source == .given ? subject : nil))
                 }
@@ -648,6 +653,7 @@ final class NestAlerts {
                 if made == nil, let jpeg = CameraStreams.shared.recentStill(camera, within: EventPicture.keptStillMost),
                    let u = CameraEventMedia.jpegFile(jpeg, name: "frame-kept-\(short)") {
                     let at = CameraStreams.shared.stillAt[camera]
+                    if let at { CameraShare.shared.notePictureTaken(short, at: at) }
                     made = await CameraEventMedia.keepEventPicture(u, key: short, title: title, moved: moved)
                     if made != nil {
                         keptAt = at
@@ -665,6 +671,8 @@ final class NestAlerts {
                     // (away from home, where this Mac's picture can't be fetched) shows that frame, framed the same.
                     if let t = made.clipTime { c.userInfo["t"] = String(format: "%.2f", t) } else { c.userInfo["t"] = nil }
                     if let keptAt { c.userInfo["pt"] = String(format: "%.0f", keptAt.timeIntervalSince1970) } else { c.userInfo["pt"] = nil }
+                    // And to an iPhone that asks for the picture (a picture of the moment in a kept one's place: nothing).
+                    CameraShare.shared.notePictureTaken(short, at: keptAt)
                     let info = c.userInfo.reduce(into: [String: String]()) { out, kv in if let k = kv.key as? String, let v = kv.value as? String { out[k] = v } }
                     let budget = PushRelay.thumbnailBudget(id: id, title: c.title, body: c.body, userInfo: info, sound: c.sound != nil, passive: again)
                     // Many small encodes to find the biggest that fits: off the main thread.
@@ -790,6 +798,17 @@ final class NestAlerts {
         if CameraEventMedia.pushArrived(key) { return true }
         let delivered = await UNUserNotificationCenter.current().deliveredNotifications()
         return delivered.contains { $0.request.identifier == id || ($0.request.content.userInfo["key"] as? String) == key }
+    }
+
+    /// When the Mac's picture of an alert ([got]) was taken, when it's the camera's kept picture rather than the moment:
+    /// as the Mac said with it, else as its push for the alert says ("pt": a Mac from before said it only there). nil
+    /// for Google's picture, the moment itself.
+    static func macPictureTaken(_ got: (file: URL, fromMac: Bool, takenAt: Date?), id: String, key: String) async -> Date? {
+        guard got.fromMac else { return nil }
+        if let at = got.takenAt { return at }
+        let delivered = await UNUserNotificationCenter.current().deliveredNotifications()
+        let push = delivered.first { $0.request.identifier == id || ($0.request.content.userInfo["key"] as? String) == key }
+        return (push?.request.content.userInfo["pt"] as? String).flatMap { Double($0) }.map { Date(timeIntervalSince1970: $0) }
     }
 
     /// [task]'s value if it comes within [seconds], else nil (the task goes on, for whatever waits on it later).
