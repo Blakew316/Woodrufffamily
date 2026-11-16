@@ -157,6 +157,8 @@ final class SettingsSync {
     @ObservationIgnored private var familyMoveTried = Date.distantPast
     /// The starting point has been taken (`prepare`).
     @ObservationIgnored private var prepared = false
+    /// When it was taken: a TV paired before then that only turns up after it isn't one paired here now (`notePairings`).
+    @ObservationIgnored private var preparedAt = Date.distantPast
 
     // Kept on the TVs.
     @ObservationIgnored private var tvRun: Task<Void, Never>?
@@ -191,6 +193,7 @@ final class SettingsSync {
     func prepare(_ fleet: Fleet) {
         guard !prepared, !Demo.isOn else { return }
         prepared = true
+        preparedAt = Date()
         self.fleet = fleet
         _ = currentFamily()
         _ = loadFamilyPairings()   // keys still in the settings from before move to the Keychain
@@ -644,6 +647,11 @@ final class SettingsSync {
         let before = list
         for (id, h) in now where !h.connection.key.isEmpty {
             let was = hubsSeen[id]
+            // Paired before the app opened, yet not here at the starting point: a TV from the Keychain's copy of the
+            // pairings, read a moment later (`Fleet.start`), not one paired here now. Taken as new, it went into the
+            // family's list as the newest word, and a TV forgotten everywhere came back on every device after this one
+            // was opened again (when its Keychain hadn't taken the forgetting).
+            if was == nil && h.addedAt < preparedAt { continue }
             guard was == nil || was?.connection.key != h.connection.key || was?.addedAt != h.addedAt else { continue }
             list[id] = FamilyHub(base: h.connection.base.absoluteString, key: h.connection.key, name: h.name)
         }

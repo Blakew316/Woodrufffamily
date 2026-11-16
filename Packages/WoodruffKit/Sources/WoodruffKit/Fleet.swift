@@ -423,9 +423,20 @@ public final class Fleet {
         if Demo.isOn { return }
         let good = hubs.filter { !$0.connection.key.isEmpty }
         Saved.save("pairings", good)
-        if let data = try? JSONEncoder().encode(good) { Keychain.set(String(decoding: data, as: UTF8.self), for: "pairings") }
+        keepPairingsInKeychain()
         for h in good { Keychain.set(h.connection.key, for: "hub.\(h.id)") }
         pairingsChanged?(good)
+    }
+
+    /// The Keychain's copy of the pairings, as they are now. Writes nothing when the copy is this already.
+    /// [retry]: asked again as the app wakes and every ten minutes. A write the Keychain didn't take (locked) is let go,
+    /// not tried again, and the copy left there could still list a TV forgotten since, which came back from it the next
+    /// time the app opened. Not before the copy has been read as the app opened (`start`): written over first, a TV only
+    /// it has wouldn't be added back.
+    private func keepPairingsInKeychain(retry: Bool = false) {
+        guard !Demo.isOn, !(retry && Fleet.keychainPairingsUnread) else { return }
+        let good = hubs.filter { !$0.connection.key.isEmpty }
+        if let data = try? JSONEncoder().encode(good) { Keychain.set(String(decoding: data, as: UTF8.self), for: "pairings") }
     }
 
     /// Called whenever the pairings change (the Mac app copies them to its app group).
@@ -459,13 +470,20 @@ public final class Fleet {
     }
 
     /// The Keychain's copy of the pairings wasn't read as the app opened (the saved copy was whole): `start` reads it
-    /// in the background and adds any TV only it has.
+    /// in the background and adds any TV only it has. True until then.
     static var keychainPairingsUnread = false
 
     /// The pairings as the Keychain has them (none when it has no copy).
     nonisolated static func pairingsInKeychain() -> [Hub] {
         guard let json = Keychain.get("pairings"), let list = try? JSONDecoder().decode([Hub].self, from: Data(json.utf8)) else { return [] }
         return list
+    }
+
+    /// The Keychain's copy of the pairings as read in the background as the app opened (`start`): a TV only it has is
+    /// added, and from now on the copy is written again when a write to it didn't go through (`keepPairingsInKeychain`).
+    private func keychainPairingsRead(_ list: [Hub]) {
+        Fleet.keychainPairingsUnread = false
+        restorePairings(list)
     }
 
     /// Restores pairings from a copy kept outside the app (the Mac's app group), when the app's own are gone.
@@ -485,11 +503,9 @@ public final class Fleet {
         // The Keychain's copy of the pairings, left unread as the app opened: read off the main thread now, and a TV
         // only it has is added (as a copy kept outside the app would be).
         if Fleet.keychainPairingsUnread {
-            Fleet.keychainPairingsUnread = false
             Task.detached(priority: .utility) { [weak self] in
                 let list = Fleet.pairingsInKeychain()
-                guard !list.isEmpty else { return }
-                await self?.restorePairings(list)
+                await self?.keychainPairingsRead(list)
             }
         }
         if !Demo.isOn { discovery.start() }
@@ -527,6 +543,8 @@ public final class Fleet {
                 guard let self else { return }
                 if tick % 4 == 0 { await self.refreshLibrary() }
                 if tick % 20 == 1 { await self.checkReleases() }
+                // A Keychain copy of the pairings that didn't go through, tried again (`keepPairingsInKeychain`).
+                if tick % 20 == 10 { self.keepPairingsInKeychain(retry: true) }
                 let scanDue = self.lanScannedAt.map({ Date().timeIntervalSince($0) > 600 }) ?? (tick >= 2)
                 #if os(macOS)
                 let mayScan = true
@@ -578,6 +596,8 @@ public final class Fleet {
         // The LG TVs' direct control too: its connections may have died in the sleep without saying so, and the first
         // arrow, OK or Back after it went out on the dead one and was lost. Closed now, the next key connects afresh.
         for r in lgRemotes.values { Task { await r.disconnect() } }
+        // The Keychain may only now take what it refused while the device was locked.
+        keepPairingsInKeychain(retry: true)
         // What was out is no longer waited for (`askDue` asks a hub again only once it has answered).
         inFlight = [:]
         // A miss from before doesn't carry over.
