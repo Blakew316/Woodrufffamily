@@ -189,12 +189,26 @@ final class PushRelay {
             if all != tokens { tokens = all }
             return
         }
+        #if os(iOS)
+        // A new address can come in a launch iOS made in the background, where the settings sync isn't running. It takes
+        // its starting point first (safe to do again), so the address counts as a change made here: taken after it,
+        // the family's older copy on the TVs could put the old address back.
+        if !Demo.isOn {
+            SettingsSync.shared.prepare(Fleet.shared)
+            all = Saved.load(Self.tokensKey, as: [String: Token].self) ?? [:]
+        }
+        #endif
         all[DeviceID.value] = Token(token: hex, env: env, topic: topic, name: name, at: Date().timeIntervalSince1970,
                                     start: all[DeviceID.value]?.start ?? pendingStart,
                                     widgets: all[DeviceID.value]?.widgets ?? pendingWidgets,
                                     widgetCameras: all[DeviceID.value]?.widgetCameras ?? pendingWidgetCameras)
         tokens = all
         Saved.save(Self.tokensKey, all)
+        #if os(iOS)
+        // Sent on at once, onto the TVs, where the Mac Studio reads it (also from the background, with time asked for
+        // to finish): only for a new address, so an unchanged one costs nothing.
+        if !Demo.isOn { Task { await SettingsSync.shared.syncNow() } }
+        #endif
     }
 
     func didFail(_ error: Error) { lastError = error.localizedDescription }
@@ -753,6 +767,18 @@ final class PushRelay {
 #if os(iOS) || os(tvOS)
 /// Receives the iPhone's push address from iOS.
 final class PushAppDelegate: NSObject, UIApplicationDelegate {
+    #if os(iOS)
+    /// Every launch signs up for pushes, also one iOS makes in the background (to look for camera alerts, to refresh the
+    /// widgets), where the app's own launch steps never run. An iPhone moved to the other push service (the Mac Studio's
+    /// build installed over TestFlight's, or the other way round) has a new address, and until the Macs have it its
+    /// alerts and widget pushes stop. Signing up again with the same address changes nothing (`didRegister`).
+    func application(_ application: UIApplication,
+                     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+        MainActor.assumeIsolated { if !Demo.isOn { PushRelay.shared.start() } }
+        return true
+    }
+    #endif
+
     func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
         MainActor.assumeIsolated { PushRelay.shared.didRegister(deviceToken) }
     }
