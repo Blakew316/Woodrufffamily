@@ -36,10 +36,10 @@ builds/<commit>/, tv-builds/<commit>/); ~/Library/Logs/Woodruff Family/ (updater
 deploy-<time>.log for each deploy.sh run, the newest 10 kept).
 
 It signs nothing and never touches a certificate, key, profile or keychain item: deploy.sh does every build and
-signature, and devicectl installs the copy deploy.sh kept. From an Apple TV it reads two things with devicectl:
-which build of the app is there, and the app's own settings file, for the note it keeps while a film is open (the
-copy is read and removed at once); from an iPhone, that settings file alone, for the same note. Apple's
-/usr/bin/python3 (3.9), standard library only. Every effect on the world
+signature, and devicectl installs the copy deploy.sh kept. From an Apple TV or an iPhone it reads two things with
+devicectl: which build of the app is there (an iPhone already on the release's, from TestFlight say, keeps it), and
+the app's own settings file, for the note it keeps while a film is open (the copy is read and removed at once).
+Apple's /usr/bin/python3 (3.9), standard library only. Every effect on the world
 goes through Env, so the tests can replace it.
 """
 
@@ -302,16 +302,16 @@ def without_name(detail, name):
     return detail.split(": ", 1)[1] if name_in(detail) else detail
 
 
-def tv_app_build(doc, text=""):
-    """What `devicectl device info apps --bundle-id` says of Woodruff Family on an Apple TV: (installed, build).
-    From the JSON it writes (the object naming the app's bundle id), else from the table it prints, whose last
-    column is the build. (False, None) when the app isn't there."""
+def tv_app_build(doc, text="", bundle_id=TV_BUNDLE_ID):
+    """What `devicectl device info apps --bundle-id` says of Woodruff Family on an Apple TV (with bundle_id, on an
+    iPhone): (installed, build). From the JSON it writes (the object naming the app's bundle id), else from the table
+    it prints, whose last column is the build. (False, None) when the app isn't there."""
     found = []
 
     def walk(value):
         if isinstance(value, dict):
             keys = dict((str(key).lower(), key) for key in value)
-            if value.get(keys.get("bundleidentifier")) == TV_BUNDLE_ID:
+            if value.get(keys.get("bundleidentifier")) == bundle_id:
                 found.append(value.get(keys.get("bundleversion")))
             for item in value.values():
                 walk(item)
@@ -325,7 +325,7 @@ def tv_app_build(doc, text=""):
         return True, (int(version) if version.isdigit() else None)
     for line in (text or "").splitlines():
         fields = line.split()
-        if TV_BUNDLE_ID in fields:
+        if bundle_id in fields:
             return True, (int(fields[-1]) if fields[-1].isdigit() else None)
     return False, None
 
@@ -1284,6 +1284,7 @@ class Updater(object):
             for record in todo:
                 record["next_try"] = iso(now + timedelta(seconds=UNREACHABLE_RETRY))
             return
+        build = self.release_build()
         for record in todo:
             info = listed.get(record["udid"])
             if info is None or info.get("pairing") not in (None, "", "paired"):
@@ -1298,6 +1299,16 @@ class Updater(object):
                 self.log("iPhone %s: not reachable (tunnel unavailable); next try at %s" % (record.get("name"),
                                                                                          iso(when)))
                 continue
+            # One already on the release's build (from TestFlight, say) keeps it: installing this one over it would
+            # move it to the other push service, and alerts would stop until Woodruff is next opened there.
+            installed, there, error = self.tv_build_there(record["udid"], IPHONE_BUNDLE_ID)
+            self.tick()
+            if error is None and installed and build is not None and there == build:
+                self.phone_installed(record, release, "iPhone", "already has")
+                self.save(True)
+                continue
+            if error:
+                self.log("iPhone %s: %s; installed as before" % (record.get("name"), one_line(error, 200)))
             film, why = self.phone_film(record["udid"])
             self.tick()
             if film:
@@ -1378,14 +1389,14 @@ class Updater(object):
     def tv(self, udid, name=None):
         return self.phone(udid, name, "appletvs")
 
-    def tv_build_there(self, udid):
-        """(installed, build, None): whether Woodruff Family is on that Apple TV and which build of it; (False,
-        None, why) when the Apple TV can't be asked."""
+    def tv_build_there(self, udid, bundle_id=TV_BUNDLE_ID):
+        """(installed, build, None): whether Woodruff Family is on that Apple TV (with bundle_id, that iPhone) and
+        which build of it; (False, None, why) when it can't be asked."""
         tmp = tempfile.mkdtemp(prefix="woodruff-tv.")
         try:
             path = os.path.join(tmp, "apps.json")
             status, out, err = self.env.run(["xcrun", "devicectl", "device", "info", "apps", "--device", udid,
-                                             "--bundle-id", TV_BUNDLE_ID, "--json-output", path], TV_ASK_TIMEOUT)
+                                             "--bundle-id", bundle_id, "--json-output", path], TV_ASK_TIMEOUT)
             doc = read_json(path)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
@@ -1394,7 +1405,7 @@ class Updater(object):
         if status != 0:
             return False, None, "couldn't ask it which build it has: %s" % (first_error(out + "\n" + err) or
                                                                              "devicectl exited %d" % status)
-        installed, build = tv_app_build(doc, out)
+        installed, build = tv_app_build(doc, out, bundle_id)
         return installed, build, None
 
     def tv_settings(self, udid, bundle_id=TV_BUNDLE_ID):

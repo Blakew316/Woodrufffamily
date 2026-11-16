@@ -128,6 +128,8 @@ class FakeEnv(updater.Env):
         self.install = {}                # UDID -> (status, output) for devicectl device install app
         self.phone_settings = {}         # UDID -> the iPhone app's settings there (where its film note is)
         self.phone_copy = {}             # UDID -> (status, output) to fail copying them off every time, or a list
+        self.phone_has = {}              # UDID -> the build of the iPhone app there (None: not there; else 1200)
+        self.phone_apps = {}             # UDID -> (status, output) to fail devicectl device info apps there
         self.tvs = [{"udid": TV1, "name": "Living Room", "pairing": "paired", "tunnel": "disconnected"},
                     {"udid": TV2, "name": "Extra Apple TV", "pairing": "paired", "tunnel": "disconnected"}]
         self.tvs_status = 0
@@ -184,6 +186,17 @@ class FakeEnv(updater.Env):
                 return self.tvs_status, json.dumps(self.tvs), "" if self.tvs_status == 0 else "devicectl failed"
             assert argv[-1] == "devices", argv
             return self.devices_status, json.dumps(self.devices), "" if self.devices_status == 0 else "devicectl failed"
+        if name == "xcrun" and argv[1:5] == ["devicectl", "device", "info", "apps"] and argv[6] in (P1, P2, P3):
+            # Which build of the iPhone app an iPhone has.
+            assert argv[5] == "--device" and argv[7:10] == ["--bundle-id", "com.blakew316.woodruff", "--json-output"], argv
+            if argv[6] in self.phone_apps:
+                return self.phone_apps[argv[6]][0], self.phone_apps[argv[6]][1], ""
+            build = self.phone_has.get(argv[6], 1200)
+            apps = [] if build is None else [{"bundleIdentifier": "com.blakew316.woodruff", "bundleVersion": str(build),
+                                              "version": "1.0", "name": "Woodruff"}]
+            with open(argv[10], "w") as handle:
+                json.dump({"info": {"outcome": "success"}, "result": {"apps": apps, "deviceIdentifier": "x"}}, handle)
+            return 0, "Apps installed:\n", ""
         if name == "xcrun" and argv[1:5] == ["devicectl", "device", "info", "apps"]:
             # Which build of the Apple TV app an Apple TV has.
             assert argv[5] == "--device" and argv[7:10] == ["--bundle-id", updater.TV_BUNDLE_ID, "--json-output"], argv
@@ -246,12 +259,14 @@ class FakeEnv(updater.Env):
             assert argv[1:6] == ["devicectl", "device", "install", "app", "--device"], argv
             assert argv[7:9] == ["--timeout", "240"], argv
             status, out = self.install.get(argv[6], (0, "App installed:\n  bundleID: com.blakew316.woodruff\n"))
+            with open(os.path.join(os.path.dirname(argv[9]), "build.json")) as handle:
+                build = json.load(handle)["build"]
             if argv[6] in (TV1, TV2):
-                with open(os.path.join(os.path.dirname(argv[9]), "build.json")) as handle:
-                    build = json.load(handle)["build"]
                 self.tv_installs.append((argv[6], build))
                 if status == 0:
                     self.tv_has[argv[6]] = build
+            elif status == 0:
+                self.phone_has[argv[6]] = build
             return status, out, ""
         if self.gh and argv[0] == self.gh:
             assert argv[1] == "release" and argv[argv.index("--repo") + 1] == "Blakew316/Woodrufffamily", argv
@@ -1167,8 +1182,13 @@ class IPhoneFilms(UpdaterTest):
         self.assertEqual(self.env.deploys, [self.hub_args()])      # deploy.sh's options as they were
         call = [c for c in self.env.calls if c["argv"][0] == self.deploy_sh][0]
         self.assertEqual(call["env"]["WOODRUFF_DEPLOY_KEEP_IPHONE_ONLY"], "1")
-        # Each iPhone is asked for Woodruff's settings (copied to a temporary file), then given the kept copy.
+        # Each iPhone is asked which build it has and for Woodruff's settings (each written to a temporary file), then
+        # given the kept copy.
         kept = os.path.join(self.builds, NEW, "Woodruff Family.app")
+
+        def ask(udid):
+            return ["xcrun", "devicectl", "device", "info", "apps", "--device", udid, "--bundle-id",
+                    "com.blakew316.woodruff", "--json-output"]
 
         def copy(udid):
             return ["xcrun", "devicectl", "device", "copy", "from", "--device", udid, "--domain-type", "appDataContainer",
@@ -1177,8 +1197,9 @@ class IPhoneFilms(UpdaterTest):
 
         def install(udid):
             return ["xcrun", "devicectl", "device", "install", "app", "--device", udid, "--timeout", "240", kept]
-        self.assertEqual([c["argv"][:14] for c in self.env.calls if c["argv"][0] == "xcrun"],
-                         [copy(P1), install(P1), copy(P2), install(P2)])
+        self.assertEqual([c["argv"][:-1] if c["argv"][-2] in ("--json-output", "--destination") else c["argv"]
+                          for c in self.env.calls if c["argv"][0] == "xcrun"],
+                         [ask(P1), copy(P1), install(P1), ask(P2), copy(P2), install(P2)])
         for udid in (P1, P2):
             self.assertEqual((self.phone(doc, udid)["state"], self.phone(doc, udid)["commit"]), ("current", NEW))
 
@@ -1280,6 +1301,52 @@ class IPhoneFilms(UpdaterTest):
         doc = self.run_once()
         self.assertEqual([self.phone(doc, udid)["state"] for udid in (P1, P2)], ["current", "current"])
         self.assertEqual((self.asked(P1), self.installs()), (0, []))
+
+
+class IPhoneBuilds(UpdaterTest):
+    """An iPhone already on the release's build (from TestFlight, say) keeps it: installing the Mac Studio's over it
+    would move it to the other push service, and its alerts would stop until Woodruff is next opened there. Each iPhone
+    is asked which build it has first; one that can't say is installed as before."""
+
+    def setUp(self):
+        super().setUp()
+        self.configure("hub")
+
+    def installs(self):
+        return [c["argv"][6] for c in self.env.calls if c["argv"][1:5] == ["devicectl", "device", "install", "app"]]
+
+    def asked(self, what, udid):
+        return len([c for c in self.env.calls if c["argv"][1:4] == ["devicectl", "device", what] and c["argv"][6] == udid])
+
+    def test_one_already_on_the_releases_build_isnt_installed_again(self):
+        self.env.phone_has[P1] = 1234                        # the release's build, from TestFlight
+        doc = self.run_once()
+        p1 = self.phone(doc, P1)
+        self.assertEqual((p1["state"], p1["commit"], p1["detail"]), ("current", NEW, "Up to date."))
+        self.assertEqual(self.installs(), [P2])
+        self.assertEqual(self.asked("copy", P1), 0)          # nothing to install, so no film to ask about
+        self.assertIn("iPhone Blake’s iPhone: already has %s" % NEW[:12], self.log_text())
+        calls = len(self.env.calls)
+        self.run_once(5)
+        self.assertEqual(self.env.names(calls), ["git", "pgrep"])
+
+    def test_one_on_another_build_or_without_the_app_is_installed(self):
+        self.env.phone_has[P1] = 1240                        # newer: the release was rolled back
+        self.env.phone_has[P2] = None                        # not there at all
+        doc = self.run_once()
+        self.assertEqual(self.installs(), [P1, P2])
+        self.assertEqual([self.phone(doc, udid)["state"] for udid in (P1, P2)], ["current", "current"])
+
+    def test_one_that_cant_say_which_build_it_has_is_installed_as_before(self):
+        self.env.phone_apps[P1] = (1, "ERROR: The operation couldn’t be completed. (com.apple.dt.CoreDeviceError 1.)")
+        self.env.phone_apps[P2] = (124, "")
+        doc = self.run_once()
+        self.assertEqual(self.installs(), [P1, P2])
+        self.assertEqual([self.phone(doc, udid)["state"] for udid in (P1, P2)], ["current", "current"])
+        log = self.log_text()
+        self.assertIn("iPhone Blake’s iPhone: couldn't ask it which build it has: ERROR: The operation couldn’t be "
+                      "completed. (com.apple.dt.CoreDeviceError 1.); installed as before", log)
+        self.assertIn("iPhone Mia's iPhone: asking it which build it has timed out; installed as before", log)
 
 
 # ------------------------------------------------------------------------------- the hub's app kept open
@@ -2590,6 +2657,15 @@ class AppleTVAnswers(unittest.TestCase):
         self.assertEqual(updater.tv_app_build({"result": {"apps": []}}, "Apps installed:\n"), (False, None))
         other = {"result": {"apps": [{"bundleIdentifier": "com.apple.TVWatchList", "bundleVersion": "9"}]}}
         self.assertEqual(updater.tv_app_build(other), (False, None))
+
+    def test_the_iphone_apps_build(self):
+        phone = {"result": {"apps": [{"bundleIdentifier": "com.blakew316.woodruff", "bundleVersion": "783"}]}}
+        self.assertEqual(updater.tv_app_build(phone, "", "com.blakew316.woodruff"), (True, 783))
+        self.assertEqual(updater.tv_app_build(phone), (False, None))            # not the Apple TV app
+        self.assertEqual(updater.tv_app_build(self.APPS, "", "com.blakew316.woodruff"), (False, None))
+        table = "Woodruff   com.blakew316.woodruff   1.0       783\n"
+        self.assertEqual(updater.tv_app_build(None, table, "com.blakew316.woodruff"), (True, 783))
+        self.assertEqual(updater.tv_app_build(None, self.TABLE, "com.blakew316.woodruff"), (False, None))
 
     def test_a_build_that_isnt_a_number(self):
         doc = {"result": {"apps": [{"bundleIdentifier": "com.blakew316.woodruff.tv", "bundleVersion": "1.0b"}]}}
