@@ -313,7 +313,7 @@ final class OwnPlayer {
             guard let self, self.screen === c, c.presentingViewController == nil, self.presentAttempts == attempt, attempt < 4 else { return }
             self.show(c, tries: 40)
         }
-        top.present(c, animated: true)
+        top.present(UltrawideMode.prepare(c), animated: true)
     }
 
     // MARK: What the film is

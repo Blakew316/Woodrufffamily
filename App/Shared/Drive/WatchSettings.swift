@@ -67,6 +67,7 @@ struct WatchSettingsView: View {
                          : "Films play in Apple’s player. One that stutters there plays in Woodruff’s own from then on."))
                      + (TVFilmSound.ready ? " Woodruff’s player decodes DTS and Dolby TrueHD sound itself, with their overhead sounds when that’s on. It uses FFmpeg and AetherEngine (LGPL) and LibTrueHD." : ""))
             }
+            UltrawideSection()
             // The TV this Apple TV is plugged into: a film neither player here can play is played by that TV's own
             // player (`TVHandOff`). Each Apple TV keeps its own choice.
             Section {
