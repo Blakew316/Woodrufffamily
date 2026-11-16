@@ -84,6 +84,7 @@ class DeployHarness(unittest.TestCase):
     def deploy(self, *args, **kw):
         env = {"PATH": self.bin + ":/usr/bin:/bin", "HOME": os.path.join(self.tmp, "home"), "FAKE": self.fake,
                "TMPDIR": os.path.join(self.tmp, "t"), "HEAD": HEAD, "LANG": "C"}
+        env.update(kw.get("env", {}))   # what the updater adds
         proc = subprocess.run([BASH, os.path.join(self.repo, "scripts", "deploy.sh")] + list(args),
                               cwd=kw.get("cwd", self.tmp), env=env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
@@ -344,6 +345,50 @@ class SigningRetries(DeployHarness):
         self.assertEqual(status, 0, out)
         self.assertEqual([r[:2] for r in self.rows(self.results)], [["testflight", "ok"]])
         return out
+
+    def keep(self, works=True, **environ):
+        """deploy.sh iphone --keep-iphone: its results, and where it kept the app."""
+        kept = os.path.join(self.tmp, "kept")
+        status, out = self.deploy("--branch", "release", "--xcode-signing", "iphone", "--keep-iphone", kept,
+                                  "--no-launch", "--results", self.results, env=environ)
+        self.assertEqual(status, 0 if works else 1, out)
+        return self.rows(self.results), kept, out
+
+    def iphone_installs(self):
+        return [line for line in self.calls() if line.startswith("xcrun [devicectl] [device] [install]")]
+
+    def test_iphone_kept_for_the_updater_when_it_asks(self):
+        # With WOODRUFF_DEPLOY_KEEP_IPHONE_ONLY (the updater), the kept copy is installed nowhere: the updater installs
+        # it on each iPhone once no film is open there (an install closes the app).
+        self.tool("ditto", LOG + 'cp -R "$1" "$2"\n')
+        rows, kept, out = self.keep(WOODRUFF_DEPLOY_KEEP_IPHONE_ONLY="1")
+        self.assertEqual([r[:3] for r in rows], [["iphone-build", "ok", HEAD]])
+        self.assertTrue(rows[0][3].endswith(", kept in " + kept), rows[0][3])
+        self.assertEqual(self.iphone_installs(), [])
+        self.assertIn("installed nowhere: the updater installs it on each iPhone once no film is open there", out)
+        self.assertTrue(os.path.isdir(os.path.join(kept, "Woodruff Family.app")))
+        with open(os.path.join(kept, "build.json")) as handle:
+            meta = json.load(handle)
+        self.assertEqual((meta["commit"], meta["build"]), (HEAD, 412))
+        self.assertEqual(meta["devices"], [{"udid": UDID, "name": "Family iPhone"}])
+
+    def test_iphone_kept_and_installed_without_it(self):
+        # --keep-iphone by itself is as it was: kept, and installed here too.
+        self.tool("ditto", LOG + 'cp -R "$1" "$2"\n')
+        rows, kept, out = self.keep()
+        self.assertEqual([r[:3] for r in rows], [["iphone-build", "ok", HEAD], ["iphone", "installed", UDID]])
+        self.assertEqual(len(self.iphone_installs()), 1)
+        self.assertTrue(os.path.isdir(os.path.join(kept, "Woodruff Family.app")))
+
+    def test_iphone_that_couldnt_be_kept_is_installed_here_as_always(self):
+        # Asked to keep it only, but it couldn't be kept: the updater would have nothing to install, so it's installed
+        # here, as always, and the iPhones still update.
+        self.tool("ditto", LOG + 'echo "ditto: No space left on device" >&2; exit 1\n')
+        rows, kept, out = self.keep(works=False, WOODRUFF_DEPLOY_KEEP_IPHONE_ONLY="1")
+        self.assertIn("PROBLEM: couldn't keep the signed iPhone app in " + kept, out)   # said, as before
+        self.assertEqual([r[:3] for r in rows], [["iphone-build", "ok", HEAD], ["iphone", "installed", UDID]])
+        self.assertIn(", but couldn't be kept in " + kept, rows[0][3])
+        self.assertEqual(len(self.iphone_installs()), 1)
 
     def test_iphone_without_the_widgets_push(self):
         self.refuse("widgets-push")

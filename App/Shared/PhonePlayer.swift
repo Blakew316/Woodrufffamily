@@ -304,10 +304,11 @@ final class PhonePlayback {
 /// answering) leaves no report anywhere on an Apple TV: so the next launch says what was playing, how far in and how
 /// the memory stood, in the Macs' log.
 ///
-/// The Mac Studio's updater reads this note off each Apple TV before it installs a new build there (an install
-/// closes the app): one written in the last minute and a half means a film is on screen, and that Apple TV is left
-/// alone until it isn't (`film_on_screen` in scripts/updater.py). So it stays as it is: written as a film opens,
-/// again every ten seconds while the film is on screen, removed as the film closes, under this key, with `at`.
+/// The Mac Studio's updater reads this note off each Apple TV and iPhone before it installs a new build there (an
+/// install closes the app): one written in the last minute and a half means a film is on screen, and that Apple TV or
+/// iPhone is left alone until it isn't (`film_on_screen` in scripts/updater.py). So it stays as it is: written as a
+/// film opens, again every ten seconds while the film is on screen, removed as the film closes, under this key, with
+/// `at`.
 @MainActor
 enum PlayCrumb {
     private static let key = "playing.crumb"
@@ -316,25 +317,26 @@ enum PlayCrumb {
         let crumb: [String: Any] = ["title": title, "stage": stage, "detail": detail, "at": Date().timeIntervalSince1970,
                                     "build": AppBuild.label]
         UserDefaults.standard.set(crumb, forKey: key)
-        #if os(tvOS)
+        #if os(iOS) || os(tvOS)
         keepFresh()
         #endif
     }
 
     static func clear() {
         UserDefaults.standard.removeObject(forKey: key)
-        #if os(tvOS)
+        #if os(iOS) || os(tvOS)
         keeper?.invalidate()
         keeper = nil
         #endif
     }
 
-    #if os(tvOS)
+    #if os(iOS) || os(tvOS)
     private static var keeper: Timer?
 
-    /// The note's time, renewed every ten seconds for as long as a film is open and the app is on screen, also while
-    /// the film is stopped (Apple's player only says where it is while it plays): a film stopped for a while is
-    /// still a film on screen to the Mac Studio's updater. With the app put away nothing runs, and the note ages.
+    /// The note's time, renewed every ten seconds for as long as a film is open and the app runs, also while the film
+    /// is stopped (Apple's player only says where it is while it plays) and, on the iPhone, while it's in picture in
+    /// picture: a film stopped for a while is still a film on screen to the Mac Studio's updater. With the app put
+    /// away nothing runs, and the note ages.
     private static func keepFresh() {
         guard keeper == nil else { return }
         keeper = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { _ in

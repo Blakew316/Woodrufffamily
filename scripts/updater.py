@@ -9,7 +9,8 @@ and does every build and install with scripts/deploy.sh:
   hub       The Mac Studio the iPhones and Apple TVs are paired with. Builds and installs the Mac app and shares
             that build in iCloud Drive; builds and signs the iPhone app once per release, keeps that signed copy in
             builds/<commit>/, and installs it on each paired iPhone whenever it's reachable (it never opens the
-            app there), until every iPhone has it. The Apple TV app the same way (tv-builds/<commit>/), over the
+            app there), until every iPhone has it: not while a film is open in Woodruff there, when that can be read
+            off the iPhone (an install closes the app). The Apple TV app the same way (tv-builds/<commit>/), over the
             home network: an install closes the app, so each Apple TV is asked first whether a film is on screen,
             and is left alone until it isn't. Its Mac app sends the family's camera alerts: when two checks 4
             minutes or more apart find it closed, it's opened again (never while a deploy.sh runs).
@@ -26,7 +27,7 @@ It never replaces the Mac app while someone is using it (Woodruff Family frontmo
 for at most 30 minutes after first seeing the release, and a Mac on battery under 30% doesn't build. After a
 failure a part waits 15 min, 30 min, 1 h, 2 h, 4 h, then 8 h between tries; a new release starts over, and Check
 for Updates Now in the Mac app tries each again at once. An iPhone
-or Apple TV that isn't reachable is tried every 10 minutes, an Apple TV with a film playing at every check. A
+or Apple TV that isn't reachable is tried every 10 minutes, one with a film playing at every check. A
 rollback is a release older than what's installed: it's installed like any other.
 
 Files: ~/Library/LaunchAgents/com.woodruff.family.updater.plist; ~/Library/Application Support/Woodruff Family/
@@ -37,7 +38,8 @@ deploy-<time>.log for each deploy.sh run, the newest 10 kept).
 It signs nothing and never touches a certificate, key, profile or keychain item: deploy.sh does every build and
 signature, and devicectl installs the copy deploy.sh kept. From an Apple TV it reads two things with devicectl:
 which build of the app is there, and the app's own settings file, for the note it keeps while a film is open (the
-copy is read and removed at once). Apple's /usr/bin/python3 (3.9), standard library only. Every effect on the world
+copy is read and removed at once); from an iPhone, that settings file alone, for the same note. Apple's
+/usr/bin/python3 (3.9), standard library only. Every effect on the world
 goes through Env, so the tests can replace it.
 """
 
@@ -70,6 +72,15 @@ TV_BUNDLE_ID = "com.blakew316.woodruff.tv"
 TV_SETTINGS = "Library/Preferences/%s.plist" % TV_BUNDLE_ID
 TV_FILM_NOTE = "playing.crumb"
 TV_OPEN_NOTE = "open.crumb"
+# The iPhone app keeps the same note in its own settings while a film is open in its player. An iPhone where it can be
+# read and is fresh is left alone like an Apple TV; one where it can't be read (a TestFlight build's can't be, from
+# here) is installed on as before.
+IPHONE_BUNDLE_ID = "com.blakew316.woodruff"
+# deploy.sh, with this in its environment, keeps the iPhone app without installing it: the updater installs the kept
+# copy, on each iPhone once no film is open there. An environment variable, not an option: a deploy.sh from before it
+# (a rollback) ignores it and installs as it always did, where an option it doesn't know would stop it building at all.
+KEEP_IPHONE_ONLY = "WOODRUFF_DEPLOY_KEEP_IPHONE_ONLY"
+COPY_TIMED_OUT = "asking it whether a film is playing timed out"
 RELEASE_BRANCH = "release"
 ROLES = ("hub", "follower")
 PYTHON = "/usr/bin/python3"
@@ -103,6 +114,8 @@ TV_OPEN_FRESH = 60           # seconds: the app's own note newer than this means
 TV_OPEN_AHEAD = 30           # ... and one stamped up to this far ahead of this Mac's clock still counts
 TV_FILM_TRIES = 3            # the settings file is copied off the Apple TV up to this many times,
 TV_FILM_PAUSE = 2            # this many seconds apart (a copy fails now and then)
+IPHONE_FILM_AHEAD = 10 * 60  # an iPhone's film note stamped further ahead of this Mac's clock doesn't count: one that
+                             # can't age (left by an app that ended) mustn't hold an iPhone for good
 NO_TV_WAIT = 6 * 3600        # no Apple TV is paired with this Mac: looked for again this often
 COURTESY_IDLE = 120          # seconds without input before the app counts as not in use
 COURTESY_RUNS = 6             # checks in a row the Mac app is left alone while in use (~30 minutes awake)
@@ -317,16 +330,20 @@ def tv_app_build(doc, text=""):
     return False, None
 
 
-def film_on_screen(settings, now):
-    """The Apple TV app's settings say a film is on screen now: its note (TV_FILM_NOTE) is there and was written in
-    the last TV_FILM_FRESH seconds. The app writes it as a film opens, again every ten seconds while the film is on
-    screen (playing or stopped), and removes it as the film closes; the note of an app that was put away or ended
-    isn't renewed, so it stops counting. One stamped later than now (the clocks disagree) counts as on screen."""
+def film_on_screen(settings, now, ahead=None):
+    """The Apple TV app's settings (or the iPhone app's) say a film is on screen now: its note (TV_FILM_NOTE) is there
+    and was written in the last TV_FILM_FRESH seconds. The app writes it as a film opens, again every ten seconds while
+    the film is on screen (playing or stopped), and removes it as the film closes; the note of an app that was put away
+    or ended isn't renewed, so it stops counting. One stamped later than now (the clocks disagree) counts as on screen,
+    unless it's more than ahead seconds later (an iPhone's: IPHONE_FILM_AHEAD)."""
     note = settings.get(TV_FILM_NOTE) if isinstance(settings, dict) else None
     at = note.get("at") if isinstance(note, dict) else None
     if isinstance(at, bool) or not isinstance(at, (int, float)):
         return False
-    return now.timestamp() - float(at) < TV_FILM_FRESH
+    age = now.timestamp() - float(at)
+    if ahead is not None and age < -ahead:
+        return False
+    return age < TV_FILM_FRESH
 
 
 def app_on_screen(settings, now):
@@ -1019,8 +1036,9 @@ class Updater(object):
 
     # ---------------------------------------------------------------- deploy.sh
 
-    def deploy(self, args, idle_until=None):
-        """Runs deploy.sh with args and --results; (status, results, log)."""
+    def deploy(self, args, idle_until=None, keep_iphone_only=False):
+        """Runs deploy.sh with args and --results; (status, results, log). keep_iphone_only: the iPhone app it builds
+        is kept, not installed (install_kept installs it, on each iPhone once no film is open there)."""
         results = self.files["results"]
         os.makedirs(os.path.dirname(results), exist_ok=True)
         with open(results, "w"):
@@ -1032,6 +1050,8 @@ class Updater(object):
             # that change reads the time (IDLE_UNTIL), which a long build used up.
             extra["WOODRUFF_DEPLOY_IDLE_FOR"] = str(COURTESY_WAIT)
             extra["WOODRUFF_DEPLOY_IDLE_UNTIL"] = str(int(idle_until.timestamp()))
+        if keep_iphone_only:
+            extra[KEEP_IPHONE_ONLY] = "1"
         argv = [self.deploy_sh] + list(args) + ["--results", results]
         self.log("running deploy.sh %s (log %s)" % (" ".join(args), log))
         status, _, _ = self.env.run(argv, DEPLOY_TIMEOUT, cwd=self.repo, env=extra, output=log)
@@ -1234,7 +1254,9 @@ class Updater(object):
         return devices, None
 
     def install_kept(self, release, kept):
-        """Installs the kept iPhone app on each iPhone that doesn't have this release and whose next try is due."""
+        """Installs the kept iPhone app on each iPhone that doesn't have this release and whose next try is due, and
+        that has no film open in Woodruff's player (phone_film): installing closes the app. One with a film open is
+        asked again at the next check, never waited for any longer than the film is open."""
         now = self.now
         todo = []
         for device in kept["devices"]:
@@ -1268,6 +1290,16 @@ class Updater(object):
                 self.log("iPhone %s: not reachable (tunnel unavailable); next try at %s" % (record.get("name"),
                                                                                          iso(when)))
                 continue
+            film, why = self.phone_film(record["udid"])
+            self.tick()
+            if film:
+                when = self.tv_held(record, "waiting", "A film is playing. It installs once the film is over.",
+                                    TV_FILM_RETRY)
+                self.log("iPhone %s: a film is playing; asked again at %s" % (record.get("name"), iso(when)))
+                self.save(True)
+                continue
+            if why:
+                self.log("iPhone %s: %s; installed as before" % (record.get("name"), one_line(why, 200)))
             record.update(state="pending", detail="Installing.")
             self.save(True)
             self.log("iPhone %s: installing the kept build of %s" % (record.get("name"), release[:12]))
@@ -1282,6 +1314,31 @@ class Updater(object):
                 self.phone_failed(record, "the install failed: %s" % (first_error(out + "\n" + err) or
                                                                        "devicectl exited %d" % status))
             self.save(True)
+
+    def building_for_iphones(self, release):
+        """Says so on each iPhone the build is about to be installed on (install_kept, right after it): one whose next
+        try isn't due yet keeps what it says, and its time."""
+        for phone in self.state["iphones"]:
+            if (phone.get("commit") != release and phone.get("retry", True) and
+                    (due(phone, self.now) or self.requested_now())):
+                phone.update(state="pending", detail="Building the iPhone app.")
+
+    def phone_film(self, udid):
+        """(True or False, None): whether Woodruff on that iPhone has a film open in its player now (its note, as on
+        the Apple TVs: film_on_screen). (False, why) when its settings can't be read: a TestFlight build's can't be from
+        here, nor an older build's, nor an iPhone's that doesn't answer in time, and none of that may keep an iPhone
+        from its update (it's installed as before). A copy fails now and then (the app writing the file that moment),
+        so it's tried a few times, unless it timed out."""
+        why = None
+        for attempt in range(TV_FILM_TRIES):
+            if attempt:
+                self.env.sleep(TV_FILM_PAUSE)
+            settings, why = self.tv_settings(udid, IPHONE_BUNDLE_ID)
+            if why is None:
+                return film_on_screen(settings, self.env.now(), ahead=IPHONE_FILM_AHEAD), None
+            if why == COPY_TIMED_OUT:
+                break
+        return False, why
 
     def iphone_pass(self, release, built):
         """The iPhones that don't have the release yet: from the kept copy, else by building it (iphone part)."""
@@ -1298,13 +1355,15 @@ class Updater(object):
                     phone.update(state="pending", detail="Waiting for the Mac to charge before building.")
             return
         folder = os.path.join(self.files["builds"], release)
-        for phone in self.state["iphones"]:
-            if phone.get("commit") != release and phone.get("retry", True):
-                phone.update(state="pending", detail="Building the iPhone app.")
+        self.building_for_iphones(release)
         self.save(True)
         status, rows, log = self.deploy(["--branch", self.branch, "--expect", release, "--xcode-signing", "iphone", "--keep-iphone",
-                                         folder, "--no-launch"])
+                                         folder, "--no-launch"], keep_iphone_only=True)
         self.apply_iphones(release, rows, status, log)
+        # Kept, not installed (a deploy.sh from before keeping only has installed it itself): installed now.
+        kept = self.kept_build(release)
+        if kept is not None:
+            self.install_kept(release, kept)
 
     # ---------------------------------------------------------------- Apple TVs
 
@@ -1330,17 +1389,18 @@ class Updater(object):
         installed, build = tv_app_build(doc, out)
         return installed, build, None
 
-    def tv_settings(self, udid):
-        """The Apple TV app's settings, copied off that Apple TV once: (settings, None), or (None, why). The copy is
-        read and removed."""
+    def tv_settings(self, udid, bundle_id=TV_BUNDLE_ID):
+        """The Apple TV app's settings (with bundle_id, the iPhone app's on an iPhone), copied off that device once:
+        (settings, None), or (None, why). The copy is read and removed."""
         tmp = tempfile.mkdtemp(prefix="woodruff-tv.")
         try:
             path = os.path.join(tmp, "settings.plist")
             status, out, err = self.env.run(["xcrun", "devicectl", "device", "copy", "from", "--device", udid,
-                                             "--domain-type", "appDataContainer", "--domain-identifier", TV_BUNDLE_ID,
-                                             "--source", TV_SETTINGS, "--destination", path], TV_ASK_TIMEOUT)
+                                             "--domain-type", "appDataContainer", "--domain-identifier", bundle_id,
+                                             "--source", "Library/Preferences/%s.plist" % bundle_id,
+                                             "--destination", path], TV_ASK_TIMEOUT)
             if status == 124:
-                return None, "asking it whether a film is playing timed out"
+                return None, COPY_TIMED_OUT
             if status != 0:
                 return None, "couldn't ask it whether a film is playing: %s" % (first_error(out + "\n" + err) or
                                                                                 "devicectl exited %d" % status)
@@ -1614,12 +1674,11 @@ class Updater(object):
         args = ["--branch", self.branch, "--expect", release, "--xcode-signing", "mac", "share"]
         if with_iphone:
             args += ["iphone", "--keep-iphone", os.path.join(self.files["builds"], release), "--no-launch"]
-            for phone in st["iphones"]:
-                if phone.get("commit") != release and phone.get("retry", True):
-                    phone.update(state="pending", detail="Building the iPhone app.")
+            self.building_for_iphones(release)
         self.set_mac("updating", "Building and installing %s" % self.build_words())
         self.save(True)
-        status, rows, log = self.deploy(args, idle_until=self.courtesy_deadline())
+        # The iPhone app is kept, not installed: iphone_pass installs it right after (install_kept).
+        status, rows, log = self.deploy(args, idle_until=self.courtesy_deadline(), keep_iphone_only=with_iphone)
         self.refresh_mac()
         mac, share = st["mac"], st["share"]
         row = self.row(rows, "mac")

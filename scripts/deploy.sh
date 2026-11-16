@@ -29,7 +29,9 @@
 #   --branch <name>     Deploy origin/<name>, checked out detached, instead of the newest claude/native-apps.
 #   --wait <seconds>    mac-shared: how long to wait for the shared zip (default 1200; 0 looks once).
 #   --keep-iphone <dir> iphone: once the signed copy verifies, keep it as <dir>/Woodruff Family.app, with
-#                       <dir>/build.json (commit, build, signed_at, identity, app profile, devices).
+#                       <dir>/build.json (commit, build, signed_at, identity, app profile, devices). With
+#                       WOODRUFF_DEPLOY_KEEP_IPHONE_ONLY=1 in the environment (scripts/updater.py sets it), a copy kept
+#                       is installed nowhere: the updater installs it on each iPhone once no film is open there.
 #   --keep-tv <dir>     tv: once the signed app verifies, keep it as <dir>/Woodruff Family.app, with <dir>/build.json
 #                       (commit, build, signed_at, the profile, the Apple TVs it lists), and install it nowhere:
 #                       scripts/updater.py installs the kept copy on each Apple TV once no film is playing there.
@@ -1210,7 +1212,7 @@ deploy_iphone() {
   local -a targets usable sign
   local udid name i status identity identity_name cert_expires cert_days app_profile app_uuid app_expires app_days
   local widgets_profile widgets_uuid widgets_expires widgets_days log product copy appex slog vlog
-  local bid item ilog llog installed=0 kept why variant ents wents nents group=0 built=""
+  local bid item ilog llog installed=0 kept kept_ok=0 why variant ents wents nents group=0 built=""
 
   step "iPhone: the iPhones paired with this Mac"
   if ! signing devices >"$devs" 2>"$LOGDIR/iphones.log"; then
@@ -1487,11 +1489,20 @@ deploy_iphone() {
   if [ -n "$KEEP_IPHONE" ]; then
     if keep_iphone "$copy" "$identity" "$app_uuid" "$app_expires" "$devs" "${targets[@]}"; then
       kept=", kept in $KEEP_IPHONE"
+      kept_ok=1
     else
       kept=", but couldn't be kept in $KEEP_IPHONE"
     fi
   fi
   result iphone-build ok "" "signed by $identity ($identity_name), app profile $app_uuid (expires ${app_expires%%T*})$kept"
+  # The updater installs the copy kept on each iPhone itself, once no film is open there (an install closes the app).
+  # One that couldn't be kept is installed here, as always.
+  if [ "$kept_ok" -eq 1 ] && [ -n "${WOODRUFF_DEPLOY_KEEP_IPHONE_ONLY:-}" ]; then
+    say "    installed nowhere: the updater installs it on each iPhone once no film is open there"
+    note "iPhone: built and kept in $KEEP_IPHONE (the updater installs it on each iPhone once no film is open there)"
+    note "     signed by $identity ($identity_name), certificate $(valid_until "$cert_expires")"
+    return 0
+  fi
 
   step "iPhone: installing"
   for udid in "${targets[@]}"; do

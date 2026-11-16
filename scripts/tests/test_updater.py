@@ -59,7 +59,8 @@ def parse_deploy_args(args):
 
 
 def all_ok(env, opts):
-    """deploy.sh when everything works: what it would install, keep and report."""
+    """deploy.sh when everything works: what it would install, keep and report. The iPhone app it keeps with the
+    updater's WOODRUFF_DEPLOY_KEEP_IPHONE_ONLY is installed nowhere (the updater installs it)."""
     commit, rows, parts = opts["expect"], [], opts["parts"]
     if "mac" in parts:
         env.install_mac(commit)
@@ -75,8 +76,9 @@ def all_ok(env, opts):
             env.keep_iphone(opts["keep"], commit)
         rows.append(("iphone-build", "ok", commit, "signed by ABCD (Apple Development: Blake), kept in %s"
                      % opts["keep"]))
-        for device in env.devices:
-            rows.append(("iphone", "installed", device["udid"], "%s: installed" % device["name"]))
+        if not (opts["keep"] and opts.get("env", {}).get("WOODRUFF_DEPLOY_KEEP_IPHONE_ONLY")):
+            for device in env.devices:
+                rows.append(("iphone", "installed", device["udid"], "%s: installed" % device["name"]))
     if "tv" in parts:
         env.keep_tv(opts["keep_tv"], commit)
         rows.append(("tv-build", "ok", commit, "signed by Xcode (team D8D94SXAG6), profile tvOS Team Provisioning "
@@ -123,6 +125,8 @@ class FakeEnv(updater.Env):
                         {"udid": P2, "name": "Mia's iPhone", "pairing": "paired", "tunnel": "connected"}]
         self.devices_status = 0
         self.install = {}                # UDID -> (status, output) for devicectl device install app
+        self.phone_settings = {}         # UDID -> the iPhone app's settings there (where its film note is)
+        self.phone_copy = {}             # UDID -> (status, output) to fail copying them off every time, or a list
         self.tvs = [{"udid": TV1, "name": "Living Room", "pairing": "paired", "tunnel": "disconnected"},
                     {"udid": TV2, "name": "Extra Apple TV", "pairing": "paired", "tunnel": "disconnected"}]
         self.tvs_status = 0
@@ -171,7 +175,7 @@ class FakeEnv(updater.Env):
         if name == "git":
             return self.git(argv[1:])
         if name == "deploy.sh":
-            return self.run_deploy(argv, output)
+            return self.run_deploy(argv, output, env)
         if any(a.endswith("signing.py") for a in argv):
             assert "-I" in argv, argv
             if argv[-2:] == ["--platform", "tvOS"]:
@@ -190,6 +194,21 @@ class FakeEnv(updater.Env):
             with open(argv[10], "w") as handle:
                 json.dump({"info": {"outcome": "success"}, "result": {"apps": apps, "deviceIdentifier": "x"}}, handle)
             return 0, "Apps installed:\n", ""
+        if name == "xcrun" and argv[1:5] == ["devicectl", "device", "copy", "from"] and argv[6] in (P1, P2, P3):
+            # The iPhone app's settings file, copied off an iPhone.
+            assert argv[5] == "--device" and argv[7:13] == [
+                "--domain-type", "appDataContainer", "--domain-identifier", "com.blakew316.woodruff",
+                "--source", "Library/Preferences/com.blakew316.woodruff.plist"], argv
+            assert argv[13] == "--destination" and not os.path.isdir(argv[14]), argv
+            failing = self.phone_copy.get(argv[6])
+            if isinstance(failing, list):
+                failing = failing.pop(0) if failing else None
+            if failing is not None:
+                return failing[0], failing[1], ""
+            with open(argv[14], "wb") as handle:
+                plistlib.dump(dict(self.phone_settings.get(argv[6], {}), **{"section": "watch"}), handle,
+                              fmt=plistlib.FMT_BINARY)
+            return 0, "File received from Device\n", ""
         if name == "xcrun" and argv[1:5] == ["devicectl", "device", "copy", "from"]:
             # The Apple TV app's settings file, copied off an Apple TV.
             assert argv[5] == "--device" and argv[7:13] == [
@@ -315,8 +334,9 @@ class FakeEnv(updater.Env):
             return 0, "https://github.com/Blakew316/Woodrufffamily.git\n", ""
         raise AssertionError(args)
 
-    def run_deploy(self, argv, output):
+    def run_deploy(self, argv, output, environ=None):
         opts = parse_deploy_args(argv[1:])
+        opts["env"] = dict(environ or {})   # what the updater put in its environment
         self.deploys.append(argv[1:])
         rows = self.deploy(self, opts)
         with open(opts["results"], "a", encoding="utf-8") as handle:
@@ -363,6 +383,12 @@ class FakeEnv(updater.Env):
         """The Apple TV app's note of a film open there, last written that long ago."""
         self.tv_settings[udid] = {"playing.crumb": {
             "title": "Avengers - Endgame", "stage": stage, "detail": "30 s in", "build": "Build 1200",
+            "at": (self.clock - timedelta(seconds=seconds_ago)).timestamp()}}
+
+    def phone_film(self, udid, seconds_ago, stage="playing"):
+        """The iPhone app's note of a film open in its player, last written that long ago (negative: ahead)."""
+        self.phone_settings[udid] = {"playing.crumb": {
+            "title": "Paddington 2", "stage": stage, "detail": "1200 s in", "build": "Build 783",
             "at": (self.clock - timedelta(seconds=seconds_ago)).timestamp()}}
 
     # ------------------------------------------------------------------ looking at it
@@ -775,7 +801,7 @@ class Hub(UpdaterTest):
         kept = os.path.join(self.builds, NEW, "Woodruff Family.app")
 
         def installs(since):
-            return [c["argv"] for c in self.env.calls[since:] if c["argv"][0] == "xcrun"]
+            return [c["argv"] for c in self.env.calls[since:] if c["argv"][1:5] == ["devicectl", "device", "install", "app"]]
 
         # +5: nothing is due
         mark = len(self.env.calls)
@@ -841,7 +867,7 @@ class Hub(UpdaterTest):
         os.utime(request, (stamp, stamp))
         mark = len(self.env.calls)
         doc = self.run_once(5)
-        installs = [c["argv"] for c in self.env.calls[mark:] if c["argv"][0] == "xcrun"]
+        installs = [c["argv"] for c in self.env.calls[mark:] if c["argv"][1:5] == ["devicectl", "device", "install", "app"]]
         self.assertEqual([a[6] for a in installs], [P2])
         self.assertEqual(self.phone(doc, P2)["state"], "current")
 
@@ -913,13 +939,9 @@ class Hub(UpdaterTest):
 
     def test_unpaired_iphone_is_skipped(self):
         self.configure("hub")
-
-        def p2_fails(env, opts):
-            rows = all_ok(env, opts)
-            return [r if r[2] != P2 else ("iphone", "failed", P2, "Mia's iPhone: the install failed: ERROR: oops")
-                    for r in rows]
-        self.env.deploy = p2_fails
+        self.env.install[P2] = (1, "ERROR: oops")
         self.run_once()
+        self.env.install.clear()
         self.env.devices = self.env.devices[:1]    # Mia's iPhone isn't paired any more
         mark = len(self.env.calls)
         doc = self.run_once(15)
@@ -929,19 +951,19 @@ class Hub(UpdaterTest):
 
     def test_kept_build_gone_builds_only_the_iphones(self):
         self.configure("hub")
-
-        def p2_fails(env, opts):
-            return [r if r[2] != P2 else ("iphone", "failed", P2, "Mia's iPhone: the install failed: ERROR: oops")
-                    for r in all_ok(env, opts)]
-        self.env.deploy = p2_fails
+        self.env.install[P2] = (1, "ERROR: oops")
         self.run_once()
+        self.env.install.clear()
         shutil.rmtree(os.path.join(self.builds, NEW))
-        self.env.deploy = all_ok
         doc = self.run_once(5)
         self.assertEqual(self.env.deploys[-1], self.deploy_args("--branch", "release", "--expect", NEW, "--xcode-signing", "iphone",
                                                                 "--keep-iphone", os.path.join(self.builds, NEW),
                                                                 "--no-launch"))
+        # Kept only: Mia's is installed from it at its next try (its wait after the failure still counts).
+        self.assertEqual(self.phone(doc, P2)["state"], "failed")
+        doc = self.run_once(15)
         self.assertEqual(self.phone(doc, P2)["state"], "current")
+        self.assertEqual(len(self.env.deploys), 2)
 
     def test_no_iphones_paired_isnt_built_again(self):
         self.configure("hub")
@@ -1115,6 +1137,148 @@ class Hub(UpdaterTest):
         self.env.battery = "Now drawing from 'AC Power'\n -InternalBattery-0 (id=1234)\t23%; charging; present: true\n"
         self.run_once(5)
         self.assertEqual(self.env.deploys, [self.hub_args()])
+
+
+# ------------------------------------------------------------------------------------ a film on an iPhone
+
+
+class IPhoneFilms(UpdaterTest):
+    """An install closes Woodruff on an iPhone. The hub keeps the iPhone app it builds (deploy.sh installs it nowhere)
+    and installs it itself: not while a film is open in Woodruff's player there, when that can be read off the iPhone
+    (the app's note, as on the Apple TVs). When it can't be read, it's installed as before: nothing holds an iPhone
+    for good."""
+
+    WAITING = "A film is playing. It installs once the film is over."
+
+    def setUp(self):
+        super().setUp()
+        self.configure("hub")
+
+    def installs(self):
+        return [c["argv"][6] for c in self.env.calls if c["argv"][1:5] == ["devicectl", "device", "install", "app"]]
+
+    def asked(self, udid):
+        return len([c for c in self.env.calls if c["argv"][1:5] == ["devicectl", "device", "copy", "from"]
+                    and c["argv"][6] == udid])
+
+    def test_kept_by_deploy_sh_and_installed_by_the_updater(self):
+        doc = self.run_once()
+        self.assertEqual(self.env.deploys, [self.hub_args()])      # deploy.sh's options as they were
+        call = [c for c in self.env.calls if c["argv"][0] == self.deploy_sh][0]
+        self.assertEqual(call["env"]["WOODRUFF_DEPLOY_KEEP_IPHONE_ONLY"], "1")
+        # Each iPhone is asked for Woodruff's settings (copied to a temporary file), then given the kept copy.
+        kept = os.path.join(self.builds, NEW, "Woodruff Family.app")
+
+        def copy(udid):
+            return ["xcrun", "devicectl", "device", "copy", "from", "--device", udid, "--domain-type", "appDataContainer",
+                    "--domain-identifier", "com.blakew316.woodruff", "--source",
+                    "Library/Preferences/com.blakew316.woodruff.plist", "--destination"]
+
+        def install(udid):
+            return ["xcrun", "devicectl", "device", "install", "app", "--device", udid, "--timeout", "240", kept]
+        self.assertEqual([c["argv"][:14] for c in self.env.calls if c["argv"][0] == "xcrun"],
+                         [copy(P1), install(P1), copy(P2), install(P2)])
+        for udid in (P1, P2):
+            self.assertEqual((self.phone(doc, udid)["state"], self.phone(doc, udid)["commit"]), ("current", NEW))
+
+    def test_a_film_open_waits_then_installs_once_its_closed(self):
+        self.env.phone_film(P1, 20)
+        doc = self.run_once()
+        p1 = self.phone(doc, P1)
+        self.assertEqual((p1["state"], p1["detail"], p1["next_try"]), ("waiting", self.WAITING, self.at(4)))
+        self.assertIsNone(p1["commit"])
+        self.assertEqual(self.phone(doc, P2)["state"], "current")   # the other iPhone isn't held up by it
+        self.assertEqual(self.installs(), [P2])
+        self.assertIn("iPhone Blake’s iPhone: a film is playing; asked again at %s" % self.at(4), self.log_text())
+        status, out, _ = self.main("status")
+        self.assertIn("Blake’s iPhone: waiting. " + self.WAITING, out)
+        # Still open five minutes on (paused, say: the app renews its note every ten seconds while it's open).
+        self.env.clock = T0 + timedelta(minutes=5)
+        self.env.phone_film(P1, 7)
+        doc = self.run_once(5)
+        self.assertEqual(self.phone(doc, P1)["state"], "waiting")
+        self.assertEqual(self.installs(), [P2])
+        # Closed (the app removes its note): installed at the next check, without building again.
+        self.env.phone_settings.pop(P1)
+        doc = self.run_once(10)
+        self.assertEqual((self.phone(doc, P1)["state"], self.phone(doc, P1)["commit"]), ("current", NEW))
+        self.assertEqual(self.installs(), [P2, P1])
+        self.assertEqual(len(self.env.deploys), 1)
+
+    def test_settings_that_cant_be_read_install_as_before(self):
+        # A TestFlight build's settings can't be read from the Mac (nor an older build's, nor an iPhone's that doesn't
+        # answer): installed as it always was, after a few tries, film or not.
+        self.env.phone_film(P1, 5)
+        self.env.phone_copy[P1] = (1, "ERROR: The file couldn’t be opened because you don’t have permission to view "
+                                      "it. (com.apple.dt.CoreDeviceError error 3)")
+        doc = self.run_once()
+        self.assertEqual(self.asked(P1), 3)
+        self.assertEqual(self.env.slept, [2, 2])
+        self.assertEqual(self.phone(doc, P1)["state"], "current")
+        self.assertEqual(self.installs(), [P1, P2])
+        self.assertIn("iPhone Blake’s iPhone: couldn't ask it whether a film is playing: ERROR: The file couldn’t be "
+                      "opened", self.log_text())
+        self.assertIn("installed as before", self.log_text())
+
+    def test_settings_that_dont_come_in_time_install_as_before_at_once(self):
+        self.env.phone_copy[P1] = (124, "")
+        doc = self.run_once()
+        self.assertEqual(self.asked(P1), 1)                  # not tried again: it would only time out again
+        self.assertEqual(self.env.slept, [])
+        self.assertEqual(self.phone(doc, P1)["state"], "current")
+
+    def test_a_copy_that_fails_once_still_sees_the_film(self):
+        self.env.phone_copy[P1] = [(1, "ERROR: The specified file could not be transferred.")]
+        self.env.phone_film(P1, 5)
+        doc = self.run_once()
+        self.assertEqual(self.asked(P1), 2)
+        self.assertEqual(self.phone(doc, P1)["state"], "waiting")
+
+    def test_an_old_note_or_one_that_cant_age_doesnt_hold_it(self):
+        # Older than the Apple TVs' minute and a half: the app was put away or ended with a film open, and isn't
+        # renewing it. Stamped over ten minutes ahead of this Mac's clock: it would never age.
+        self.env.phone_film(P1, 91)
+        self.env.phone_film(P2, -11 * 60)
+        doc = self.run_once()
+        self.assertEqual(self.installs(), [P1, P2])
+        self.assertEqual([self.phone(doc, udid)["state"] for udid in (P1, P2)], ["current", "current"])
+
+    def test_a_note_a_little_ahead_counts(self):
+        self.env.phone_film(P1, -60)                         # the iPhone's clock a minute ahead of this Mac's
+        doc = self.run_once()
+        self.assertEqual(self.phone(doc, P1)["state"], "waiting")
+
+    def test_check_now_doesnt_interrupt_a_film(self):
+        self.env.phone_film(P1, 20)
+        self.run_once()
+        self.env.clock = T0 + timedelta(minutes=1)
+        self.env.phone_film(P1, 5)
+        self.press(1)
+        doc = self.run_once(1)
+        self.assertEqual(self.asked(P1), 2)                  # asked again at once, its wait skipped
+        self.assertEqual(self.phone(doc, P1)["state"], "waiting")
+        self.assertEqual(self.installs(), [P2])
+
+    def test_an_iphone_build_by_itself_is_installed_in_the_same_check(self):
+        self.env.install_mac(NEW)                            # (the Mac app already has the release)
+        self.env.phone_film(P2, 5)
+        doc = self.run_once()
+        self.assertEqual(self.env.deploys[-1], self.deploy_args(
+            "--branch", "release", "--expect", NEW, "--xcode-signing", "iphone", "--keep-iphone",
+            os.path.join(self.builds, NEW), "--no-launch"))
+        call = [c for c in self.env.calls if c["argv"][0] == self.deploy_sh][-1]
+        self.assertEqual(call["env"]["WOODRUFF_DEPLOY_KEEP_IPHONE_ONLY"], "1")
+        self.assertEqual(self.phone(doc, P1)["state"], "current")
+        self.assertEqual(self.phone(doc, P2)["state"], "waiting")
+
+    def test_a_deploy_sh_from_before_installs_them_itself(self):
+        # A rollback to a deploy.sh from before WOODRUFF_DEPLOY_KEEP_IPHONE_ONLY: it installs on each iPhone itself, as
+        # it always did (films or not), and they're up to date from what it says.
+        self.env.deploy = lambda env, opts: all_ok(env, dict(opts, env={}))
+        self.env.phone_film(P1, 5)
+        doc = self.run_once()
+        self.assertEqual([self.phone(doc, udid)["state"] for udid in (P1, P2)], ["current", "current"])
+        self.assertEqual((self.asked(P1), self.installs()), (0, []))
 
 
 # ------------------------------------------------------------------------------- the hub's app kept open
@@ -1519,7 +1683,7 @@ class AppleTVs(UpdaterTest):
             return real(argv, timeout, cwd=cwd, env=env, output=output)
         self.env.run = run
         self.run_once()
-        self.assertEqual(len(seen), 2)
+        self.assertEqual(len(seen), 4)   # the two Apple TVs' settings, and the two iPhones'
         for path in seen:
             self.assertFalse(os.path.exists(os.path.dirname(path)), path)
 
@@ -2014,8 +2178,8 @@ class Follower(UpdaterTest):
 
 class StatusFile(UpdaterTest):
     MAC_STATES = {"current", "updating", "waiting", "postponed", "failed"}
-    PHONE_STATES = {"current", "pending", "unreachable", "failed"}
-    TV_STATES = PHONE_STATES | {"waiting"}
+    PHONE_STATES = {"current", "pending", "unreachable", "failed", "waiting"}   # waiting: a film is open there
+    TV_STATES = PHONE_STATES
 
     def check_time(self, value, nullable=True):
         if value is None and nullable:
@@ -2108,6 +2272,13 @@ class StatusFile(UpdaterTest):
         self.busy()
         self.env.release = NEWER
         self.check(self.run_once(5))
+
+    def test_matches_the_contract_with_an_iphone_waiting_for_a_film(self):
+        self.configure("hub")
+        self.env.phone_film(P2, 10)
+        doc = self.run_once()
+        self.check(doc)
+        self.assertEqual([p["state"] for p in doc["iphones"]], ["current", "waiting"])
 
     def test_matches_the_contract_with_apple_tvs(self):
         self.configure("hub", appletv=True)
@@ -2325,11 +2496,7 @@ class Commands(UpdaterTest):
         self.assertEqual(status, 1)
         self.assertIn("No status yet", out)
         self.configure("hub")
-
-        def p2_away(env, opts):
-            return [r if r[2] != P2 else ("iphone", "failed", P2, "Mia's iPhone: the install failed: ERROR: Timed out")
-                    for r in all_ok(env, opts)]
-        self.env.deploy = p2_away
+        self.env.install[P2] = (1, "ERROR: Timed out")   # Mia's iPhone is away
         self.run_once()
         status, out, _ = self.main("status")
         self.assertEqual(status, 0)
@@ -2428,6 +2595,15 @@ class AppleTVAnswers(unittest.TestCase):
 
     def test_a_note_from_a_clock_ahead_counts_as_on_screen(self):
         self.assertTrue(updater.film_on_screen(self.note(-400), T0))
+
+    def test_an_iphones_note_that_couldnt_age_doesnt_count(self):
+        ahead = updater.IPHONE_FILM_AHEAD
+        self.assertTrue(updater.film_on_screen(self.note(-60), T0, ahead=ahead))
+        self.assertTrue(updater.film_on_screen(self.note(-ahead), T0, ahead=ahead))
+        self.assertFalse(updater.film_on_screen(self.note(-ahead - 1), T0, ahead=ahead))
+        self.assertFalse(updater.film_on_screen(self.note(90), T0, ahead=ahead))
+        self.assertTrue(updater.film_on_screen(self.note(89), T0, ahead=ahead))
+        self.assertTrue(updater.film_on_screen(self.note(-ahead - 1), T0))   # an Apple TV's, as it was
 
     def test_a_note_without_a_time(self):
         self.assertFalse(updater.film_on_screen({"playing.crumb": {"title": "x"}}, T0))
