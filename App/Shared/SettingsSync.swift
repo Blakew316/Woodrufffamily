@@ -153,6 +153,8 @@ final class SettingsSync {
     @ObservationIgnored private var addressTrying = false
     /// The app has been in the background since the last wake.
     @ObservationIgnored private var wasAway = false
+    /// When keys still in the settings were last moved to the Keychain (`loadFamilyPairings`).
+    @ObservationIgnored private var familyMoveTried = Date.distantPast
     /// The starting point has been taken (`prepare`).
     @ObservationIgnored private var prepared = false
 
@@ -218,10 +220,12 @@ final class SettingsSync {
                 guard let self else { return }
                 // Only looks when something was saved (or every 30 s regardless), so it costs nothing at rest.
                 if self.dirty || Keychain.generation != self.seenGeneration || Date().timeIntervalSince(self.lastLook) > 30 {
-                    // The ten-minute look at the Keychain: its items are read in the background first. One that isn't
-                    // there is asked of the Keychain afresh each time (a few milliseconds each, dozens of them, on the
-                    // main thread): read here, the look finds them at hand.
-                    if Date().timeIntervalSince(self.lastKeychainLook) > 600 {
+                    // Whenever the look will read the Keychain (`keychainDue`), its items are read in the background
+                    // first. One that isn't there is asked of the Keychain afresh once ten minutes have passed (a few
+                    // milliseconds each, dozens of them, on the main thread): read here, the look finds them at hand.
+                    // (Read first only for the ten-minute look, they were mostly read on the main thread after all: a
+                    // write to the Keychain makes the look read it too, and starts the ten minutes again.)
+                    if self.keychainDue() {
                         let keys = self.allKeys().compactMap { $0.hasPrefix("kc:") ? String($0.dropFirst(3)) : nil }
                         await Task.detached(priority: .utility) { for k in keys { _ = Keychain.read(k) } }.value
                     }
@@ -426,10 +430,7 @@ final class SettingsSync {
 
     /// Notices changes made here, stamps them, and sends them on.
     private func check() {
-        // The Keychain is read again only after a write to it (every write goes through `Keychain`, which bumps its
-        // generation), while an item that travels has never been readable yet (a keychain locked at launch), and every
-        // 10 minutes regardless.
-        let readKeychain = Keychain.generation != seenGeneration || keychainUnread() || Date().timeIntervalSince(lastKeychainLook) > 600
+        let readKeychain = keychainDue()
         dirty = false
         seenGeneration = Keychain.generation
         lastLook = Date()
@@ -495,6 +496,13 @@ final class SettingsSync {
         return SyncMerge.canonical(o)
     }
 
+    /// Whether the next look (`check`) reads the Keychain: only after a write to it (every write goes through
+    /// `Keychain`, which bumps its generation), while an item that travels has never been readable yet (a keychain
+    /// locked at launch), and every 10 minutes regardless.
+    private func keychainDue() -> Bool {
+        Keychain.generation != seenGeneration || keychainUnread() || Date().timeIntervalSince(lastKeychainLook) > 600
+    }
+
     /// An item that travels hasn't been readable yet (it's left out of `last` until it is).
     private func keychainUnread() -> Bool {
         allKeys().contains { $0.hasPrefix("kc:") && last[$0] == nil }
@@ -550,8 +558,13 @@ final class SettingsSync {
             guard r.ok else { return nil }
             out[id] = FamilyHub(base: s.base, key: r.value ?? "", name: s.name)
         }
-        // Keys from before they were kept in the Keychain go there now, out of the settings.
-        if move { saveFamilyPairings(out) }
+        // Keys from before they were kept in the Keychain go there now, out of the settings. One the Keychain won't take
+        // (locked) stays there and is tried again ten minutes on: tried at every look, it was written again on the main
+        // thread every second and a half for as long as the Keychain said no.
+        if move, Date().timeIntervalSince(familyMoveTried) > 600 {
+            familyMoveTried = Date()
+            saveFamilyPairings(out)
+        }
         return out
     }
 

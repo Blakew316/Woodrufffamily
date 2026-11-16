@@ -369,6 +369,9 @@ struct AppleTVsSection: View {
             mine = AppleTVFinder.familyPrint()
             finder.start()
         }
+        // Leaving the page stops the search: it ran on for as long as the app did once the page had been opened (two
+        // searches of the Wi‑Fi, and an Apple TV whose address couldn't be worked out asked again every ten seconds).
+        .onDisappear { finder.stop() }
     }
 
     /// "In the family · Build 767", and whether it's on with Woodruff closed, or off the Wi‑Fi. (Its family and build

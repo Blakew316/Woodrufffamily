@@ -183,8 +183,11 @@ public final class Fleet {
         }
     }
     public var banner: Banner?
-    /// The remote sends to every TV that's on.
-    public var remoteAll = false
+    /// The remote sends to every TV that's on. Kept between launches, as the remote's TV is: set to All TVs, the remote
+    /// went back to one TV after every update.
+    public var remoteAll = false {
+        didSet { if remoteAll != oldValue { UserDefaults.standard.set(remoteAll, forKey: "remoteAll") } }
+    }
     /// Mac: the remote's sidebar is out.
     public var remotePanel = false
     /// When the latest answer arrived. Not observed: it changes with every answer, and what shows it reads it inside a
@@ -389,6 +392,7 @@ public final class Fleet {
         hubs = Fleet.loadPairings()
         extras = Saved.load("extras", as: [String: TVExtras].self) ?? [:]
         selectedID = UserDefaults.standard.string(forKey: "selectedTV")
+        remoteAll = UserDefaults.standard.bool(forKey: "remoteAll")
         tvs = Self.withLastSeen(hubs.map { FleetTV(id: $0.id, name: $0.name, online: false, onScreen: false, playing: nil, version: nil, seen: nil, link: "ok", health: nil, hubID: $0.id, routeID: "this", platform: extras[$0.id]?.platform) }, hubs: hubs)
         noteTVs()
         migrate()
@@ -571,6 +575,9 @@ public final class Fleet {
         guard now.timeIntervalSince(wokeAt) > 3 else { return }
         wokeAt = now
         URLSession.woodruff.freshConnections()
+        // The LG TVs' direct control too: its connections may have died in the sleep without saying so, and the first
+        // arrow, OK or Back after it went out on the dead one and was lost. Closed now, the next key connects afresh.
+        for r in lgRemotes.values { Task { await r.disconnect() } }
         // What was out is no longer waited for (`askDue` asks a hub again only once it has answered).
         inFlight = [:]
         // A miss from before doesn't carry over.
@@ -928,6 +935,9 @@ public final class Fleet {
         case .failure(let error):
             let missed = (failures[id] ?? 0) + 1
             failures[id] = missed
+            // Missed twice or more: where it announces itself on the Wi‑Fi is looked up again each time, in case the
+            // router gave it a new address (`TVDiscovery.recheck`). `askDue` then talks to it there.
+            if missed >= 2 { discovery.recheck(id) }
             // One missed answer from a TV that was answering isn't "off" yet: it's asked again right away.
             if missed < 2 && answers[id]?.isAnswered == true { return }
             // Just woken: the Wi‑Fi may only just be back. A TV that was answering before stays as it was and is

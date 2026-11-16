@@ -69,7 +69,18 @@ public final class TVDiscovery: ObservableObject {
         resolving = [:]
         listed = [:]
         attempts = [:]
+        // What was found goes too: a TV still in it wasn't looked up again when the search began anew (after the
+        // network changed, say), so one the router had given a new address was kept at its old one.
+        found = []
         browsing = false
+    }
+
+    /// Works out again where the announced TV [id] is. One found once wasn't looked up again while it stayed announced,
+    /// so after the router gave it a new address this device kept calling the old one: the TV showed as off, and the
+    /// Android TV remote dialled the old address. `Fleet` asks for this when the TV stops answering.
+    public func recheck(_ id: String) {
+        guard browser != nil, resolving[id] == nil, let l = listed[id] else { return }
+        resolve(l.endpoint, id: id, name: l.name)
     }
 
     private func restartSoon() {
@@ -289,8 +300,10 @@ public enum LANScan {
         config.timeoutIntervalForResource = 1.5
         config.httpMaximumConnectionsPerHost = 2
         let session = URLSession(configuration: config)
+        var nets: [String] = []
+        for p in prefixes() { for n in network(p) where !nets.contains(n) { nets.append(n) } }
         var hosts: [String] = []
-        for p in prefixes() { for n in 1...254 { hosts.append(p + String(n)) } }
+        for p in nets { for n in 1...254 { hosts.append(p + String(n)) } }
         var found: [DiscoveredTV] = []
         await withTaskGroup(of: DiscoveredTV?.self) { g in
             var it = hosts.makeIterator()
@@ -305,15 +318,36 @@ public enum LANScan {
         return found.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
+    /// The "a.b.c." prefixes a scan covers for this device's network [p]. A Deco's network is 192.168.68.0–71.255 (as
+    /// `Fleet.atHome` counts it): all four of its parts, as the router gives out addresses in each. Only this device's
+    /// part was looked through, and a TV the router moved to another part was never found again.
+    static func network(_ p: String) -> [String] {
+        let parts = p.split(separator: ".")
+        guard parts.count == 3, parts[0] == "192", parts[1] == "168", let third = Int(parts[2]), (68...71).contains(third) else { return [p] }
+        return (68...71).map { "192.168.\($0)." }
+    }
+
+    /// Both ports at once, 8090 first when both answer: an address nothing answers at waits out the timeout on each,
+    /// and one port after the other took twice as long (a Deco's network has four times the addresses to ask).
     private static func probe(_ host: String, _ s: URLSession) async -> DiscoveredTV? {
-        for port in [8090, 8080] {
-            guard let url = URL(string: "http://\(host):\(port)/manifest.webmanifest"),
-                  let answer = try? await s.data(from: url), (answer.1 as? HTTPURLResponse)?.statusCode == 200,
-                  let o = try? JSONSerialization.jsonObject(with: answer.0) as? [String: Any],
-                  let name = o["name"] as? String, (o["icons"] as? [Any]) != nil else { continue }
-            return DiscoveredTV(id: "lan-\(host)", name: name, host: host, port: port)
+        await withTaskGroup(of: DiscoveredTV?.self) { g in
+            for port in [8090, 8080] { g.addTask { await probe(host, port: port, s) } }
+            var other: DiscoveredTV?
+            for await r in g {
+                guard let r else { continue }
+                if r.port == 8090 { g.cancelAll(); return r }
+                other = r
+            }
+            return other
         }
-        return nil
+    }
+
+    private static func probe(_ host: String, port: Int, _ s: URLSession) async -> DiscoveredTV? {
+        guard let url = URL(string: "http://\(host):\(port)/manifest.webmanifest"),
+              let answer = try? await s.data(from: url), (answer.1 as? HTTPURLResponse)?.statusCode == 200,
+              let o = try? JSONSerialization.jsonObject(with: answer.0) as? [String: Any],
+              let name = o["name"] as? String, (o["icons"] as? [Any]) != nil else { return nil }
+        return DiscoveredTV(id: "lan-\(host)", name: name, host: host, port: port)
     }
 }
 #endif
