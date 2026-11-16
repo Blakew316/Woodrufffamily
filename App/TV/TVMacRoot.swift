@@ -43,6 +43,10 @@ struct TVMacRoot: View {
         if kept.string(forKey: "tv.tab") == "watch" {
             kept.set(kept.string(forKey: "watch.section") == "shows" ? "shows" : "movies", forKey: "tv.tab")
         }
+        // Ultrawide mode is gone: its settings go with it, where an Apple TV had them.
+        for key in ["watch.ultrawide", "watch.ultrawide.fill", "watch.ultrawide.squeeze"] where kept.object(forKey: key) != nil {
+            kept.removeObject(forKey: key)
+        }
     }
 
     var body: some View {
