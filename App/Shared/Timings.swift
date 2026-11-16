@@ -48,7 +48,8 @@ enum Timings {
             guard let file = logFile, let data = line.data(using: .utf8) else { return }
             if let h = try? FileHandle(forWritingTo: file) {
                 defer { try? h.close() }
-                _ = try? h.seekToEnd()
+                // Kept short: started again once it's past a megabyte.
+                if let size = try? h.seekToEnd(), size > 1 << 20 { try? h.truncate(atOffset: 0) }
                 try? h.write(contentsOf: data)
             } else {
                 try? data.write(to: file)

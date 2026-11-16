@@ -122,6 +122,8 @@ IPHONE_UDIDS=()
 IPHONE_NAMES=()
 TV_UDIDS=()
 TV_NAMES=()
+SHARE_STUCK=0       # older files in iCloud Drive's "Woodruff Family builds" that couldn't be removed
+SHARE_STUCK_WHY=""  # rm's last error about one of them
 
 say()     { printf '%s\n' "$*"; }
 step()    { printf '\n==> %s\n' "$*"; }
@@ -271,8 +273,16 @@ asc_key_args() {  # adds the API key to "sign" when there is one (see ASC_DIR)
 testflight_notes_later() {  # TestFlight's "What to Test" for the build just uploaded, set in the background
   # (scripts/testflight_notes.py waits for Apple to list the build, then sets it; only ever logged, never waited on).
   [ -n "$BUILD_NUMBER" ] && [ -f "$ROOT/scripts/testflight_notes.py" ] || return 0
-  local logs="$HOME/Library/Logs/Woodruff Family"
+  local logs="$HOME/Library/Logs/Woodruff Family" size
   mkdir -p "$logs" 2>/dev/null || return 0
+  # Kept short: past a megabyte it's moved to testflight-notes.log.1 (replacing the one before) and started again.
+  if [ -f "$logs/testflight-notes.log" ]; then
+    size=$(wc -c <"$logs/testflight-notes.log" 2>/dev/null | tr -d ' ')
+    case "$size" in
+      '' | *[!0-9]*) ;;
+      *) if [ "$size" -gt 1048576 ]; then mv -f "$logs/testflight-notes.log" "$logs/testflight-notes.log.1" 2>/dev/null; fi ;;
+    esac
+  fi
   nohup /usr/bin/python3 "$ROOT/scripts/testflight_notes.py" --build "$BUILD_NUMBER" --bundle-id "$IPHONE_BUNDLE_ID" \
     --repo "$ROOT" >>"$logs/testflight-notes.log" 2>&1 </dev/null &
   return 0
@@ -561,18 +571,33 @@ deploy_mac() {
 # macOS asks once to allow access to Home), and shares it in iCloud Drive for the other Macs. $1 = a staged copy.
 put_helper() {
   local new=$1 hlog="$LOGDIR/helper-install.log" staged="${HELPER_INSTALLED%.app}.new.app"
-  pkill -U "$(id -u)" -x "$HELPER_NAME" >/dev/null 2>&1
-  rm -rf "$staged"
+  local old="${HELPER_INSTALLED%.app}.old.app"
+  rm -rf "$staged" "$old"
   if ! ditto "$new" "$staged" </dev/null >>"$hlog" 2>&1; then
     warn "couldn't copy $HELPER_NAME into /Applications (log $hlog)"
     rm -rf "$staged"
     return 1
   fi
-  rm -rf "$HELPER_INSTALLED"
-  if ! mv "$staged" "$HELPER_INSTALLED" 2>>"$hlog"; then
-    warn "couldn't put $HELPER_NAME in /Applications (log $hlog)"
+  # Quit only now, with the new one ready next to it. The old one is moved aside, not deleted, until the new one is in
+  # place: when the swap fails it's put back and started again (the Mac app can only start a helper that's there).
+  pkill -U "$(id -u)" -x "$HELPER_NAME" >/dev/null 2>&1
+  if [ -e "$HELPER_INSTALLED" ] && ! mv "$HELPER_INSTALLED" "$old" 2>>"$hlog"; then
+    rm -rf "$staged"
+    open -g -j "$HELPER_INSTALLED" </dev/null >/dev/null 2>&1
+    warn "couldn't move the old $HELPER_NAME aside, so it wasn't replaced (log $hlog)"
     return 1
   fi
+  if ! mv "$staged" "$HELPER_INSTALLED" 2>>"$hlog"; then
+    rm -rf "$staged"
+    if [ -e "$old" ] && mv "$old" "$HELPER_INSTALLED" 2>>"$hlog"; then
+      open -g -j "$HELPER_INSTALLED" </dev/null >/dev/null 2>&1
+      warn "couldn't put the new $HELPER_NAME in /Applications, so the old one is back (log $hlog)"
+    else
+      warn "couldn't put $HELPER_NAME in /Applications (log $hlog)"
+    fi
+    return 1
+  fi
+  rm -rf "$old"
   open -g -j "$HELPER_INSTALLED" </dev/null >/dev/null 2>&1
   say "    $HELPER_NAME installed in /Applications (Apple Home on this Mac)"
   return 0
@@ -607,10 +632,13 @@ build_install_helper() {  # "$@" = the signing settings
   if mkdir -p "$SHARE_DIR" 2>/dev/null && ditto -c -k --sequesterRsrc --keepParent "$HELPER_INSTALLED" "$LOGDIR/helper.zip" </dev/null >>"$hlog" 2>&1 &&
     cp "$LOGDIR/helper.zip" "$shared" 2>>"$hlog"; then
     say "    shared as Woodruff Family builds/$(basename "$shared")"
-    local f
+    local f stuck=$SHARE_STUCK
     for f in "$SHARE_DIR/$HELPER_NAME"*.zip; do
-      [ "$f" = "$shared" ] || rm -f "$f" 2>/dev/null
+      [ "$f" = "$shared" ] || remove_shared "$hlog" "$f"
     done
+    if [ "$SHARE_STUCK" -gt "$stuck" ]; then
+      warn "$(older_files $((SHARE_STUCK - stuck))) of $HELPER_NAME in iCloud Drive couldn't be removed: $SHARE_STUCK_WHY"
+    fi
   else
     warn "$HELPER_NAME wasn't shared in iCloud Drive (log $hlog): the other Macs keep the one they have"
   fi
@@ -735,10 +763,22 @@ quit_mac_app() {  # $1 = log
   return 1
 }
 
-# Set by scripts/updater.py: until that time (seconds since 1970) a deploy doesn't quit the app while someone is
-# using it, since the build before this can take a while. updater.py wait-idle returns once nobody is.
+# Set by scripts/updater.py: for that many seconds from now, just before it quits the app (WOODRUFF_DEPLOY_IDLE_FOR),
+# a deploy doesn't quit it while someone is using it. An older updater gives a time instead (seconds since 1970,
+# WOODRUFF_DEPLOY_IDLE_UNTIL), counted from the deploy's start, which a long build could use up. updater.py
+# wait-idle returns once nobody is.
 wait_until_idle() {
-  local until=${WOODRUFF_DEPLOY_IDLE_UNTIL:-}
+  local until=${WOODRUFF_DEPLOY_IDLE_UNTIL:-} span=${WOODRUFF_DEPLOY_IDLE_FOR:-} now
+  now=$(date +%s)
+  case "$span" in
+    '' | *[!0-9]*) ;;
+    *)
+      case "$now" in
+        '' | *[!0-9]*) ;;
+        *) until=$((now + 10#$span)) ;;
+      esac
+      ;;
+  esac
   case "$until" in
     '' | *[!0-9]*) return 0 ;;
   esac
@@ -747,11 +787,22 @@ wait_until_idle() {
   return 0
 }
 
+# Opens the installed app again when this deploy quit it ($1 is 1) and then couldn't replace it: the old one is still
+# in place, and mustn't stay closed until a later deploy works (the Mac Studio's sends the family's camera alerts).
+reopen_mac_app() {  # $1 = 1 when this deploy quit it, $2 = log
+  if [ "$1" -ne 1 ] || [ ! -d "$MAC_INSTALLED" ]; then return 0; fi
+  say "    opening the $APP_NAME that was there again"
+  if ! open -g "$MAC_INSTALLED" </dev/null >>"$2" 2>&1; then
+    say "    it didn't open (log $2)"
+  fi
+  return 0
+}
+
 # Quits the running app, copies the checked build $1 over $MAC_INSTALLED, checks that copy and opens it.
 # $2 = the "signed by ..." line for the summary. 0 once it's copied; MAC_OK=1 when it also verifies and runs.
 install_mac() {
   local product=$1 signed=$2 bid ilog="$LOGDIR/mac-install.log" vlog="$LOGDIR/mac-verify-installed.log"
-  local waited verified=1 running=0 staged old
+  local waited verified=1 running=0 staged old quit=0
   local -a open_flags
 
   bid=$(signing bundle-id "$product" 2>/dev/null)
@@ -770,6 +821,7 @@ install_mac() {
       mac_failed "$APP_NAME didn't quit when asked (notification, AppleScript, then SIGTERM), so it wasn't replaced (the new build is $product)"
       return 1
     fi
+    quit=1
   fi
   # A fresh copy next to it, then swapped in: copying over the old bundle would keep files the new build doesn't
   # have (going back to an older build), and the signature check would fail.
@@ -779,16 +831,19 @@ install_mac() {
   if ! ditto "$product" "$staged" </dev/null >>"$ilog" 2>&1; then
     tail -n 5 "$ilog" | indent
     rm -rf "$staged"
+    reopen_mac_app "$quit" "$ilog"
     mac_failed "copying the new build next to $MAC_INSTALLED failed; $MAC_INSTALLED wasn't touched (the new build is $product)"
     return 1
   fi
   if [ -e "$MAC_INSTALLED" ] && ! mv "$MAC_INSTALLED" "$old" 2>>"$ilog"; then
     rm -rf "$staged"
+    reopen_mac_app "$quit" "$ilog"
     mac_failed "couldn't move the old $MAC_INSTALLED aside, so it wasn't replaced (the new build is $product)"
     return 1
   fi
   if ! mv "$staged" "$MAC_INSTALLED" 2>>"$ilog"; then
     if [ -e "$old" ]; then mv "$old" "$MAC_INSTALLED" 2>>"$ilog"; fi
+    reopen_mac_app "$quit" "$ilog"
     mac_failed "couldn't put the new build in place, so the old one is back (the new build is $product)"
     return 1
   fi
@@ -883,8 +938,24 @@ share_installed() {
   share_mac
 }
 
+# Removes $2, an older file shared in iCloud Drive, when it's still there. One that can't be removed (macOS can refuse
+# it) is counted in SHARE_STUCK, with rm's error in log $1 and in SHARE_STUCK_WHY.
+remove_shared() {  # $1 = log, $2 = file
+  [ -f "$2" ] || return 0
+  if ! rm -f "$2" 2>>"$1"; then
+    SHARE_STUCK=$((SHARE_STUCK + 1))
+    SHARE_STUCK_WHY=$(tail -n 1 "$1" 2>/dev/null)
+  fi
+  return 0
+}
+
+older_files() {  # "1 older file" or "3 older files"
+  if [ "$1" -eq 1 ]; then printf '1 older file\n'; else printf '%s older files\n' "$1"; fi
+}
+
 share_mac() {
   local head sha12 subject f zip="$LOGDIR/share.zip" manifest="$LOGDIR/share.json" slog="$LOGDIR/mac-share.log"
+  local stuck=""
   step "Mac: sharing this build in iCloud Drive"
   if [ "$MAC_OK" -ne 1 ]; then
     problem "the Mac app wasn't installed and running here, so it wasn't shared"
@@ -929,14 +1000,19 @@ share_mac() {
   for f in "$SHARE_DIR/$APP_NAME "*.zip "$SHARE_DIR/$APP_NAME "*.json; do
     case "$f" in
       *" $sha12.zip" | *" $sha12.json") ;;
-      *) if [ -f "$f" ]; then rm -f "$f"; fi ;;
+      *) remove_shared "$slog" "$f" ;;
     esac
   done
   rm -f "$zip"
   say "    Woodruff Family builds/$APP_NAME $sha12.zip ($(du -h "$SHARE_DIR/$APP_NAME $sha12.zip" 2>/dev/null | cut -f1 | tr -d ' '))"
+  # Shared all the same, but said: what can't be removed stays in iCloud Drive, build after build.
+  if [ "$SHARE_STUCK" -gt 0 ]; then
+    stuck="; $(older_files "$SHARE_STUCK") couldn't be removed: $SHARE_STUCK_WHY"
+    warn "$(older_files "$SHARE_STUCK") in $SHARE_DIR couldn't be removed (log $slog): $SHARE_STUCK_WHY"
+  fi
   note "Mac: shared this build in iCloud Drive (Woodruff Family builds/$APP_NAME $sha12.zip); on a Mac"
   note "     that can't sign, install it with: scripts/deploy.sh ${BRANCH_OPT}--expect $sha12 mac-shared"
-  result share ok "" "shared in iCloud Drive as Woodruff Family builds/$APP_NAME $sha12.zip"
+  result share ok "" "shared in iCloud Drive as Woodruff Family builds/$APP_NAME $sha12.zip$stuck"
   return 0
 }
 
@@ -1721,11 +1797,15 @@ deploy_testflight() {
     status=$?
     show_build "$log"
   fi
+  # The archive goes once it's done with, whatever happened (kept for days with the run's logs, a busy day's archives
+  # filled the disk); the logs stay.
   if { [ "$status" -ne 0 ] || [ ! -d "$archive" ]; } && time_sensitive_refused "$log"; then
+    rm -rf "$archive"
     testflight_failed "Apple refused Time Sensitive Notifications for $IPHONE_BUNDLE_ID (camera alerts through Sleep and Focus), so nothing was uploaded (log $log)" "$log"
     return 1
   fi
   if [ "$status" -ne 0 ] || ! grep -q '\*\* ARCHIVE SUCCEEDED \*\*' "$log" 2>/dev/null || [ ! -d "$archive" ]; then
+    rm -rf "$archive"
     why=$(first_errors "$log")
     testflight_failed "the archive failed${why:+: $why} (log $log)" "$log"
     return 1
@@ -1754,6 +1834,8 @@ PLIST
     "${sign[@]}" </dev/null >"$ulog" 2>&1
   status=$?
   tail -n 15 "$ulog" | indent
+  # How the upload went is in its log, whichever way: the archive and the exported app aren't needed any more.
+  rm -rf "$archive" "$export"
   if [ "$status" -eq 0 ] && grep -qE '\*\* EXPORT SUCCEEDED \*\*|Upload succeeded|Uploaded ' "$ulog" 2>/dev/null; then
     note "TestFlight: uploaded build ${BUILD_NUMBER:-?}; the iPhones and iPads get it from TestFlight once Apple has processed it"
     result testflight ok "" "Uploaded build ${BUILD_NUMBER:-?}. Apple takes a few minutes to process it."

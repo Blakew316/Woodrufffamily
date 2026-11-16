@@ -35,8 +35,15 @@ final class UpdaterStatus {
     @ObservationIgnored private var nextRead = Date.distantPast
     /// Check for Updates… in the menu, waiting to say what the updater found.
     @ObservationIgnored private var reporting: Task<Void, Never>?
+    /// When this Mac last woke from sleep: the updater's last run looks old until launchd runs it again.
+    @ObservationIgnored private var wokeAt = Date.distantPast
+    @ObservationIgnored private var wakeWatch: NSObjectProtocol?
 
-    private init() {}
+    private init() {
+        wakeWatch = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.wokeAt = Date() }
+        }
+    }
 
     // MARK: Reading
 
@@ -170,6 +177,7 @@ final class UpdaterStatus {
         guard isSetUp else { return "Not set up on this Mac" }
         let state = snapshot?.mac?.state
         if checking && state != "updating" { return "Checking…" }
+        if stoppedSince != nil { return "Not running" }
         switch state {
         case "current"?: return "Up to date"
         case "updating"?: return "Installing update…"
@@ -182,18 +190,38 @@ final class UpdaterStatus {
     }
 
     /// The Updates row says something went wrong.
-    var hasProblem: Bool { startProblem != nil || (isSetUp && snapshot?.mac?.state == "failed") }
+    var hasProblem: Bool { startProblem != nil || stoppedSince != nil || (isSetUp && snapshot?.mac?.state == "failed") }
+
+    /// When the updater last ran, once that's over half an hour ago although launchd runs it every 5 minutes: it can't
+    /// start at all then (Apple's python3 doesn't run until Xcode's licence is accepted, say), and what it last wrote,
+    /// "Up to date" included, is all there is. Not while it runs, nor in the first minutes after Woodruff opens or the
+    /// Mac wakes (launchd runs it within five minutes of either).
+    var stoppedSince: Date? {
+        guard isSetUp, !running, let s = snapshot, let last = [s.updatedAt, s.lastCheck].compactMap({ $0 }).max() else { return nil }
+        let now = Date()
+        let awake = max(Timings.processStart, wokeAt)
+        guard now.timeIntervalSince(last) > 30 * 60, now.timeIntervalSince(awake) > 10 * 60 else { return nil }
+        return last
+    }
 
     /// A line under it when there's something to explain: why the update failed, why Check Now couldn't start the
-    /// updater, or (on the Mac Studio) why the other Macs didn't get its build.
+    /// updater, that the updater has stopped running, or (on the Mac Studio) why the other Macs didn't get its build.
     var detail: String? {
         if let startProblem { return startProblem }
+        if let since = stoppedSince {
+            return "The updater hasn’t run since \(since.formatted(date: .abbreviated, time: .shortened)). Its log: ~/Library/Logs/Woodruff Family/updater-launchd.log"
+        }
         guard isSetUp, let s = snapshot else { return nil }
         if s.mac?.state == "failed" { return nonEmpty(s.mac?.detail) ?? nonEmpty(s.lastError) }
         // The last check itself failed (no internet, GitHub unreachable): "Up to date" can't be trusted, so say why.
         if let error = nonEmpty(s.lastError) { return "Couldn’t check for a new version: \(error)" }
         if s.role == "hub", s.share?.state == "failed" {
             return "Couldn’t share this build with the other Macs" + (nonEmpty(s.share?.detail).map { ": \($0)" } ?? ".")
+        }
+        // Shared, but older builds stay in iCloud Drive (macOS wouldn't let them be removed), and add up release after
+        // release: the updater says so.
+        if s.role == "hub", s.share?.state == "ok", let note = nonEmpty(s.share?.detail), note.contains("couldn't be removed") {
+            return note
         }
         return nil
     }
@@ -249,8 +277,11 @@ final class UpdaterStatus {
 
     /// deploy.sh posts this Darwin notification just before it replaces the app, and Woodruff quits itself: the updater
     /// runs in the background, where it can't count on permission to tell Woodruff to quit. Call once at launch
-    /// (again does nothing).
-    nonisolated static func listenForQuit() { _ = quitForUpdateObserver }
+    /// (again does nothing). The status is made then too, so it sees each wake from the start.
+    nonisolated static func listenForQuit() {
+        _ = quitForUpdateObserver
+        DispatchQueue.main.async { MainActor.assumeIsolated { _ = UpdaterStatus.shared } }
+    }
 }
 
 /// Registered the first time listenForQuit() reads it (a global is set up only once). The callback is a C function, so

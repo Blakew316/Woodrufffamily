@@ -11,7 +11,8 @@ and does every build and install with scripts/deploy.sh:
             builds/<commit>/, and installs it on each paired iPhone whenever it's reachable (it never opens the
             app there), until every iPhone has it. The Apple TV app the same way (tv-builds/<commit>/), over the
             home network: an install closes the app, so each Apple TV is asked first whether a film is on screen,
-            and is left alone until it isn't.
+            and is left alone until it isn't. Its Mac app sends the family's camera alerts: when two checks 4
+            minutes or more apart find it closed, it's opened again (never while a deploy.sh runs).
   follower  Installs the build the hub shared (deploy.sh mac-shared). With --build-fallback (the MacBook) it builds
             here (deploy.sh mac) when no usable shared build arrived within 30 minutes of first seeing the release.
 
@@ -23,7 +24,8 @@ and does every build and install with scripts/deploy.sh:
 
 It never replaces the Mac app while someone is using it (Woodruff Family frontmost, input in the last 2 minutes),
 for at most 30 minutes after first seeing the release, and a Mac on battery under 30% doesn't build. After a
-failure a part waits 15 min, 30 min, 1 h, 2 h, 4 h, then 8 h between tries; a new release starts over. An iPhone
+failure a part waits 15 min, 30 min, 1 h, 2 h, 4 h, then 8 h between tries; a new release starts over, and Check
+for Updates Now in the Mac app tries each again at once. An iPhone
 or Apple TV that isn't reachable is tried every 10 minutes, an Apple TV with a film playing at every check. A
 rollback is a release older than what's installed: it's installed like any other.
 
@@ -107,6 +109,7 @@ COURTESY_RUNS = 6             # checks in a row the Mac app is left alone while 
 SKIPPED_TESTFLIGHT_WAIT = 6 * 3600   # how long the hub waits to look again when App Store Connect has no app yet
 COURTESY_WAIT = 10 * 60       # how long deploy.sh may wait, just before quitting the app, for it to be put down
 REQUEST_FRESH = 15 * 60       # a Check for Updates Now press counts for this long
+CLOSED_GRACE = 4 * 60         # hub: the Mac app is opened again at a check this long after one first found it closed
 FALLBACK_AFTER = 30 * 60     # a follower with --build-fallback builds when no shared build came by then
 LOW_BATTERY = 30             # percent
 GIT_TIMEOUT = 60
@@ -663,6 +666,7 @@ def blank_state():
         # The Apple TVs, like the iPhones; state is also "waiting" while a film is playing there.
         "appletvs": [],
         "busy_runs": 0,   # checks in a row the Mac app was in use
+        "app_closed_since": None,   # hub: when a check first found the Mac app installed but not running
         "last_check": None,
         "last_error": None,
     }
@@ -861,7 +865,9 @@ class Updater(object):
 
     def scripts_run(self, commit):
         """The release's updater.py and signing.py started with this Mac's Python (their imports and top level run,
-        which compiling alone doesn't: "str | None" compiles on 3.9 but fails when it runs). None when both start."""
+        which compiling alone doesn't: "str | None" compiles on 3.9 but fails when it runs): (None, True) when both
+        start, (why, True) when one doesn't. (why, False) when it couldn't be told this time: the check took longer
+        than it may (a busy Mac), or Python didn't start at all. That says nothing of the release."""
         tmp = tempfile.mkdtemp(prefix="woodruff-check.")
         try:
             for name in ("scripts/updater.py", "scripts/signing.py"):
@@ -872,21 +878,26 @@ class Updater(object):
                 with open(path, "w", encoding="utf-8") as f:
                     f.write(source)
                 status, _, err = self.env.run([self.env.python, "-I", path, "--help"], SMALL_TIMEOUT)
+                if status in (124, 127):
+                    return "couldn't tell whether its %s runs with this Mac's Python (%s)" % (
+                        name, "it took over %d seconds" % SMALL_TIMEOUT if status == 124 else
+                        one_line(err or "Python didn't start", 200)), False
                 if status != 0:
                     return "its %s doesn't run with this Mac's Python %d.%d (%s)" % (
-                        name, sys.version_info[0], sys.version_info[1], one_line(err or "exit %d" % status, 200))
-            return None
+                        name, sys.version_info[0], sys.version_info[1], one_line(err or "exit %d" % status, 200)), True
+            return None, True
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
     def release_problem(self, commit):
         """Why installing this release would leave this Mac unable to update again, or None: it has no
         scripts/deploy.sh or scripts/updater.py, or its updater.py doesn't compile with the Python running this
-        (the LaunchAgent's /usr/bin/python3). Checked once per release."""
+        (the LaunchAgent's /usr/bin/python3). Checked once per release, unless the check itself couldn't be done (it's
+        then done again at the next check, and the release isn't installed meanwhile): "checked" says it was."""
         rel = self.state.get("release") or {}
         if rel.get("commit") == commit and rel.get("checked"):
             return rel.get("problem")
-        problem = None
+        problem, definite = None, True
         for name in ("scripts/deploy.sh", "scripts/updater.py"):
             status, _, _ = self.git(["cat-file", "-e", "%s:%s" % (commit, name)])
             if status != 0:
@@ -903,8 +914,8 @@ class Updater(object):
                     problem = "its scripts/updater.py doesn't compile with this Mac's Python %d.%d (%s)" % (
                         sys.version_info[0], sys.version_info[1], one_line(exc, 200))
         if problem is None:
-            problem = self.scripts_run(commit)
-        if rel.get("commit") == commit:
+            problem, definite = self.scripts_run(commit)
+        if rel.get("commit") == commit and definite:
             rel.update(checked=True, problem=problem)
         return problem
 
@@ -1017,6 +1028,9 @@ class Updater(object):
         log = self.new_deploy_log()
         extra = {"WOODRUFF_DEPLOY_BACKGROUND": "1"}   # reopen the app without bringing it to the front
         if idle_until is not None and idle_until > self.now:
+            # deploy.sh counts the wait from just before it quits the app, after its build (IDLE_FOR); one from before
+            # that change reads the time (IDLE_UNTIL), which a long build used up.
+            extra["WOODRUFF_DEPLOY_IDLE_FOR"] = str(COURTESY_WAIT)
             extra["WOODRUFF_DEPLOY_IDLE_UNTIL"] = str(int(idle_until.timestamp()))
         argv = [self.deploy_sh] + list(args) + ["--results", results]
         self.log("running deploy.sh %s (log %s)" % (" ".join(args), log))
@@ -1275,7 +1289,8 @@ class Updater(object):
         if kept is not None:
             self.install_kept(release, kept)
             return
-        if built or not self.iphone_build_needed(release) or not due(self.state["iphone_build"], self.now):
+        if built or not self.iphone_build_needed(release) or not (due(self.state["iphone_build"], self.now) or
+                                                                  self.requested_now()):
             return
         if self.battery_low():
             for phone in self.state["iphones"]:
@@ -1529,7 +1544,7 @@ class Updater(object):
         if kept is None:
             if not self.mac_current(release):
                 return   # what doesn't build here isn't sent to the Apple TVs either
-            if not (due(tb, self.now) or (tb.get("state") == "skipped" and self.requested_now())):
+            if not (due(tb, self.now) or self.requested_now()):
                 return
             if self.battery_low():
                 return
@@ -1569,11 +1584,12 @@ class Updater(object):
         built = False
         if mac_ok:
             self.set_mac("current", "Up to date")
+        # Check for Updates Now tries again at once what failed, whatever its wait (each press, once).
         if not (mac_ok and share_ok):
             if mac_ok:
-                if due(share, now):
+                if due(share, now) or self.requested_now():
                     self.hub_share(release)   # only the iCloud copy is missing: no rebuild, the app isn't quit
-            elif not due(mac, now):
+            elif not (due(mac, now) or self.requested_now()):
                 pass   # its failure detail stays, with the next try
             elif self.battery_hold() or self.postponed_for_use():
                 pass
@@ -1593,7 +1609,7 @@ class Updater(object):
         """mac share, plus iphone when the iPhones need a build and it's due. True if the iPhones were built."""
         st = self.state
         with_iphone = (self.kept_build(release) is None and self.iphone_build_needed(release) and
-                       due(st["iphone_build"], self.now))
+                       (due(st["iphone_build"], self.now) or self.requested_now()))
         # The hub is the one Mac that signs: Xcode's automatic signing with the team's (paid) account.
         args = ["--branch", self.branch, "--expect", release, "--xcode-signing", "mac", "share"]
         if with_iphone:
@@ -1739,7 +1755,12 @@ class Updater(object):
         share = self.state["share"]
         row = self.row(rows, "share")
         if row and row["status"] == "ok":
-            share.update(commit=release, state="ok", detail="Shared in iCloud Drive.", attempts=0, next_try=None)
+            # What deploy.sh adds after "shared in iCloud Drive as ..." stays: older builds it couldn't remove there.
+            extra = row["detail"].partition("; ")[2].strip()
+            detail = sentence("Shared in iCloud Drive" + ("; " + extra if extra else ""))
+            share.update(commit=release, state="ok", detail=detail, attempts=0, next_try=None)
+            if extra:
+                self.log("share: %s" % one_line(extra, 300))
         else:
             share["attempts"] = int(share.get("attempts") or 0) + 1
             when = self.now + timedelta(seconds=backoff(share["attempts"]))
@@ -1765,7 +1786,7 @@ class Updater(object):
         if self.postponed_for_use():
             return
         shared = st["shared"]
-        if due(shared, now):
+        if due(shared, now) or self.requested_now():
             self.set_mac("updating", "Looking for %s in iCloud Drive" % self.build_words())
             self.save(True)
             status, rows, log = self.deploy(["--branch", self.branch, "--expect", release, "mac-shared", "--wait", "0"],
@@ -1794,7 +1815,7 @@ class Updater(object):
         else:
             return
         build = st["build"]
-        if not due(build, self.now) or self.battery_hold():
+        if not (due(build, self.now) or self.requested_now()) or self.battery_hold():
             return
         self.set_mac("updating", "Building %s on this Mac (%s)" % (self.build_words(), why))
         self.log("Mac: building here: %s" % why)
@@ -1832,8 +1853,12 @@ class Updater(object):
         release = st["release"]["commit"]
         problem = self.release_problem(release)
         if problem:
-            st["last_error"] = ("release %s isn't installed: %s, and installing it would stop this Mac updating"
-                                % (release[:12], problem))
+            if st["release"].get("checked"):
+                st["last_error"] = ("release %s isn't installed: %s, and installing it would stop this Mac updating"
+                                    % (release[:12], problem))
+            else:   # the check itself couldn't be done: it's done again at the next check
+                st["last_error"] = "release %s isn't installed yet: %s; it's checked again at the next check" % (
+                    release[:12], problem)
             self.set_mac("failed" if not self.mac_current(release) else "current", st["last_error"])
             self.log(st["last_error"])
             return self.finish()
@@ -1851,8 +1876,53 @@ class Updater(object):
         return self.finish()
 
     def finish(self):
+        try:
+            self.keep_app_open()
+        except Exception as exc:  # noqa: BLE001 - an extra: it never stops a check
+            self.log("Mac: couldn't see whether Woodruff Family is running: %s: %s" % (type(exc).__name__, exc))
         self.save(False)
         return 0
+
+    def keep_app_open(self):
+        """The hub's Woodruff Family sends the family's camera alerts and serves the Apple TVs' cameras: when it's
+        installed but not running, it's opened again (hidden). Not at the check that first finds it closed (someone may
+        have quit it on purpose just now), only at one CLOSED_GRACE or more after that, if it's still closed; and never
+        while a deploy.sh is running (one replacing the app quits it on purpose, and opens it itself). It's the end of
+        a check: the deploys this updater ran in it are over."""
+        st = self.state
+        if self.role != "hub":
+            return
+        if not os.path.isdir(self.env.app):
+            st["app_closed_since"] = None
+            return
+        self.tick()
+        uid = str(self.env.uid())
+        status, _, _ = self.env.run(["pgrep", "-U", uid, "-x", APP_NAME], SMALL_TIMEOUT)
+        if status != 1:   # running, or pgrep couldn't tell
+            st["app_closed_since"] = None
+            return
+        status, _, _ = self.env.run(["pgrep", "-U", uid, "-f", r"deploy\.sh"], SMALL_TIMEOUT)
+        if status != 1:   # a deploy.sh is running, or pgrep couldn't tell
+            st["app_closed_since"] = None
+            if status == 0:
+                self.log("Mac: Woodruff Family isn't running, but a deploy.sh is: left to it")
+            return
+        since = parse_iso(st.get("app_closed_since"))
+        if since is None or since > self.now:
+            st["app_closed_since"] = iso(self.now)
+            self.log("Mac: Woodruff Family isn't running; it's opened again at a check from %s if it still isn't"
+                     % clock(self.now + timedelta(seconds=CLOSED_GRACE)))
+            return
+        if self.now < since + timedelta(seconds=CLOSED_GRACE):
+            return
+        st["app_closed_since"] = None
+        status, out, err = self.env.run(["open", "-g", "-j", self.env.app], SMALL_TIMEOUT)
+        if status == 0:
+            self.log("Mac: Woodruff Family wasn't running (found closed at %s, and still now), so it was opened again"
+                     % clock(since))
+        else:
+            self.log("Mac: Woodruff Family isn't running, and couldn't be opened again: %s" % one_line(
+                first_error(out + "\n" + err) or "open exited %d" % status, 200))
 
     def prune_builds(self, release):
         """Keeps only builds/<the release> and tv-builds/<the release>: other folders in those two, and nothing
@@ -1906,6 +1976,13 @@ def cmd_run(env, args):
         if args.verbose:
             print("Another check is still running; this one stops here.")
         return 0
+    # What launchd keeps of this run's own output (a failure's traceback, each time) is kept short as updater.log is:
+    # past LOG_LIMIT it's moved to .1. This run goes on writing to the one moved; the next starts a new one.
+    try:
+        if os.path.getsize(files["launchd_log"]) >= LOG_LIMIT:
+            os.replace(files["launchd_log"], files["launchd_log"] + ".1")
+    except OSError:
+        pass
     try:
         config, error = load_config(env)
         if config is None:
@@ -2031,7 +2108,7 @@ def cmd_uninstall(env, args):
                 shutil.rmtree(env.support, ignore_errors=True)
                 print("Removed %s" % env.support)
             removed = 0
-            for path in [files["log"], files["log"] + ".1", files["launchd_log"]] + \
+            for path in [files["log"], files["log"] + ".1", files["launchd_log"], files["launchd_log"] + ".1"] + \
                     glob.glob(os.path.join(env.logs, "deploy-*.log")):
                 if os.path.isfile(path):
                     os.remove(path)

@@ -7,14 +7,17 @@ it would call first in PATH is a stand-in in a temporary folder, and the checkou
 Run from the repository root: python3 -m unittest discover -s scripts/tests -p 'test_*.py'
 """
 
+import glob
 import hashlib
 import json
 import os
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 SCRIPTS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -186,13 +189,15 @@ TS_REFUSED = "Apple refused Time Sensitive Notifications for com.blakew316.woodr
 # names the app group too, as Xcode's does for a profile that has neither), "app-group" (the app group in the app's),
 # "compile-error" (every build, a compile error that names timeSensitive). $FAKE/flaky: how many more builds fail as
 # Apple's servers sometimes make them, naming no entitlement. Like xcodebuild, it prints every target's entitlements, so
-# push, the app group and Time Sensitive are named in every log.
+# push, the app group and Time Sensitive are named in every log. An archive that fails leaves part of itself with
+# $FAKE/partial-archive; an export (the upload) leaves the exported app, and fails with $FAKE/export-fails.
 XCODEBUILD = LOG + r'''
 ents=App/iOS/WoodruffFamily.entitlements
 wents=App/Widgets/WoodruffWidgetsPush.entitlements
 nents=App/NotificationService/WoodruffNotifications.entitlements
 action=build
 archive=""
+export=""
 prev=""
 for a in "$@"; do
   case "$a" in
@@ -203,9 +208,15 @@ for a in "$@"; do
     -exportArchive) action=export ;;
   esac
   if [ "$prev" = -archivePath ]; then archive=$a; fi
+  if [ "$prev" = -exportPath ]; then export=$a; fi
   prev=$a
 done
-if [ "$action" = export ]; then echo "** EXPORT SUCCEEDED **"; exit 0; fi
+if [ "$action" = export ]; then
+  mkdir -p "$export/Woodruff Family.ipa"
+  if [ -f "$FAKE/export-fails" ]; then echo "error: Failed to upload: the network connection was lost"; echo "** EXPORT FAILED **"; exit 70; fi
+  echo "** EXPORT SUCCEEDED **"
+  exit 0
+fi
 echo "ProcessProductPackaging $ents"
 echo 'Entitlements:'
 echo '    "aps-environment" = development;'
@@ -239,7 +250,11 @@ if [ -f "$FAKE/flaky" ] && [ "$(cat "$FAKE/flaky")" -gt 0 ]; then
 fi
 word=BUILD
 if [ "$action" = archive ]; then word=ARCHIVE; fi
-if [ -n "$refused" ]; then echo "** $word FAILED **"; exit 65; fi
+if [ -n "$refused" ]; then
+  if [ "$action" = archive ] && [ -f "$FAKE/partial-archive" ]; then mkdir -p "$archive/Products"; fi
+  echo "** $word FAILED **"
+  exit 65
+fi
 if [ "$action" = archive ]; then mkdir -p "$archive"; else mkdir -p "build/Build/Products/Release-iphoneos/Woodruff Family.app"; fi
 echo "** $word SUCCEEDED **"
 '''
@@ -433,6 +448,43 @@ class SigningRetries(DeployHarness):
         self.failed("testflight")
         self.assertEqual(self.xcodebuilds(), [("archive", None, None, None)])
         self.assertEqual([r[:2] for r in self.rows(self.results)], [["testflight", "failed"]])
+
+    def run_folder(self):
+        """The temporary folder the run kept its logs in."""
+        folders = glob.glob(os.path.join(self.tmp, "t", "woodruff-deploy.*"))
+        self.assertEqual(len(folders), 1, folders)
+        return folders[0]
+
+    def nothing_kept_but_logs(self, *logs):
+        folder = self.run_folder()
+        self.assertFalse(os.path.exists(os.path.join(folder, "Woodruff Family.xcarchive")))
+        self.assertFalse(os.path.exists(os.path.join(folder, "export")))
+        for log in logs:
+            self.assertTrue(os.path.isfile(os.path.join(folder, log)), log)
+
+    def test_testflight_keeps_no_archive_once_uploaded(self):
+        # Kept for days with each run's logs, a busy day's archives filled the disk: they go once the upload's outcome
+        # is known, and the logs stay.
+        self.upload()
+        self.nothing_kept_but_logs("testflight-archive.log", "testflight-upload.log")
+
+    def test_testflight_keeps_no_archive_after_an_upload_that_failed(self):
+        open(os.path.join(self.fake, "export-fails"), "w").close()
+        self.failed("testflight")
+        rows = self.rows(self.results)
+        self.assertEqual([r[:2] for r in rows], [["testflight", "failed"]])
+        self.assertIn("the upload failed: error: Failed to upload", rows[0][3])
+        self.nothing_kept_but_logs("testflight-archive.log", "testflight-upload.log")
+
+    def test_testflight_keeps_none_of_an_archive_that_failed(self):
+        open(os.path.join(self.fake, "partial-archive"), "w").close()
+        self.flaky(1)
+        self.failed("testflight")
+        self.nothing_kept_but_logs("testflight-archive.log")
+        self.refuse("time-sensitive")
+        shutil.rmtree(self.run_folder())
+        self.failed("testflight")
+        self.nothing_kept_but_logs("testflight-archive.log")
 
 
 class EntitlementFiles(unittest.TestCase):
@@ -692,6 +744,335 @@ class AppleTV(DeployHarness):
         self.assertEqual(status, 0, out)
         self.assertEqual([line for line in self.calls()
                           if line.startswith("xcodebuild ") and "WoodruffFamilyTV" not in line], [])
+
+
+# Woodruff Family runs while $FAKE/running is there, and the helper while $FAKE/helper-running is: pgrep finds the app,
+# deploy.sh's quit notification ends it, pkill ends either, open starts either. ditto copies (or, with -c, makes the
+# zip), and fails with $FAKE/ditto-fails. mv refuses to move the installed app aside ($FAKE/mv-refuses says "aside") or
+# the new one into place ("in"); rm refuses the files named in $FAKE/rm-refuses, as macOS can in iCloud Drive.
+SWAP_TOOLS = {
+    "pgrep": LOG + 'case "$*" in *"-x Woodruff Family") [ -f "$FAKE/running" ] ;; *) exit 1 ;; esac\n',
+    "notifyutil": LOG + 'rm -f "$FAKE/running"\n',
+    "pkill": LOG + 'case "$*" in *"Woodruff Home Helper") rm -f "$FAKE/helper-running" ;; *) rm -f "$FAKE/running" ;; esac\n',
+    "open": LOG + 'case "$*" in *"Woodruff Home Helper.app") touch "$FAKE/helper-running" ;; *) touch "$FAKE/running" ;; esac\n',
+    "ditto": LOG + r'''
+if [ -f "$FAKE/ditto-fails" ]; then echo "ditto: No space left on device" >&2; exit 1; fi
+if [ "$1" = -c ]; then
+  for a in "$@"; do last=$a; done
+  echo "a zip" >"$last"
+  exit 0
+fi
+cp -R "$1" "$2"
+''',
+    "mv": LOG + r'''
+case "$(cat "$FAKE/mv-refuses" 2>/dev/null)" in
+  aside) case "$2" in *.old.app) echo "mv: rename $1 to $2: Permission denied" >&2; exit 1 ;; esac ;;
+  in) case "$1" in *.new.app) echo "mv: rename $1 to $2: Permission denied" >&2; exit 1 ;; esac ;;
+esac
+exec /bin/mv "$@"
+''',
+    "rm": r'''
+for a in "$@"; do
+  if [ -f "$FAKE/rm-refuses" ] && grep -qxF -- "$a" "$FAKE/rm-refuses"; then
+    echo "rm: $a: Operation not permitted" >&2
+    exit 1
+  fi
+done
+exec /bin/rm "$@"
+''',
+    "codesign": LOG,
+    "killall": LOG,
+    "osascript": LOG,
+}
+
+
+@unittest.skipUnless(os.path.exists(BASH), "needs " + BASH)
+class DeployFunctions(DeployHarness):
+    """deploy.sh's own functions, each run by itself in bash (the script read in without running main), with what they
+    call standing in: the Mac app's install and the Apple Home helper's, tidying up the builds shared in iCloud Drive,
+    the wait before the app is quit, and the TestFlight notes' log. A whole run can't get to them without this Mac's
+    /Applications and iCloud Drive."""
+
+    def setUp(self):
+        super().setUp()
+        with open(os.path.join(self.repo, "scripts", "deploy.sh")) as handle:
+            lines = handle.read().rstrip("\n").split("\n")
+        self.assertEqual(lines[-1], 'main ${1+"$@"}; exit $?')   # the one line left out: the run itself
+        self.functions = os.path.join(self.tmp, "functions.sh")
+        with open(self.functions, "w") as handle:
+            handle.write("\n".join(lines[:-1]) + "\n")
+        self.apps = os.path.join(self.tmp, "Applications")
+        self.logs = os.path.join(self.tmp, "logs")
+        self.share = os.path.join(self.tmp, "home", "Library", "Mobile Documents", "com~apple~CloudDocs",
+                                  "Woodruff Family builds")
+        for folder in (self.apps, self.logs, self.share):
+            os.makedirs(folder)
+        self.results = os.path.join(self.tmp, "results.tsv")
+        self.installed = os.path.join(self.apps, "Woodruff Family.app")
+        self.helper = os.path.join(self.apps, "Woodruff Home Helper.app")
+        for name, body in SWAP_TOOLS.items():
+            self.tool(name, body)
+
+    def bash(self, script, **environ):
+        """Runs script in bash after deploy.sh's functions, set up as main sets them here: (status, output)."""
+        setup = "\n".join([
+            '. "%s"' % self.functions,
+            'ROOT="%s"' % self.repo,
+            'SIGNING="$ROOT/scripts/signing.py"',
+            'LOGDIR="%s"' % self.logs,
+            'RESULTS="%s"' % self.results,
+            'COMMIT="$HEAD"',
+            'MAC_INSTALLED="%s"' % self.installed,
+            'HELPER_INSTALLED="%s"' % self.helper,
+            ""])
+        env = {"PATH": self.bin + ":/usr/bin:/bin", "HOME": os.path.join(self.tmp, "home"), "FAKE": self.fake,
+               "TMPDIR": os.path.join(self.tmp, "t"), "HEAD": HEAD, "LANG": "C"}
+        env.update(environ)
+        proc = subprocess.run([BASH, "-c", setup + script], cwd=self.repo, env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+        self.assertFalse(os.path.exists(os.path.join(self.fake, "violations")))
+        return proc.returncode, proc.stdout.decode("utf-8", "replace")
+
+    def app(self, path, which, bundle="com.woodruff.family.mac"):
+        """An app at path, and which one it is."""
+        os.makedirs(os.path.join(path, "Contents"))
+        with open(os.path.join(path, "Contents", "Info.plist"), "wb") as handle:
+            plistlib.dump({"CFBundleIdentifier": bundle}, handle)
+        with open(os.path.join(path, "Contents", "which"), "w") as handle:
+            handle.write(which)
+
+    def which(self, path):
+        with open(os.path.join(path, "Contents", "which")) as handle:
+            return handle.read()
+
+    def flag(self, name, text=""):
+        with open(os.path.join(self.fake, name), "w") as handle:
+            handle.write(text)
+
+    def flagged(self, name):
+        return os.path.exists(os.path.join(self.fake, name))
+
+    def forget(self, *paths):
+        """Removes what a subtest before left: files and folders."""
+        for path in paths:
+            if os.path.isdir(path):
+                shutil.rmtree(path)
+            elif os.path.exists(path):
+                os.remove(path)
+
+    def opened(self, path):
+        return [line for line in self.calls() if line.startswith("open ") and line.endswith("[%s]" % path)]
+
+    # ------------------------------------------------------------------ the Mac app
+
+    def install(self):
+        """install_mac with the old app installed (and running unless the test stopped it) and a new build."""
+        self.app(self.installed, "old")
+        product = os.path.join(self.tmp, "build", "Woodruff Family.app")
+        self.app(product, "new")
+        return self.bash('MAC_PART=mac\ninstall_mac "%s" "signed by ABCD"' % product)
+
+    def test_the_app_quit_for_an_install_that_fails_is_opened_again(self):
+        # Quit, then the install fails: the copy next to it, moving the old one aside, or putting the new one in place.
+        # The old one is still (or again) in place, and it's opened again at once: the Mac Studio's sends the family's
+        # camera alerts, and it would stay closed until a later deploy worked.
+        for how, flag, why in (
+                ("copy", "ditto-fails", "copying the new build next to %s failed" % self.installed),
+                ("aside", "mv-refuses", "couldn't move the old %s aside, so it wasn't replaced" % self.installed),
+                ("in", "mv-refuses", "couldn't put the new build in place, so the old one is back")):
+            with self.subTest(how):
+                self.forget(self.installed, os.path.join(self.tmp, "build"), self.results,
+                            os.path.join(self.fake, "calls.log"), os.path.join(self.fake, "ditto-fails"),
+                            os.path.join(self.fake, "mv-refuses"))
+                self.flag(flag, how)
+                self.flag("running")
+                status, out = self.install()
+                self.assertEqual(status, 1, out)
+                self.assertIn("notifyutil [-p] [com.woodruff.family.mac.quit-for-update]", self.calls())
+                self.assertEqual(self.which(self.installed), "old")
+                self.assertEqual(self.opened(self.installed), ["open [-g] [%s]" % self.installed])
+                self.assertTrue(self.flagged("running"))
+                self.assertIn("opening the Woodruff Family that was there again", out)
+                rows = self.rows(self.results)
+                self.assertEqual([r[:3] for r in rows], [["mac", "failed", HEAD]])
+                self.assertTrue(rows[0][3].startswith(why), rows[0][3])
+
+    def test_an_app_that_wasnt_running_isnt_opened_by_a_failed_install(self):
+        self.flag("ditto-fails")
+        status, out = self.install()
+        self.assertEqual(status, 1, out)
+        self.assertEqual(self.which(self.installed), "old")
+        self.assertEqual(self.opened(self.installed), [])
+        self.assertFalse(self.flagged("running"))
+
+    # ------------------------------------------------------------------ the Apple Home helper
+
+    def put_helper(self):
+        self.app(self.helper, "old", "com.woodruff.family.homehelper")
+        new = os.path.join(self.tmp, "build-helper", "Woodruff Home Helper.app")
+        self.app(new, "new", "com.woodruff.family.homehelper")
+        self.flag("helper-running")
+        return self.bash('put_helper "%s"' % new)
+
+    def killed(self):
+        return [line for line in self.calls() if line.startswith("pkill ")]
+
+    def test_the_helper_is_swapped_and_started(self):
+        status, out = self.put_helper()
+        self.assertEqual(status, 0, out)
+        self.assertEqual(self.which(self.helper), "new")
+        self.assertFalse(os.path.exists(os.path.join(self.apps, "Woodruff Home Helper.old.app")))
+        self.assertFalse(os.path.exists(os.path.join(self.apps, "Woodruff Home Helper.new.app")))
+        self.assertEqual(len(self.killed()), 1)
+        self.assertEqual(self.opened(self.helper), ["open [-g] [-j] [%s]" % self.helper])
+        # Quit only once the new copy was ready next to it.
+        calls = self.calls()
+        self.assertLess(max(i for i, line in enumerate(calls) if line.startswith("ditto ")),
+                        min(i for i, line in enumerate(calls) if line.startswith("pkill ")))
+
+    def test_a_helper_copy_that_fails_leaves_the_running_one_alone(self):
+        self.flag("ditto-fails")
+        status, out = self.put_helper()
+        self.assertEqual(status, 1, out)
+        self.assertEqual(self.which(self.helper), "old")
+        self.assertEqual(self.killed(), [])
+        self.assertTrue(self.flagged("helper-running"))
+        self.assertIn("couldn't copy Woodruff Home Helper into /Applications", out)
+
+    def test_a_helper_swap_that_fails_puts_the_old_one_back_and_starts_it(self):
+        # It was deleted before the new one went in: when that failed, there was no helper at all, and the Mac app
+        # (which starts it) had none to start.
+        for how, said in (("aside", "couldn't move the old Woodruff Home Helper aside, so it wasn't replaced"),
+                          ("in", "couldn't put the new Woodruff Home Helper in /Applications, so the old one is back")):
+            with self.subTest(how):
+                self.forget(self.helper, os.path.join(self.tmp, "build-helper"), os.path.join(self.fake, "calls.log"))
+                self.flag("mv-refuses", how)
+                status, out = self.put_helper()
+                self.assertEqual(status, 1, out)
+                self.assertEqual(self.which(self.helper), "old")
+                self.assertEqual(len(self.killed()), 1)
+                self.assertEqual(self.opened(self.helper), ["open [-g] [-j] [%s]" % self.helper])
+                self.assertTrue(self.flagged("helper-running"))
+                self.assertIn(said, out)
+                self.assertFalse(os.path.exists(os.path.join(self.apps, "Woodruff Home Helper.new.app")))
+
+    # ------------------------------------------------------------------ the builds shared in iCloud Drive
+
+    def shared(self, name, text="old"):
+        path = os.path.join(self.share, name)
+        with open(path, "w") as handle:
+            handle.write(text)
+        return path
+
+    # share-manifest reads the app's signature: stood in for here, with the rest of signing.py as it is.
+    SHARE = """
+signing() {
+  if [ "$1" = share-manifest ]; then
+    while [ $# -gt 0 ]; do if [ "$1" = --out ]; then echo '{}' >"$2"; fi; shift; done
+    return 0
+  fi
+  python3 -I "$SIGNING" "$@"
+}
+MAC_OK=1
+share_mac
+"""
+
+    def test_sharing_removes_the_older_builds(self):
+        self.app(self.installed, "this one")
+        older = [self.shared("Woodruff Family %s.%s" % (sha, ext)) for sha in ("aaaaaaaaaaaa", "bbbbbbbbbbbb")
+                 for ext in ("zip", "json")]
+        status, out = self.bash(self.SHARE)
+        self.assertEqual(status, 0, out)
+        for path in older:
+            self.assertFalse(os.path.exists(path), path)
+        self.assertEqual(sorted(os.listdir(self.share)), ["Woodruff Family %s.json" % HEAD[:12],
+                                                          "Woodruff Family %s.zip" % HEAD[:12]])
+        self.assertEqual(self.rows(self.results), [
+            ["share", "ok", HEAD, "shared in iCloud Drive as Woodruff Family builds/Woodruff Family %s.zip" % HEAD[:12]]])
+
+    def test_older_builds_that_cant_be_removed_are_said(self):
+        # Removing them was never checked, and the share said "ok" all the same: 250 builds piled up in iCloud Drive.
+        self.app(self.installed, "this one")
+        stuck_zip = self.shared("Woodruff Family aaaaaaaaaaaa.zip")
+        gone_json = self.shared("Woodruff Family aaaaaaaaaaaa.json")
+        gone_zip = self.shared("Woodruff Family bbbbbbbbbbbb.zip")
+        stuck_json = self.shared("Woodruff Family bbbbbbbbbbbb.json")
+        self.flag("rm-refuses", stuck_zip + "\n" + stuck_json + "\n")
+        status, out = self.bash(self.SHARE)
+        self.assertEqual(status, 0, out)
+        self.assertTrue(os.path.exists(stuck_zip) and os.path.exists(stuck_json))
+        self.assertFalse(os.path.exists(gone_zip) or os.path.exists(gone_json))
+        why = "rm: %s: Operation not permitted" % stuck_json
+        self.assertEqual(self.rows(self.results), [
+            ["share", "ok", HEAD, "shared in iCloud Drive as Woodruff Family builds/Woodruff Family %s.zip; 2 older files "
+                                  "couldn't be removed: %s" % (HEAD[:12], why)]])
+        self.assertIn("WARNING: 2 older files in %s couldn't be removed" % self.share, out)
+        with open(os.path.join(self.logs, "mac-share.log")) as handle:
+            self.assertEqual(handle.read().splitlines(), ["rm: %s: Operation not permitted" % stuck_zip, why])
+
+    def test_the_helpers_older_zips_that_cant_be_removed_are_counted(self):
+        # The helper's sharing (after the Mac app's build, on the Mac Studio): it put rm's errors nowhere.
+        self.tool("xcodebuild", LOG + 'mkdir -p "build-helper/Build/Products/Release-maccatalyst/Woodruff Home Helper.app"\n')
+        self.app(self.helper, "old", "com.woodruff.family.homehelper")
+        stuck = self.shared("Woodruff Home Helper 111111111111.zip")
+        gone = self.shared("Woodruff Home Helper 222222222222.zip")
+        self.flag("rm-refuses", stuck + "\n")
+        status, out = self.bash('build_install_helper\necho "stuck: $SHARE_STUCK ($SHARE_STUCK_WHY)"')
+        self.assertEqual(status, 0, out)
+        self.assertTrue(os.path.exists(stuck))
+        self.assertFalse(os.path.exists(gone))
+        self.assertTrue(os.path.exists(os.path.join(self.share, "Woodruff Home Helper %s.zip" % HEAD)))
+        why = "rm: %s: Operation not permitted" % stuck
+        self.assertIn("WARNING: 1 older file of Woodruff Home Helper in iCloud Drive couldn't be removed: " + why, out)
+        self.assertIn("stuck: 1 (%s)" % why, out)
+        with open(os.path.join(self.logs, "helper-build.log")) as handle:
+            self.assertIn(why, handle.read())
+
+    # ------------------------------------------------------------------ the wait before the app is quit
+
+    def wait_until(self, **environ):
+        """The time wait_until_idle has updater.py wait-idle wait until at the latest, or None when it doesn't."""
+        with open(os.path.join(self.repo, "scripts", "updater.py"), "w") as handle:
+            handle.write("import sys\nprint('wait-idle', ' '.join(sys.argv[1:]))\n")
+        start = int(time.time())
+        status, out = self.bash("wait_until_idle", **environ)
+        self.assertEqual(status, 0, out)
+        found = re.findall(r"wait-idle wait-idle --until (\d+)", out)
+        return (int(found[0]), start) if found else (None, start)
+
+    def test_the_wait_is_counted_from_just_before_the_app_is_quit(self):
+        # From the updater, how long (counted from now: its build may have taken half an hour); from an older one, a
+        # time (counted from the deploy's start).
+        for given in ("600", "0600"):
+            until, start = self.wait_until(WOODRUFF_DEPLOY_IDLE_FOR=given, WOODRUFF_DEPLOY_IDLE_UNTIL="1700000000")
+            self.assertTrue(start + 600 <= until <= int(time.time()) + 600, (given, until, start))
+        self.assertEqual(self.wait_until(WOODRUFF_DEPLOY_IDLE_UNTIL="1700000000")[0], 1700000000)
+        self.assertEqual(self.wait_until(WOODRUFF_DEPLOY_IDLE_FOR="10m", WOODRUFF_DEPLOY_IDLE_UNTIL="1700000000")[0],
+                         1700000000)
+        self.assertIsNone(self.wait_until()[0])
+        self.assertIsNone(self.wait_until(WOODRUFF_DEPLOY_IDLE_FOR="soon")[0])
+
+    # ------------------------------------------------------------------ the TestFlight notes' log
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/python3"), "deploy.sh runs the notes with /usr/bin/python3")
+    def test_the_testflight_notes_log_is_kept_short(self):
+        with open(os.path.join(self.repo, "scripts", "testflight_notes.py"), "w") as handle:
+            handle.write("import sys\nprint('notes for build', sys.argv[2])\n")
+        logs = os.path.join(self.tmp, "home", "Library", "Logs", "Woodruff Family")
+        os.makedirs(logs)
+        log = os.path.join(logs, "testflight-notes.log")
+        with open(log, "w") as handle:
+            handle.write("x" * (1024 * 1024 + 1))
+        status, out = self.bash("BUILD_NUMBER=412\ntestflight_notes_later\nwait")
+        self.assertEqual(status, 0, out)
+        self.assertEqual(os.path.getsize(log + ".1"), 1024 * 1024 + 1)
+        with open(log) as handle:
+            self.assertEqual(handle.read(), "notes for build 412\n")
+        # Under a megabyte: added to.
+        status, out = self.bash("BUILD_NUMBER=413\ntestflight_notes_later\nwait")
+        with open(log) as handle:
+            self.assertEqual(handle.read(), "notes for build 412\nnotes for build 413\n")
+        self.assertEqual(os.path.getsize(log + ".1"), 1024 * 1024 + 1)
 
 
 if __name__ == "__main__":
