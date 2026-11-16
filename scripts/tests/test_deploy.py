@@ -950,6 +950,36 @@ class DeployFunctions(DeployHarness):
         self.assertEqual(self.opened(self.installed), [])
         self.assertFalse(self.flagged("running"))
 
+    MAC_BUILD = LOG + r'''
+app="build/Build/Products/Release/Woodruff Family.app/Contents"
+mkdir -p "$app"
+printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<plist version="1.0"><dict>' \
+  '<key>CFBundleIdentifier</key><string>com.woodruff.family.mac</string>' '</dict></plist>' >"$app/Info.plist"
+echo "** BUILD SUCCEEDED **"
+'''
+
+    def test_a_mac_build_that_verifies_is_said_before_it_installs(self):
+        # The updater sends a release to the Apple TVs and TestFlight once it builds here: said as soon as it's built
+        # and verified, even when it then can't replace the app installed here.
+        self.tool("xcodebuild", self.MAC_BUILD)
+        self.app(self.installed, "old")
+        self.flag("ditto-fails")
+        status, out = self.bash("XCODE_SIGNING=1\ndeploy_mac")
+        self.assertEqual(status, 1, out)
+        rows = self.rows(self.results)
+        self.assertEqual([r[:3] for r in rows], [["mac-build", "ok", HEAD], ["mac", "failed", HEAD]])
+        self.assertEqual(rows[0][3], "built and verified")
+        self.assertTrue(rows[1][3].startswith("copying the new build next to"), rows[1][3])
+
+    def test_a_mac_build_that_fails_says_nothing_of_a_build(self):
+        self.tool("xcodebuild", LOG + 'echo "error: no such module"; echo "** BUILD FAILED **"; exit 65\n')
+        self.app(self.installed, "old")
+        status, out = self.bash("XCODE_SIGNING=1\ndeploy_mac")
+        self.assertEqual(status, 1, out)
+        rows = self.rows(self.results)
+        self.assertEqual([r[:3] for r in rows], [["mac", "failed", HEAD]])
+        self.assertTrue(rows[0][3].startswith("the Mac app didn't build or verify"), rows[0][3])
+
     # ------------------------------------------------------------------ the Apple Home helper
 
     def put_helper(self):

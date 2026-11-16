@@ -40,7 +40,8 @@
 #                       iphone, tv-build, tv), status (installed, ok, waiting, failed, skipped), target (the commit,
 #                       or the device's UDID for iphone and tv) and detail. testflight reports ok, skipped (no app in
 #                       App Store Connect yet) or failed. mac-shared says waiting, not failed, while the zip
-#                       isn't there or doesn't match its manifest yet. scripts/updater.py reads these.
+#                       isn't there or doesn't match its manifest yet. mac-build says ok once the Mac app built and
+#                       verified, before it's installed. scripts/updater.py reads these.
 #
 # First it updates the checkout (git fetch, checkout claude/native-apps, pull --ff-only; with --branch, fetch that
 # branch and check out origin/<name> detached; if that brought a new deploy.sh, it runs the new one) and runs
@@ -559,6 +560,9 @@ deploy_mac() {
     return 1
   done
 
+  # Built and verified, whether or not it can be installed here now (in use, or it won't quit): the updater builds the
+  # Apple TV app and uploads to TestFlight once a release has built here.
+  result mac-build ok "" "built and verified"
   install_mac "$product" "signed by $identity ($name), certificate $(valid_until "$cert_expires")"
   status=$?
   # The Apple Home helper too (only Xcode's signing can give it Apple Home); a failure here leaves the Mac app as

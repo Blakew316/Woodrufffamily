@@ -64,6 +64,7 @@ def all_ok(env, opts):
     commit, rows, parts = opts["expect"], [], opts["parts"]
     if "mac" in parts:
         env.install_mac(commit)
+        rows.append(("mac-build", "ok", commit, "built and verified"))
         rows.append(("mac", "installed", commit, "installed and running, signed by ABCD (Apple Development: Blake)"))
     if "share" in parts:
         rows.append(("share", "ok", commit, "shared in iCloud Drive as Woodruff Family builds/Woodruff Family %s.zip"
@@ -1834,6 +1835,44 @@ class AppleTVs(UpdaterTest):
         doc = self.run_once()
         self.assertEqual(len(self.env.deploys), 1)
         self.assertEqual(doc["appletvs"], [])
+        self.assertEqual(self.env.tv_installs, [])
+
+    def test_built_but_not_installed_here_still_goes_to_the_apple_tvs_and_testflight(self):
+        # The Mac app built and verified, but couldn't replace the one running here (it wouldn't quit, or the copy
+        # failed): the release compiles, so the Apple TVs and TestFlight get it, while the Mac's own install waits out
+        # its next try.
+        self.configure("hub", testflight=True, appletv=True)
+
+        def not_installed(env, opts):
+            commit = opts["expect"]
+            if "mac" in opts["parts"]:
+                rows = [r for r in all_ok(env, dict(opts, parts=[p for p in opts["parts"] if p not in ("mac", "share")]))]
+                return rows + [("mac-build", "ok", commit, "built and verified"),
+                               ("mac", "failed", commit, "Woodruff Family didn't quit when asked, so it wasn't replaced"),
+                               ("share", "skipped", commit, "not shared: the Mac app wasn't installed and running here")]
+            if "testflight" in opts["parts"]:
+                return [("testflight", "ok", commit, "Uploaded build 1234.")]
+            return all_ok(env, opts)
+        self.env.deploy = not_installed
+        doc = self.run_once()
+        self.assertEqual(doc["mac"]["state"], "failed")
+        self.assertEqual(self.state()["mac"]["built_commit"], NEW)
+        self.assertEqual(self.env.deploys[1:], [
+            self.tv_args(), self.deploy_args("--branch", "release", "--expect", NEW, "--xcode-signing", "testflight")])
+        self.assertEqual(self.env.tv_installs, [(TV1, 1234), (TV2, 1234)])
+        self.assertEqual(doc["testflight"]["state"], "ok")
+
+    def test_an_older_deploy_sh_that_says_nothing_of_the_build_waits_for_the_install(self):
+        # A deploy.sh from before mac-build (a rollback) says only that the install failed: as before, nothing goes to
+        # the Apple TVs until the Mac app is installed here.
+        def older(env, opts):
+            if "mac" in opts["parts"]:
+                return [("mac", "failed", opts["expect"], "Woodruff Family didn't quit when asked, so it wasn't replaced")]
+            return all_ok(env, opts)
+        self.env.deploy = older
+        self.run_once()
+        self.assertIsNone(self.state()["mac"]["built_commit"])
+        self.assertEqual(len(self.env.deploys), 1)
         self.assertEqual(self.env.tv_installs, [])
 
     def test_kept_build_whose_profile_expired_is_built_again(self):

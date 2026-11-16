@@ -665,8 +665,10 @@ def blank_state():
         "format": 1,
         "release": None,   # {"commit", "build", "subject", "seen_at"}
         # The installed Mac app; failed_commit: the release whose last install here failed.
+        # built_commit (hub): the release whose Mac app last built and verified here (deploy.sh's mac-build), installed
+        # or not.
         "mac": {"commit": None, "build": None, "updated_at": None, "state": "current", "detail": "",
-                "attempts": 0, "next_try": None, "failed_commit": None},
+                "attempts": 0, "next_try": None, "failed_commit": None, "built_commit": None},
         "share": {"commit": None, "state": None, "detail": "", "attempts": 0, "next_try": None},   # hub
         "shared": {"attempts": 0, "next_try": None, "detail": ""},   # follower: mac-shared failures
         "build": {"attempts": 0, "next_try": None},                   # follower: builds here
@@ -970,6 +972,12 @@ class Updater(object):
     def mac_current(self, release):
         mac = self.state["mac"]
         return mac.get("commit") == release and mac.get("failed_commit") != release
+
+    def built_here(self, release):
+        """The release builds here: its Mac app is installed, or it built and verified (mac-build) though it couldn't
+        be installed yet (it's in use, it wouldn't quit, the copy failed). The Apple TV app is built and the release
+        uploaded to TestFlight only then: what doesn't build here isn't sent anywhere else either."""
+        return self.mac_current(release) or self.state["mac"].get("built_commit") == release
 
     def battery_low(self):
         if self._battery is None:
@@ -1593,8 +1601,8 @@ class Updater(object):
 
     def tv_pass(self, release):
         """The Apple TVs paired with this Mac: the app is built and signed once per release (deploy.sh tv, kept in
-        tv-builds/<commit>/ and installed nowhere), once the Mac app built from that release here, then installed
-        on each Apple TV as it can be (install_tvs)."""
+        tv-builds/<commit>/ and installed nowhere), once the Mac app built from that release here (built_here), then
+        installed on each Apple TV as it can be (install_tvs)."""
         if not self.appletv:
             return
         st = self.state
@@ -1602,7 +1610,7 @@ class Updater(object):
         folder = os.path.join(self.files["tv_builds"], release)
         kept = self.kept_build(release, self.files["tv_builds"])
         if kept is None:
-            if not self.mac_current(release):
+            if not self.built_here(release):
                 return   # what doesn't build here isn't sent to the Apple TVs either
             if not (due(tb, self.now) or self.requested_now()):
                 return
@@ -1681,6 +1689,9 @@ class Updater(object):
         status, rows, log = self.deploy(args, idle_until=self.courtesy_deadline(), keep_iphone_only=with_iphone)
         self.refresh_mac()
         mac, share = st["mac"], st["share"]
+        built = self.row(rows, "mac-build")   # (a deploy.sh from before it says nothing of the build alone)
+        if built and built["status"] == "ok":
+            mac["built_commit"] = release
         row = self.row(rows, "mac")
         if row and row["status"] == "installed":
             self.mac_installed(release, mac, row["detail"])
@@ -1776,11 +1787,11 @@ class Updater(object):
             shutil.rmtree(work, ignore_errors=True)
 
     def testflight_pass(self, release):
-        """Uploads the release to TestFlight once the Mac app built from it here (so it compiles)."""
+        """Uploads the release to TestFlight once the Mac app built from it here (built_here: so it compiles)."""
         tf = self.state["testflight"]
         if not self.testflight or (tf.get("commit") == release and tf.get("state") == "ok"):
             return
-        if not self.mac_current(release):
+        if not self.built_here(release):
             return
         # Without an app in App Store Connect it says skipped: looked at again every few hours (or at Check Now), not
         # at every release, so a family that never sets TestFlight up doesn't archive every build for nothing.
