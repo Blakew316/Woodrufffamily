@@ -2,7 +2,8 @@ import SwiftUI
 import UIKit
 import AVFoundation
 
-/// Ultrawide mode (Settings → Watch → Ultrawide Screen), for this Apple TV plugged into a 21:9 screen set to stretch
+/// Ultrawide mode (Settings → Watch → This Apple TV's Screen → LG UltraGear Monitor), for this Apple TV plugged into
+/// a 21:9 screen set to stretch
 /// the Apple TV's 16:9 picture sideways to fill it (the LG UltraGear's Full Wide). The Apple TV only ever sends 16:9 and
 /// can't tell what it's plugged into, so it's switched on here by hand. While it's on, a film's screen is laid out at
 /// the wide screen's shape and squeezed sideways by as much as the screen stretches it (`UltrawideStage`): the film
@@ -121,30 +122,30 @@ final class UltrawideStage: NSObject, UIViewControllerTransitioningDelegate, UIV
     }
 }
 
-/// Settings → Watch on Apple TV: Ultrawide mode, and how its films fill the screen.
+/// Settings → Watch on Apple TV, while the LG UltraGear is this Apple TV's screen (chosen under This Apple TV's
+/// Screen, which switches Ultrawide mode on and off): how its films fill it.
 struct UltrawideSection: View {
     @AppStorage(UltrawideMode.onKey) private var on = false
     @AppStorage(UltrawideMode.fillKey) private var fill = true
     @AppStorage(UltrawideMode.squeezeKey) private var squeeze = UltrawideMode.standardSqueeze
 
     var body: some View {
-        Section {
-            Toggle("Ultrawide Mode", isOn: $on)
-            if on {
+        if on {
+            Section {
                 Picker("Picture", selection: $fill) {
                     Text("Fill").tag(true)
                     Text("Fit").tag(false)
                 }
-                Picker("Screen", selection: $squeeze) {
+                Picker("Monitor", selection: $squeeze) {
                     ForEach(UltrawideMode.screens, id: \.self) { s in
                         Text(s.name).tag(s.squeeze)
                     }
                 }
+            } header: {
+                Text("LG UltraGear Monitor")
+            } footer: {
+                Text("Fill covers the whole monitor. Fit shows the whole picture.")
             }
-        } header: {
-            Text("Ultrawide Screen")
-        } footer: {
-            Text("For a 21:9 screen set to Full Wide, like the LG UltraGear: films fill it and keep their shape. Turn this off before using this Apple TV with another TV.")
         }
     }
 }

@@ -93,7 +93,7 @@ final class HomeLayout {
         items.filter { favorites.contains($0.id) }.sorted { (favorites.firstIndex(of: $0.id) ?? 0) < (favorites.firstIndex(of: $1.id) ?? 0) }
     }
 
-    private struct Stored: Codable {
+    private struct Stored: Codable, Equatable {
         var sections: [String]
         var hiddenSections: [String]
         var order: [String: [String]]
@@ -134,12 +134,81 @@ final class HomeLayout {
         boards = s?.boards ?? [:]
         spans = s?.spans ?? [:]
         if (s?.version ?? 1) < 2 { save() }
+        #if os(tvOS)
+        shareTVHome()
+        #endif
+    }
+
+    /// Home as it's kept.
+    private var stored: Stored {
+        Stored(sections: sections, hiddenSections: hiddenSections.sorted(), order: order, hiddenItems: hiddenItems.sorted(), version: 2, groupByRoom: groupByRoom, favorites: favorites, pinnedRooms: pinnedRooms, favoriteStamps: favoriteStamps, boards: boards, spans: spans)
     }
 
     private func save() {
         guard !applying else { return }
-        Saved.save("homeLayout", Stored(sections: sections, hiddenSections: hiddenSections.sorted(), order: order, hiddenItems: hiddenItems.sorted(), version: 2, groupByRoom: groupByRoom, favorites: favorites, pinnedRooms: pinnedRooms, favoriteStamps: favoriteStamps, boards: boards, spans: spans))
+        Saved.save("homeLayout", stored)
+        #if os(tvOS)
+        shareTVHome()
+        #endif
     }
+
+    #if os(tvOS)
+    // MARK: The family's Apple TV Home
+
+    /// The Home of the family's Apple TV that has Favorites of its own, as it's laid out there: its Favorites, their
+    /// order and sizes (it travels: `SettingsSync.dataKeys`). Each Apple TV still keeps its own Home; one that's never
+    /// been arranged (a second Apple TV, just added) takes this, so it opens on the same Favorites and camera row as the
+    /// first, and is its own from the first change made on it.
+    static let familyTVKey = "tvHomeLayout"
+    /// What this Apple TV last took (it doesn't travel): while its Home is still just that, a newer one is taken too.
+    private static let takenKey = "tvHomeTaken"
+
+    /// Nothing starred, unstarred or arranged here yet.
+    private var untouched: Bool { favorites.isEmpty && favoriteStamps.isEmpty && boards.isEmpty && spans.isEmpty }
+
+    /// Still what this Apple TV took, unchanged since.
+    private var stillTaken: Bool { Saved.load(Self.takenKey, as: Stored.self) == stored }
+
+    /// This Apple TV's Home, for the family's other Apple TVs: only one arranged here, with Favorites. (One taken from
+    /// another Apple TV isn't passed back.)
+    private func shareTVHome() {
+        guard !Demo.isOn, !favorites.isEmpty, !stillTaken else { return }
+        let mine = stored
+        if Saved.load(Self.familyTVKey, as: Stored.self) != mine { Saved.save(Self.familyTVKey, mine) }
+    }
+
+    /// An Apple TV whose Home is its own keeps it. One never arranged takes the family's Apple TV Home; until that has
+    /// come, it starts with the family's cameras [cameras] as its Favorites (the other Apple TV's camera row).
+    func takeTVHome(cameras: [String]) {
+        guard !Demo.isOn, untouched || stillTaken else { return }
+        var next: Stored?
+        if let family = Saved.load(Self.familyTVKey, as: Stored.self), !(family.favorites ?? []).isEmpty {
+            next = family
+        } else if untouched, !cameras.isEmpty {
+            var s = stored
+            s.favorites = cameras
+            next = s
+        }
+        guard let next, next != stored else { return }
+        // Noted as taken first, so the save below doesn't pass it on as this Apple TV's own.
+        Saved.save(Self.takenKey, next)
+        applying = true
+        sections = next.sections.filter { Self.allSections.contains($0) }
+        for k in Self.allSections where !sections.contains(k) { sections.append(k) }
+        hiddenSections = Set(next.hiddenSections)
+        order = next.order
+        hiddenItems = Set(next.hiddenItems)
+        groupByRoom = next.groupByRoom ?? true
+        favorites = next.favorites ?? []
+        if let p = next.pinnedRooms { pinnedRooms = p }
+        favoriteStamps = next.favoriteStamps ?? [:]
+        boards = next.boards ?? [:]
+        spans = next.spans ?? [:]
+        applying = false
+        Saved.save(Self.takenKey, stored)
+        save()
+    }
+    #endif
 
     var visibleSections: [String] { sections.filter { !hiddenSections.contains($0) } }
 

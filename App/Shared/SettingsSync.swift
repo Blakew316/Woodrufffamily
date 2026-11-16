@@ -53,10 +53,11 @@ final class SettingsSync {
     ]
     /// Saved settings that travel (JSON in UserDefaults). Home's layout ("homeLayout": the tiles' order and sizes,
     /// Favorites, the room bar, what's hidden) is not one of them: each device keeps its own, so arranging Home on
-    /// one changes nothing on the others.
+    /// one changes nothing on the others. "tvHomeLayout" is a copy of an Apple TV's own Home with Favorites, which an
+    /// Apple TV whose Home has never been arranged takes (`HomeLayout.takeTVHome`).
     static let dataKeys = ["smartNames", "smartRooms", "smartExtraRooms", "goveeManualIPs", "extras", "hiddenAlerts", "pushTokens", "diagnostics",
                            "familyPairings", "atvRemote.paired", "smartSceneColors", "sonosRooms",
-                           "scenes", "nestCameras"]
+                           "scenes", "nestCameras", "tvHomeLayout"]
     /// Plain preferences that travel (property-list values in UserDefaults): alert choices, the remote's click, and
     /// Now Playing on the Lock Screen.
     static let valueKeys = ["watch.source", "nest.alert.person", "nest.alert.motion", "nest.alert.doorbell", "nest.signedOut", "notifyFleet", "liveActivity", "remoteClick", "sonosSeed",
@@ -786,6 +787,12 @@ final class SettingsSync {
         if keys.contains("ud:scenes") { SceneStore.shared.reload() }
         if any(["kc:gphotos.", "kc:gcal."]), let fleet { Task { await GoogleGrants.handOut(fleet) } }
         if keys.contains("ud:nestCameras") { NestCameras.shared.reloadSaved() }
+        #if os(tvOS)
+        // An Apple TV whose Home has never been arranged: the family's Apple TV Home, or the cameras to start with.
+        if keys.contains("ud:tvHomeLayout") || keys.contains("ud:nestCameras") {
+            HomeLayout.shared.takeTVHome(cameras: NestCameras.shared.cameras.map(\.id))
+        }
+        #endif
         if keys.contains("ud:familyPairings") { applyPairings() }
         if any(["ud:extras", "ud:hiddenAlerts", "kc:lg."]) { fleet?.reloadSynced() }
         if keys.contains("ud:pushTokens") { PushRelay.shared.reloadTokens() }

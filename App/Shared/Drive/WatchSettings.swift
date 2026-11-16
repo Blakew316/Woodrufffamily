@@ -20,6 +20,8 @@ struct WatchSettingsView: View {
     @State private var handedOff = 0
     /// Every Drive film plays in the app's own player (`OwnPlayer.everyKey`).
     @AppStorage("watch.ownPlayerEvery") private var ownEvery = true
+    /// The LG UltraGear (21:9, Full Wide) is this Apple TV's screen: films are laid out to fill it (`UltrawideMode`).
+    @AppStorage(UltrawideMode.onKey) private var ultrawide = false
     #if os(tvOS)
     @AppStorage(TVFilmSound.heightsKey) private var heights = true
     #endif
@@ -67,24 +69,32 @@ struct WatchSettingsView: View {
                          : "Films play in Apple’s player. One that stutters there plays in Woodruff’s own from then on."))
                      + (TVFilmSound.ready ? " Woodruff’s player decodes DTS and Dolby TrueHD sound itself, with their overhead sounds when that’s on. It uses FFmpeg and AetherEngine (LGPL) and LibTrueHD." : ""))
             }
-            UltrawideSection()
             // The TV this Apple TV is plugged into: a film neither player here can play is played by that TV's own
-            // player (`TVHandOff`). Each Apple TV keeps its own choice.
+            // player (`TVHandOff`). Or the LG UltraGear monitor, which isn't one of the family's TVs: films are laid
+            // out to fill it (Ultrawide mode), offered only while no TV is chosen. Each Apple TV keeps its own choice.
             Section {
-                Button { screenTV = "" } label: {
-                    HStack { Text("Not Chosen"); Spacer(); if screenTV.isEmpty { Image(systemName: "checkmark") } }
+                Button { screenTV = ""; ultrawide = false } label: {
+                    HStack { Text("Not Chosen"); Spacer(); if screenTV.isEmpty && !ultrawide { Image(systemName: "checkmark") } }
                 }
                 ForEach(fleet.tvs.filter { !$0.isUnpaired }) { tv in
-                    Button { screenTV = tv.id } label: {
+                    Button { screenTV = tv.id; ultrawide = false } label: {
                         HStack { Text(tv.name); Spacer(); if screenTV == tv.id { Image(systemName: "checkmark") } }
+                    }
+                }
+                if screenTV.isEmpty {
+                    Button { ultrawide = true } label: {
+                        HStack { Text("LG UltraGear Monitor"); Spacer(); if ultrawide { Image(systemName: "checkmark") } }
                     }
                 }
             } header: {
                 Text("This Apple TV’s Screen")
             } footer: {
-                Text("The TV this Apple TV is plugged into. A film that neither player here can play goes to that TV’s own player.")
+                Text(ultrawide
+                     ? "Set the monitor to Full Wide: films are laid out to fill it and keep their shape."
+                     : "The TV this Apple TV is plugged into. A film that neither player here can play goes to that TV’s own player.")
             }
             .onAppear { handedOff = TVHandOff.count }
+            UltrawideSection()
             #endif
             // None of these three on Apple TV. Library did nothing there (it reads Drive whenever it's signed in), yet
             // the choice travelled to the family's phones; it plays right here; and it can keep no downloads (an

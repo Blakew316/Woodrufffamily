@@ -59,9 +59,16 @@ final class NestCameras {
     /// removal of the sign-in on one device disconnect the others.
     static let signedOutKey = "nest.signedOut"
 
-    /// The cameras kept from last time, if this device is still signed in (never in Demo mode).
+    /// The cameras kept from last time, if this device is still signed in (never in Demo mode). An Apple TV in the
+    /// family shows them with or without a camera sign-in of its own: their pictures come from the Mac Studio
+    /// (`CameraShare`), reached with the family's code, not from Google.
     nonisolated private static func saved() -> [Camera] {
-        guard !Demo.isOn, Keychain.get("nest.refresh") != nil else { return [] }
+        guard !Demo.isOn else { return [] }
+        #if os(tvOS)
+        guard Keychain.get("nest.refresh") != nil || CameraShareKey.token() != nil else { return [] }
+        #else
+        guard Keychain.get("nest.refresh") != nil else { return [] }
+        #endif
         return Saved.load(nestCamerasKey, as: [Camera].self) ?? []
     }
 

@@ -307,6 +307,10 @@ struct HomeView: View {
         .onAppear {
             HomeWeather.shared.refresh()
             HomeGreeting.shared.refresh()
+            #if os(tvOS)
+            // An Apple TV whose Home has never been arranged opens on the family's Apple TV Home (or its cameras).
+            layout.takeTVHome(cameras: NestCameras.shared.cameras.map(\.id))
+            #endif
         }
         // Leaving Home (another tab, another page) finishes arranging.
         .onDisappear { layout.stopArranging() }
