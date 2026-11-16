@@ -233,38 +233,37 @@ enum PhoneWidgetSync {
         return kinds
     }
 
+    /// What was last written, and when. The same again within ten minutes isn't written: while anything plays, the TVs'
+    /// answers move on every few seconds, but the widgets show only the minutes left and the bar in steps.
+    private static var lastWritten: (snapshot: PhoneWidgetShare.Snapshot, at: Date)?
+
+    /// What the widgets show is made here, from the TVs, the weather and the thermostat; its files (the titles' pictures,
+    /// the widgets' file) are read and written off the main thread, where they held up Home's scrolling with a film on.
     private static func writeNow(_ fleet: Fleet) async -> [String: Why] {
         var s = PhoneWidgetShare.Snapshot()
+        // The titles' pictures, by the names the widgets know them by (made below, off the main thread).
+        var arts: [(name: String, url: URL)] = []
         if let tv = fleet.selected {
             s.tvName = tv.name
             if let p = tv.nowPlaying {
                 s.title = p.title
                 s.detail = [p.subtitle, p.app].compactMap { $0?.isEmpty == false ? $0 : nil }.joined(separator: " · ")
                 s.isPlaying = p.isPlaying
-                s.art = await art(fleet, p)
+                if let a = artSource(fleet, p) { s.art = a.name; arts.append(a) }
             }
         }
         s.selectedTV = fleet.selected?.id
         var lines: [PhoneWidgetShare.TVLine] = []
-        var keep: Set<String> = []
-        if let a = s.art { keep.insert(a) }
         for tv in fleet.tvs where !tv.isUnpaired {
             var line = PhoneWidgetShare.TVLine(id: tv.id, name: tv.name, online: tv.online, title: tv.nowPlaying?.title, isPlaying: tv.nowPlaying?.isPlaying ?? false)
             if let p = tv.nowPlaying {
                 if let pr = p.progress { line.progress = (pr * 50).rounded() / 50 }
                 line.left = timeLeft(position: p.position, duration: p.duration).map { $0.replacingOccurrences(of: " left", with: "") }
-                line.art = await art(fleet, p)
-                if let a = line.art { keep.insert(a) }
+                if let a = artSource(fleet, p) { line.art = a.name; arts.append(a) }
             }
             lines.append(line)
         }
         s.tvs = lines
-        // Only the pictures something shows now are kept.
-        if let dir = PhoneWidgetShare.container {
-            for old in (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? [] where old.hasPrefix("art-") && !keep.contains(old) {
-                try? FileManager.default.removeItem(at: dir.appendingPathComponent(old))
-            }
-        }
         if let w = HomeWeather.shared.now {
             s.weatherTemp = w.tempText
             s.weatherSymbol = w.sky.symbol
@@ -278,28 +277,64 @@ enum PhoneWidgetSync {
             s.thermostatSet = t.thermostatMode == "off" ? "Off" : set.map(temperatureText)
             s.thermostatAction = t.thermostatMode == "off" ? "off" : t.action
         }
+        // Nothing the widgets show has changed since the last write: nothing is read or written (the widgets' file keeps
+        // its time, and they read it again by themselves, as when it was compared there).
+        if let last = lastWritten, last.snapshot == s, Date().timeIntervalSince(last.at) < 600 { return [:] }
+        let planned = s, wanted = arts
+        let done = await Task.detached(priority: .utility) { () -> (changed: Set<String>, timesOnly: Set<String>, pictures: Bool) in
+            var s = planned
+            var made: Set<String> = []
+            for a in wanted where !made.contains(a.name) {
+                if await PhoneWidgetSync.keepArt(a) { made.insert(a.name) }
+            }
+            // A title whose picture couldn't be had goes without it (tried again at the next write).
+            if let a = s.art, !made.contains(a) { s.art = nil }
+            s.tvs = s.tvs?.map { line in
+                var l = line
+                if let a = l.art, !made.contains(a) { l.art = nil }
+                return l
+            }
+            // Only the pictures something shows now are kept.
+            if let dir = PhoneWidgetShare.container {
+                for old in (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? [] where old.hasPrefix("art-") && !made.contains(old) {
+                    try? FileManager.default.removeItem(at: dir.appendingPathComponent(old))
+                }
+            }
+            let saved = PhoneWidgetShare.save(s)
+            return (saved.changed, saved.timesOnly, made.count == Set(wanted.map { $0.name }).count)
+        }.value
+        lastWritten = done.pictures ? (planned, Date()) : nil
         // Only the widgets whose part changed (the doorbell's shows only its camera, reloaded with the cameras).
-        let saved = PhoneWidgetShare.save(s)
         var kinds: [String: Why] = [:]
-        for kind in saved.timesOnly { kinds[kind] = .times }
-        for kind in saved.changed { kinds[kind] = .change }
+        for kind in done.timesOnly { kinds[kind] = .times }
+        for kind in done.changed { kinds[kind] = .change }
         return kinds
     }
 
     /// Saves a small copy of the title's picture in the app group (once per title) and gives its name. (The Lock
     /// Screen's Live Activity shows it too: `LiveActivitySync`.)
     static func art(_ fleet: Fleet, _ p: NowPlaying) async -> String? {
+        guard let a = artSource(fleet, p) else { return nil }
+        let there = await Task.detached(priority: .utility) { await PhoneWidgetSync.keepArt(a) }.value
+        return there ? a.name : nil
+    }
+
+    /// The title's picture: the name it's kept under in the app group, and where it comes from.
+    private static func artSource(_ fleet: Fleet, _ p: NowPlaying) -> (name: String, url: URL)? {
         let a = fleet.artwork(for: p)
         guard let path = a?.poster ?? a?.backdrop, let url = fleet.hubClient()?.art(path) else { return nil }
         // A name that stays the same from launch to launch for the same picture.
         let hash = url.absoluteString.utf8.reduce(UInt64(5381)) { ($0 &* 33) &+ UInt64($1) }
-        let name = "art-" + String(hash % 100_000_000) + ".jpg"
-        if let file = PhoneWidgetShare.artURL(name), FileManager.default.fileExists(atPath: file.path) { return name }
-        guard let image = await ImageStore.shared.image(url, maxPixel: 300),
-              let data = image.jpegData(compressionQuality: 0.8),
-              let file = PhoneWidgetShare.artURL(name) else { return nil }
-        guard (try? data.write(to: file, options: .atomic)) != nil else { return nil }
-        return name
+        return ("art-" + String(hash % 100_000_000) + ".jpg", url)
+    }
+
+    /// Makes [art]'s small copy in the app group, once (off the main thread): whether it's there.
+    nonisolated private static func keepArt(_ art: (name: String, url: URL)) async -> Bool {
+        guard let file = PhoneWidgetShare.artURL(art.name) else { return false }
+        if FileManager.default.fileExists(atPath: file.path) { return true }
+        guard let image = await ImageStore.shared.image(art.url, maxPixel: 300),
+              let data = image.jpegData(compressionQuality: 0.8) else { return false }
+        return (try? data.write(to: file, options: .atomic)) != nil
     }
 }
 

@@ -116,17 +116,25 @@ final class VehicleWatch {
             guard let cam = NestCameras.shared.cameras.first(where: { $0.id == id }), cam.webRTC else { continue }
             let p = CameraStreams.shared.keepPlaying(cam)
             // 960 pixels across: a car at the street is a few dozen of them (at 480 the detector loses it at night).
-            guard p.isLive, let jpeg = await p.frameJPEG(maxSide: 960), let image = Self.cgImage(jpeg) else { continue }
+            guard p.isLive, let jpeg = await p.frameJPEG(maxSide: 960) else { continue }
+            // Decoded, and its grey copy made, off the main thread: the whole picture was decoded on it at each look,
+            // where the Mac Studio also answers the Apple TVs and iPhones and sends the Apple TVs their pictures.
+            let seen = await Task.detached(priority: .utility) { () -> (image: CGImage, grey: [Float]?)? in
+                guard let image = Self.cgImage(jpeg) else { return nil }
+                return (image, Self.grey(image))
+            }.value
+            guard let seen else { continue }
             frames += 1
-            await look(at: image, jpeg: jpeg, camera: cam)
+            await look(at: seen.image, grey: seen.grey, jpeg: jpeg, camera: cam)
         }
         // (Asked for again, now and then, when the detector couldn't be had.)
         VehicleDetector.shared.prepare()
         beat()
     }
 
-    private func look(at image: CGImage, jpeg: Data, camera cam: NestCameras.Camera) async {
-        guard let grey = Self.grey(image) else { return }
+    /// [grey]: the picture's grey copy (`grey`), made with it.
+    private func look(at image: CGImage, grey: [Float]?, jpeg: Data, camera cam: NestCameras.Camera) async {
+        guard let grey else { return }
         lastFrame = (jpeg, cam.name)
         let now = Date()
         var scene = scenes[cam.id] ?? Scene()
@@ -186,11 +194,26 @@ final class VehicleWatch {
     private func note(_ line: String) {
         Self.log.notice("\(line, privacy: .public)")
         guard let file = Self.folder?.appendingPathComponent("log.txt") else { return }
-        var text = (try? Data(contentsOf: file)) ?? Data()
-        if text.count > 400_000 { text = Data(text.suffix(200_000)) }
-        text.append(Data("\(ISO8601DateFormatter().string(from: Date())) \(line)\n".utf8))
-        try? text.write(to: file, options: .atomic)
+        let at = Date()
+        // Added to its end off the main thread, one line after another (the whole file, up to 400 KB, was read and
+        // written again on the main thread for each line). Past 400 KB only its newest 200 KB are kept, as before.
+        Self.logQueue.async {
+            let entry = Data("\(ISO8601DateFormatter().string(from: at)) \(line)\n".utf8)
+            guard let h = try? FileHandle(forWritingTo: file) else {
+                try? entry.write(to: file, options: .atomic)
+                return
+            }
+            defer { try? h.close() }
+            if let size = try? h.seekToEnd(), size > 400_000, let text = try? Data(contentsOf: file) {
+                try? (Data(text.suffix(200_000)) + entry).write(to: file, options: .atomic)
+            } else {
+                try? h.write(contentsOf: entry)
+            }
+        }
     }
+
+    /// Where `note` writes `log.txt`, one line at a time.
+    private nonisolated static let logQueue = DispatchQueue(label: "com.woodruff.family.vehicle-log", qos: .utility)
 
     /// Every ten minutes in the log: looks, the most vehicles followed at once, arrivals, vehicles passed over.
     private func beat() {
@@ -206,9 +229,10 @@ final class VehicleWatch {
 
     // MARK: Pictures
 
+    /// Decoded now (where it's made, off the main thread), not later wherever it's first drawn.
     private nonisolated static func cgImage(_ jpeg: Data) -> CGImage? {
         guard let src = CGImageSourceCreateWithData(jpeg as CFData, nil) else { return nil }
-        return CGImageSourceCreateImageAtIndex(src, 0, nil)
+        return CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
     }
 
     /// The picture as 64×36 brightness values (0–255), row by row from its top.
