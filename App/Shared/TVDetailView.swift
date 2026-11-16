@@ -18,6 +18,9 @@ struct TVDetailView: View {
     /// Wake-on-LAN was just sent: "Turning On…" until the TV answers (or a minute passes).
     @State private var waking = false
     @State private var forgetting = false
+    /// On a page the Mac keeps behind the one showing (Home or Settings, behind another page): its health and its
+    /// screen aren't asked for meanwhile (they were, every 15 and every 3 seconds, out of sight).
+    @Environment(\.pageHidden) private var pageHidden
 
     private var tv: FleetTV? { fleet.tv(tvID) }
     private var report: HealthReport? { fleet.healthReports[tvID] }
@@ -55,7 +58,7 @@ struct TVDetailView: View {
             .familyFormStyle()
             .navigationTitle(tv.name)
             .inlineTitle()
-            .task(id: "\(tvID)|\(fleet.isActive)") { await healthLoop() }
+            .task(id: "\(tvID)|\(fleet.isActive)|\(pageHidden)") { await healthLoop() }
             .task(id: waking) { await watchWake() }
             // The TV's own answer replaces a play/pause guess the moment it arrives.
             .onChange(of: tv.playing?.isPlaying) { _, _ in flipped = nil }
@@ -97,7 +100,7 @@ struct TVDetailView: View {
                     // later showing what was on screen before). The picture is decoded for its 136 points (512 pixels),
                     // not the 1024 a Home tile gets.
                     if let p = tv.nowPlaying { NowPlayingArt(playing: p, backdrop: true, maxPixel: 512) }
-                    else if tv.online { TVScreenThumb(tvID: tvID, paused: showScreen) }
+                    else if tv.online { TVScreenThumb(tvID: tvID, paused: showScreen || pageHidden) }
                     else { Text("Off").font(.caption.weight(.semibold)).foregroundStyle(.white.opacity(0.5)) }
                 }
                 .frame(width: 136, height: 77)
@@ -318,8 +321,9 @@ struct TVDetailView: View {
     private func run(_ op: @escaping () async throws -> Void) { Task { do { try await op() } catch { fleet.show(error) } } }
 
     private func healthLoop() async {
-        // Not while the app isn't in use (the Mac's windows hidden): asked again once it is.
-        guard fleet.isActive else { return }
+        // Not while the app isn't in use (the Mac's windows hidden), nor while the page is kept out of sight: asked
+        // again once it shows.
+        guard fleet.isActive, !pageHidden else { return }
         while !Task.isCancelled {
             if let t = fleet.tv(tvID) { await fleet.loadHealth(t) }
             try? await Task.sleep(nanoseconds: 15_000_000_000)

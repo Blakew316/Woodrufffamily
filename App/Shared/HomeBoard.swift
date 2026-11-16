@@ -241,9 +241,9 @@ extension EnvironmentValues {
     }
 }
 
-/// Edit Home in a tile's menu (touch and hold on iPhone, right-click on the Mac), like the Home Screen's. Not on Apple
-/// TV: its rows can't be arranged with the remote, and choosing it only left the tiles not answering a click (and the
-/// scenes gone) until Done was found at the top of the screen.
+/// Edit Home in a tile's menu (touch and hold on iPhone, right-click on the Mac), like the Home Screen's, and Rooms &
+/// Sections. Not on Apple TV: its rows can't be arranged with the remote, and choosing it only left the tiles not
+/// answering a click (and the scenes gone) until Done was found at the top of the screen.
 struct ArrangeHomeButton: View {
     @Environment(\.inHomeBoard) private var inBoard
     var body: some View {
@@ -252,6 +252,9 @@ struct ArrangeHomeButton: View {
         #else
         if inBoard {
             Button("Edit Home") { HomeLayout.shared.startArranging() }
+            // Here too, not only under the room bar's More (or the Mac's rooms pill): with Rooms turned off there's
+            // no room bar, and Rooms & Sections, where it's turned back on, couldn't be reached at all.
+            Button("Rooms & Sections…") { HomeLayout.shared.editing = true }
         }
         #endif
     }

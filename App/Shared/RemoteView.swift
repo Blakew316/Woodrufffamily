@@ -247,7 +247,9 @@ struct RemoteView: View {
             }
             .frame(maxWidth: .infinity)
         } else if let tv, let p = tv.playing {
-            NowPlayingDropdown(tv: tv, playing: p, expanded: $showPlaying)
+            // Now Playing opens from the remote itself (its sheet, above), so it stays open as it moves the title to
+            // another TV or another TV is picked in it, with nothing playing there yet.
+            NowPlayingDropdown(tv: tv, playing: p, expanded: $showPlaying) { nowPlaying = true }
         } else if let f = field?.field {
             Button { typing = true } label: {
                 Text("Type into \(f.label?.isEmpty == false ? f.label! : "the text box")")

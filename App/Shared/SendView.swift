@@ -474,10 +474,15 @@ struct FilesView: View {
     @State private var showsDates = true
     /// The files have the keyboard (the arrow keys move the one picked).
     @FocusState private var filesFocused: Bool
+    /// False while the page is kept out of sight (Settings behind Home or Watch, or a page opened over this one).
+    @Environment(\.isEnabled) private var isEnabled
     #endif
     /// What's shown, worked out again only when the folder, the search or a view option changes (not at every redraw:
     /// sorting a big folder by name the way Files does is slow).
     @State private var shown: [FileEntry] = []
+    /// The folder as the view options have it (hidden files, Show, the order), before the search: sorted once for
+    /// each folder or option, and each letter typed only looks through it (it was sorted again at every letter).
+    @State private var sorted: [FileEntry] = []
     /// Why the TV's storage couldn't be opened (with Try Again, instead of placeholders forever).
     @State private var failed: String?
     /// Waiting for "Delete" to be confirmed: nothing on the TV goes without asking (there's no bin to get it back).
@@ -485,6 +490,10 @@ struct FilesView: View {
     /// Each folder opened gets a number: an answer for one opened before the last is dropped (tapping through
     /// folders quickly never lands back in an earlier one).
     @State private var opening = 0
+    #if os(iOS)
+    /// Leaves Photos & Files (its Back, when the TV can't say what's in the folder above).
+    @Environment(\.dismiss) private var dismiss
+    #endif
 
     private var client: TVClient? { fleet.hubClient() }
     private var root: StorageRoot? { roots.first { path?.hasPrefix($0.path) == true } ?? roots.first }
@@ -497,12 +506,17 @@ struct FilesView: View {
     @AppStorage("files.show") private var show: Show = .all
     @AppStorage("files.hidden") private var showHidden = false
 
-    /// What's shown: search, the Show filter, hidden files, then the sort (folders first, like Files).
-    private func filtered(_ listing: FolderListing?) -> [FileEntry] {
+    /// [listing]'s files as the view options have them: hidden files, the Show filter, then the sort (folders first,
+    /// like Files).
+    private func arranged(_ listing: FolderListing?) -> [FileEntry] {
         guard let l = listing else { return [] }
-        let list = l.files.filter { f in
+        return Self.arranged(l.files, sort, show, showHidden)
+    }
+
+    /// The same for [files], with the options given (it's done away from the main thread for a folder opened).
+    nonisolated private static func arranged(_ files: [FileEntry], _ sort: Sort, _ show: Show, _ showHidden: Bool) -> [FileEntry] {
+        let list = files.filter { f in
             if !showHidden && f.name.hasPrefix(".") { return false }
-            if !filter.isEmpty && !f.name.localizedCaseInsensitiveContains(filter) { return false }
             switch show {
             case .all: return true
             case .folders: return f.dir
@@ -521,6 +535,11 @@ struct FilesView: View {
             case .kind: return x.ext == y.ext ? x.name.localizedStandardCompare(y.name) == .orderedAscending : x.ext < y.ext
             }
         }
+    }
+
+    /// What's shown of [all]: those the search finds, in the order they're in.
+    private func searched(_ all: [FileEntry]) -> [FileEntry] {
+        filter.isEmpty ? all : all.filter { $0.name.localizedCaseInsensitiveContains(filter) }
     }
 
     /// Upload, or a new folder.
@@ -593,7 +612,9 @@ struct FilesView: View {
             #if os(iOS)
             if let up = upButton {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button { open(up.0) } label: { Image(systemName: "chevron.backward") }
+                    // Up a folder, once the TV says what's there. When it can't (out of reach), Back leaves Photos &
+                    // Files instead: it stayed put, and with the system's Back hidden there was no way out.
+                    Button { open(up.0) { dismiss() } } label: { Image(systemName: "chevron.backward") }
                         .accessibilityLabel("Back")
                 }
             }
@@ -642,8 +663,10 @@ struct FilesView: View {
             return true
         } isTargeted: { dropTargeted = $0 }
         // Space is Quick Look for the file picked, as in Finder. Asked for through the app's own Space handler, which
-        // has every Space before any page does (for the TV's play and pause): a key press here never arrived.
-        .onAppear { SpaceKey.page = { spaceKey() } }
+        // has every Space before any page does (for the TV's play and pause): a key press here never arrived. Only
+        // while the page can be seen: the Mac keeps Settings, and this page in it, behind Home and Watch, where Space
+        // went on opening the file picked here instead of playing or pausing the TV.
+        .onChange(of: isEnabled, initial: true) { _, on in SpaceKey.page = on ? { spaceKey() } : nil }
         .onDisappear { SpaceKey.page = nil }
         // Another folder: nothing is picked, except on the way back up, where the folder you came out of is (as in
         // Finder).
@@ -654,10 +677,11 @@ struct FilesView: View {
         #elseif !os(tvOS)
         .dropDestination(for: URL.self) { urls, _ in upload(urls); return true }
         #endif
-        .onChange(of: filter) { _, _ in refreshShown() }
-        .onChange(of: show) { _, _ in refreshShown() }
-        .onChange(of: sort) { _, _ in refreshShown() }
-        .onChange(of: showHidden) { _, _ in refreshShown() }
+        // A letter typed only looks through the folder as it's sorted; a view option sorts it again.
+        .onChange(of: filter) { _, _ in shown = searched(sorted) }
+        .onChange(of: show) { _, _ in rearrange() }
+        .onChange(of: sort) { _, _ in rearrange() }
+        .onChange(of: showHidden) { _, _ in rearrange() }
         #if os(iOS) || os(tvOS)
         .sheet(item: Binding(get: { saving.map { ShareItem(url: $0) } }, set: { saving = $0?.url })) { ShareSheet(items: [$0.url]) }
         #endif
@@ -877,24 +901,36 @@ struct FilesView: View {
         }
     }
 
-    /// Opens folder [p]: the place moves only once the TV has answered with what's in it.
-    private func open(_ p: String) {
-        guard let c = client else { fleet.show(TVError.notPaired); return }
+    /// Opens folder [p]: the place moves only once the TV has answered with what's in it. [orElse]: what happens
+    /// instead when the TV can't say (otherwise why not is shown).
+    private func open(_ p: String, orElse: (() -> Void)? = nil) {
+        guard let c = client else {
+            if let orElse { orElse() } else { fleet.show(TVError.notPaired) }
+            return
+        }
         opening += 1
         let mine = opening
         Task {
             do {
                 let l = try await c.list(p)
                 guard mine == opening else { return }
+                // Sorted away from the main thread: a big folder sorted by name the way Files does takes a while.
+                let options = (sort, show, showHidden)
+                var all = await Task.detached(priority: .userInitiated) { Self.arranged(l.files, options.0, options.1, options.2) }.value
+                guard mine == opening else { return }
+                // A view option changed meanwhile: sorted again as it is now.
+                if options != (sort, show, showHidden) { all = arranged(l) }
                 path = p
-                let list = filtered(l)
+                let list = searched(all)
                 withAnimation(.snappy) {
                     listing = l
+                    sorted = all
                     shown = list
                 }
                 failed = nil
             } catch {
                 guard mine == opening else { return }
+                if let orElse { orElse(); return }
                 if listing == nil { failed = error.localizedDescription } else { fleet.show(error) }
             }
         }
@@ -902,8 +938,11 @@ struct FilesView: View {
 
     private func reload() { if let path { open(path) } }
 
-    /// The search or a view option changed: what's shown is worked out again.
-    private func refreshShown() { shown = filtered(listing) }
+    /// A view option changed: the folder is sorted again, then searched.
+    private func rearrange() {
+        sorted = arranged(listing)
+        shown = searched(sorted)
+    }
 
     private func upload(_ urls: [URL]) {
         guard let dir = listing?.path, let c = client else { return }

@@ -408,10 +408,16 @@ struct BlurredArtwork: View {
 
     var body: some View {
         GeometryReader { g in
-            BlurredArtworkFill(key: BlurKey(url: url, w: Int(g.size.width.rounded()), h: Int(g.size.height.rounded()),
+            // Made for its size in steps of 64 points (and drawn to the size exactly: a blur this soft can't tell), not
+            // for every size: a window being resized had a new one made at each step of the drag, and the live blur
+            // drawn meanwhile, on every frame.
+            BlurredArtworkFill(key: BlurKey(url: url, w: Self.step(g.size.width), h: Self.step(g.size.height),
                                             radius: radius, opaque: opaque, zoom: zoom, saturation: saturation), maxPixel: maxPixel)
         }
     }
+
+    /// [points] rounded up to the next step of 64.
+    private static func step(_ points: CGFloat) -> Int { Int((points / 64).rounded(.up)) * 64 }
 }
 
 struct BlurKey: Hashable, Sendable {
@@ -422,6 +428,11 @@ struct BlurKey: Hashable, Sendable {
     var opaque: Bool
     var zoom: CGFloat = 1
     var saturation: CGFloat = 1
+
+    /// The same picture, blurred the same way, whatever the size.
+    func sameLook(as k: BlurKey) -> Bool {
+        url == k.url && radius == k.radius && opaque == k.opaque && zoom == k.zoom && saturation == k.saturation
+    }
 }
 
 private struct BlurredArtworkFill: View {
@@ -431,7 +442,9 @@ private struct BlurredArtworkFill: View {
     @State private var madeFor: BlurKey?
 
     var body: some View {
-        let ready = madeFor == key ? made : BlurStore.cached(key)
+        // While one is made for a new size, the last one made of the same picture, stretched to fit (not the live
+        // blur, which took its place at every step of a window being resized).
+        let ready = madeFor == key ? made : (BlurStore.cached(key) ?? (madeFor?.sameLook(as: key) == true ? made : nil))
         Group {
             if let ready {
                 Image(decorative: ready, scale: 1).resizable()
@@ -441,7 +454,8 @@ private struct BlurredArtworkFill: View {
                     .saturation(Double(key.saturation))
             }
         }
-        .frame(width: CGFloat(key.w), height: CGFloat(key.h))
+        // All the space it's given (its key has that size only in steps of 64).
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task(id: key) {
             guard let url = key.url, key.w > 0, key.h > 0, BlurStore.cached(key) == nil else { return }
             guard let picture = await ImageStore.shared.image(url, maxPixel: maxPixel), !Task.isCancelled else { return }

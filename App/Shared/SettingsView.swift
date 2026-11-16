@@ -749,6 +749,8 @@ struct ConnectionsView: View {
     @State private var device = DeviceSignIns()
     /// The TV's health report, for its Google Photos and Calendar sign-ins.
     @State private var hubHealth: HealthReport?
+    /// Kept out of sight by the Mac (Settings behind Home or Watch): the settings aren't read again meanwhile.
+    @Environment(\.pageHidden) private var pageHidden
 
     var body: some View {
         Form {
@@ -811,7 +813,7 @@ struct ConnectionsView: View {
             if now != device { device = now }
         }
         .task { await hub.loadIfNeeded(fleet) }
-        .task { await hub.follow(fleet) }
+        .task(id: pageHidden) { guard !pageHidden else { return }; await hub.follow(fleet) }
         .task { hubHealth = try? await fleet.hubClient()?.health() }
     }
 
@@ -936,6 +938,8 @@ struct DriveView: View {
     @State private var clientID = ""
     @State private var secret = ""
     @State private var signIn = false
+    /// Kept out of sight by the Mac: the settings aren't read again meanwhile.
+    @Environment(\.pageHidden) private var pageHidden
 
     var body: some View {
         Form {
@@ -957,7 +961,7 @@ struct DriveView: View {
         }
         .familyFormStyle()
         .navigationTitle("Google Drive").inlineTitle()
-        .task { await hub.follow(fleet) }
+        .task(id: pageHidden) { guard !pageHidden else { return }; await hub.follow(fleet) }
         .onAppear { fill() }
         // The settings arrived after the page opened: fill in what was saved (never over what's being typed).
         .onChange(of: hub.s?.google?.clientId) { _, _ in fill() }
@@ -980,6 +984,8 @@ struct PostersView: View {
     @Environment(Fleet.self) private var fleet
     var hub: HubSettings
     @State private var key = ""
+    /// Kept out of sight by the Mac: the settings aren't read again meanwhile.
+    @Environment(\.pageHidden) private var pageHidden
     var body: some View {
         Form {
             Section {
@@ -997,7 +1003,7 @@ struct PostersView: View {
         }
         .familyFormStyle()
         .navigationTitle("Movie Posters").inlineTitle()
-        .task { await hub.follow(fleet) }
+        .task(id: pageHidden) { guard !pageHidden else { return }; await hub.follow(fleet) }
     }
 }
 
@@ -1007,6 +1013,8 @@ struct CamerasView: View {
     @State private var project = ""
     @State private var doorbell = ""
     @State private var signIn = false
+    /// Kept out of sight by the Mac: the settings aren't read again meanwhile.
+    @Environment(\.pageHidden) private var pageHidden
     var body: some View {
         Form {
             Section {
@@ -1031,7 +1039,7 @@ struct CamerasView: View {
         .navigationTitle("Nest Cameras").inlineTitle()
         // Opened before the settings were read (the read the page it came from started stops as this one opens).
         .task { await hub.loadIfNeeded(fleet) }
-        .task { await hub.follow(fleet) }
+        .task(id: pageHidden) { guard !pageHidden else { return }; await hub.follow(fleet) }
         .onAppear { fill() }
         .onChange(of: hub.s?.nest?.project) { _, _ in fill() }
         .onChange(of: hub.s?.nest?.doorbell) { _, _ in fill() }
@@ -1084,6 +1092,8 @@ struct TVCameraAlertsSection: View {
 struct CameraAlertsView: View {
     @Environment(Fleet.self) private var fleet
     var hub: HubSettings
+    /// Kept out of sight by the Mac: the settings aren't read again meanwhile.
+    @Environment(\.pageHidden) private var pageHidden
 
     var body: some View {
         Form {
@@ -1101,7 +1111,7 @@ struct CameraAlertsView: View {
         .familyFormStyle()
         .navigationTitle("Camera Alerts").inlineTitle()
         .task { await hub.loadIfNeeded(fleet) }
-        .task { await hub.follow(fleet) }
+        .task(id: pageHidden) { guard !pageHidden else { return }; await hub.follow(fleet) }
     }
 }
 
@@ -1109,6 +1119,8 @@ struct MailView: View {
     @Environment(Fleet.self) private var fleet
     var hub: HubSettings
     @State private var adding = false
+    /// Kept out of sight by the Mac: the settings aren't read again meanwhile.
+    @Environment(\.pageHidden) private var pageHidden
     var body: some View {
         Form {
             Section {
@@ -1122,7 +1134,7 @@ struct MailView: View {
         }
         .familyFormStyle()
         .navigationTitle("Mail").inlineTitle()
-        .task { await hub.follow(fleet) }
+        .task(id: pageHidden) { guard !pageHidden else { return }; await hub.follow(fleet) }
         .sheet(isPresented: $adding) { AddMailSheet(providers: hub.s?.providers ?? []) { if let s = $0 { hub.s = s } }.macResizable() }
     }
 

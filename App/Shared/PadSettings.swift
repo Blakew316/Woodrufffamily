@@ -44,8 +44,9 @@ private struct PadSettingsTab: View {
     /// the app out at other widths there (for the pictures the app switcher shows), and following those would swap
     /// the two layouts back and forth, closing whatever page was open.
     @State private var split: Bool?
-    /// The page picked in the list. Kept here, so it's still the one picked after a while in the single list.
-    @State private var picked = PadSettingsPage.tvs
+    /// The page picked in the list. Kept here, so it's still the one picked after a while in the single list, and from
+    /// one launch to the next, as on the Mac (it opened on TVs every time).
+    @AppStorage("pad.settingsPage") private var picked = PadSettingsPage.tvs
 
     var body: some View {
         // Room for two columns: a regular width, and the tabs not in a sidebar of their own. (iPadOS lays the tabs'
@@ -66,8 +67,8 @@ private struct PadSettingsTab: View {
 }
 
 /// The pages in the list on the left: the iPhone list's six, and Needs Attention above them while there's something
-/// in it.
-private enum PadSettingsPage: Hashable {
+/// in it. (Each by its name, so the one picked is kept from launch to launch.)
+private enum PadSettingsPage: String, Hashable {
     case attention, tvs, smartHome, watch, notifications, accounts, general
 
     /// The page itself: the one its row opens on iPhone (`SettingsView`).

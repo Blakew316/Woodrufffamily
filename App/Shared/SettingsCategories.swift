@@ -148,6 +148,8 @@ struct SmartHomeSettingsView: View {
 struct GeneralSettingsView: View {
     @Environment(Fleet.self) private var fleet
     var hub: HubSettings
+    /// Kept out of sight by the Mac (Settings behind Home or Watch): the settings aren't read again meanwhile.
+    @Environment(\.pageHidden) private var pageHidden
     #if !os(macOS)
     /// Home's "Away from home" line (on unless turned off here).
     @AppStorage("home.awayNote") private var awayNote = true
@@ -196,9 +198,10 @@ struct GeneralSettingsView: View {
         .navigationTitle("General")
         .inlineTitle()
         .refreshable { await hub.load(fleet.hubClient()) }
-        // Opened before Settings had read them (or they couldn't be read then): read them now, and keep them current.
+        // Opened before Settings had read them (or they couldn't be read then): read them now, and keep them current
+        // (while the page can be seen).
         .task { await hub.loadIfNeeded(fleet) }
-        .task { await hub.follow(fleet) }
+        .task(id: pageHidden) { guard !pageHidden else { return }; await hub.follow(fleet) }
     }
 }
 

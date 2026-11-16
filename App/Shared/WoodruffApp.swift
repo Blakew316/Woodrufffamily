@@ -723,8 +723,6 @@ private struct PhoneTabPage: View {
 }
 #endif
 
-/// What follows the TVs outside the app's pages (the widgets, and on the Mac Control Center). Nothing to draw: it's
-/// a view of its own so a change to the TVs redraws only this, not the whole window.
 /// What it holds is made a moment after the first frame is on screen, not with it.
 struct AfterFirstFrame<Content: View>: View {
     @ViewBuilder var content: () -> Content
@@ -740,10 +738,13 @@ struct AfterFirstFrame<Content: View>: View {
     }
 }
 
+#if os(iOS) || os(tvOS)
+/// What follows the TVs outside the app's pages (the widgets). Nothing to draw: it's a view of its own so a change to
+/// the TVs redraws only this, not the whole window. (The Mac's widgets and Control Center follow them from the menu
+/// bar's icon, `MenuBarIcon`, which is there for as long as the app runs, window or not.)
 struct FleetSideEffects: View {
     @Environment(Fleet.self) private var fleet
 
-    #if os(iOS) || os(tvOS)
     var body: some View {
         Color.clear
             .frame(width: 0, height: 0)
@@ -756,18 +757,8 @@ struct FleetSideEffects: View {
             .onChange(of: fleet.artwork(for: fleet.selected?.nowPlaying)) { _, _ in PhoneWidgetSync.update(fleet) }
             .task { PhoneWidgetSync.update(fleet) }
     }
-    #else
-    var body: some View {
-        Color.clear
-            .frame(width: 0, height: 0)
-            .onChange(of: fleet.tvs) { _, _ in NowPlayingBridge.shared.update(fleet); WidgetSync.update(fleet) }
-            .onChange(of: fleet.selectedID) { _, _ in NowPlayingBridge.shared.update(fleet); WidgetSync.update(fleet) }
-            // Control Center's poster as soon as the library has it (the TV's first report usually comes before the
-            // library does, and the TVs only change now and then once something plays steadily).
-            .onChange(of: fleet.artwork(for: fleet.selected?.nowPlaying)) { _, _ in NowPlayingBridge.shared.update(fleet) }
-    }
-    #endif
 }
+#endif
 
 #if os(macOS)
 /// See `MacRoot.rootChrome`.
@@ -877,6 +868,9 @@ struct MacRoot: View {
     @FocusState private var searchFocused: Bool
     @State private var searching = false
     @AppStorage("macWelcomeShown") private var welcomeShown = false
+    /// Now Playing, opened from the bar at the foot of a page (`NowPlayingBar`). Shown from the window, which is
+    /// always there: from the bar, it closed itself as the bar went (Move to, or another TV picked in it).
+    @State private var playerOpen = false
 
     private var section: AppSection { selection == .remote ? .home : selection }
 
@@ -978,6 +972,7 @@ struct MacRoot: View {
         }
         // ⌘K, or View > Command Palette.
         .sheet(isPresented: $bar.palette) { CommandPalette().sheetBanner().macResizable(width: 620, height: 480) }
+        .sheet(isPresented: $playerOpen) { NowPlayingSheet().sheetBanner().macResizable(width: 560, height: 780) }
         // A search starts from the page you're on; going to another section (from here, a notification or a widget)
         // starts it at its first page.
         .onChange(of: query) { old, new in
@@ -999,7 +994,8 @@ struct MacRoot: View {
             searching = true
             searchFocused = true
         }
-        .background { FleetSideEffects() }
+        // (Control Center and the widgets follow the TVs from the menu bar's icon, `MenuBarIcon`: from here they
+        // stopped with the window, and the app runs on in the menu bar once it's closed.)
         .onAppear { SmartHome.shared.onChange = { WidgetSync.update(fleet) } }
         .sheet(isPresented: Binding(get: { !welcomeShown && !Demo.isOn }, set: { if !$0 { welcomeShown = true } })) { MacWelcome().macResizable(width: 520, height: 420) }
         .userActivity("com.woodruff.family.remote", isActive: fleet.remotePanel) { a in
@@ -1250,7 +1246,7 @@ struct MacRoot: View {
     /// What's playing, at the bottom of a page (not on Home, a TV's or a device's page, or with the remote open).
     @ViewBuilder private var nowPlaying: some View {
         if tvSelection == nil && deviceSelection == nil && section != .home && !fleet.remotePanel {
-            NowPlayingBar().frame(maxWidth: 600).padding(.bottom, 8)
+            NowPlayingBar { playerOpen = true }.frame(maxWidth: 600).padding(.bottom, 8)
         }
     }
 
@@ -1442,7 +1438,9 @@ struct WindowActivityWatcher: NSViewRepresentable {
 
 #if os(macOS)
 /// The menu bar icon. It's there even with every window closed, so it opens Woodruff's window when a camera or
-/// doorbell alert is clicked and no window is open to show the camera in.
+/// doorbell alert is clicked and no window is open to show the camera in, and Control Center's Now Playing and the
+/// desktop widgets follow the TVs from here. (The icon already redraws with every change to the TVs: its symbol
+/// says whether anything plays.)
 struct MenuBarIcon: View {
     var fleet: Fleet
     @Environment(\.openWindow) private var openWindow
@@ -1458,6 +1456,13 @@ struct MenuBarIcon: View {
                 NSApp.activate()
                 openWindow(id: "main")
             }
+            // Control Center and the widgets, for as long as the app runs. (They were the window's to keep up, and
+            // stood still once it was closed, with the TVs still asked from the menu bar.)
+            .onChange(of: fleet.tvs) { _, _ in NowPlayingBridge.shared.update(fleet); WidgetSync.update(fleet) }
+            .onChange(of: fleet.selectedID) { _, _ in NowPlayingBridge.shared.update(fleet); WidgetSync.update(fleet) }
+            // Control Center's poster as soon as the library has it (the TV's first report usually comes before the
+            // library does, and the TVs only change now and then once something plays steadily).
+            .onChange(of: fleet.artwork(for: fleet.selected?.nowPlaying)) { _, _ in NowPlayingBridge.shared.update(fleet) }
     }
 }
 #endif
@@ -1518,6 +1523,9 @@ struct MacSettingsView: View {
     /// The pages links inside the right side showed (not ones in the list), each over the one it was opened from:
     /// until Back, or something in the list, is clicked.
     @State private var opened: [Opened] = []
+    /// Something isn't working on this Mac: Needs Attention is in the list. Told by `MacAttentionWatch`, which alone
+    /// reads what that depends on (the TVs among it): read here, every TV's report redrew the whole of Settings.
+    @State private var attention = false
 
     struct Item: Identifiable {
         let id: String
@@ -1591,7 +1599,7 @@ struct MacSettingsView: View {
     /// The list, in groups with a little space between them.
     private var groups: [[Item]] {
         var g: [[Item]] = []
-        if !NeedsAttentionSection.issues(fleet).isEmpty {
+        if attention {
             g.append([Self.item("Needs Attention") { Form { NeedsAttentionSection(hub: HubSettings.shared) }.familyFormStyle() }])
         }
         g.append([
@@ -1651,15 +1659,9 @@ struct MacSettingsView: View {
                 ForEach(groups.map(RowGroup.init)) { group in
                     Section {
                         ForEach(group.items) { it in
-                            Text(it.id)
-                                // (Its own colour only while it isn't the one picked: the system colours that one.)
-                                .foregroundStyle(it.id == "Needs Attention" && it.id != current?.id ? AnyShapeStyle(Palette.attention) : AnyShapeStyle(.foreground))
-                                .lineLimit(1)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .contentShape(Rectangle())
+                            // (Its own colour only while it isn't the one picked: the system colours that one.)
+                            MacSettingsRowName(id: it.id, attention: it.id == "Needs Attention" && it.id != current?.id)
                                 .tag(it.id)
-                                // How many TVs have an update waiting, as the sidebar's own count (none: no count).
-                                .badge(it.id == "TV Updates" ? fleet.updatesWaiting : 0)
                                 // The list says nothing when the row already picked is clicked again: this does, so
                                 // that click still goes back to its page from one opened over it.
                                 .simultaneousGesture(TapGesture().onEnded { pick(it.id) })
@@ -1715,9 +1717,21 @@ struct MacSettingsView: View {
             // The page picked fades in over the last one (the list lights its own row).
             .animation(.smooth(duration: 0.2), value: picked)
         }
-        // The toolbar's Back and View > Back (⌘[) go back a page here while one is open over the page picked.
-        .onChange(of: opened.count, initial: true) { _, n in MacBar.shared.settingsDepth = n }
-        .onAppear { MacBar.shared.settingsBack = { back() } }
+        // Needs Attention comes into the list as something stops working, and goes as it's put right. Gone, TVs is
+        // the page picked: Needs Attention's page swapped itself in and out with TVs as a problem came and went.
+        .background {
+            MacAttentionWatch { now in
+                attention = now
+                if !now && picked == "Needs Attention" { picked = "TVs" }
+            }
+        }
+        // The toolbar's Back and View > Back (⌘[) go back a page here while one is open over the page picked. Said
+        // again each time a page opens or closes, not only as Settings appears: Settings clicked again while it shows
+        // starts over as a new copy, and the old copy going could clear the way back after the new one had set it.
+        .onChange(of: opened.count, initial: true) { _, n in
+            MacBar.shared.settingsDepth = n
+            MacBar.shared.settingsBack = { back() }
+        }
         .onDisappear {
             MacBar.shared.settingsDepth = 0
             MacBar.shared.settingsBack = nil
@@ -1728,6 +1742,37 @@ struct MacSettingsView: View {
             UpdaterStatus.shared.reload()
             await HubSettings.shared.loadIfNeeded(fleet)
         }
+    }
+}
+
+/// Tells Mac Settings whether anything needs attention (`NeedsAttentionSection.issues`), each time that changes.
+/// Nothing to draw: a view of its own, so the TVs' reports, which that reads, redraw only this.
+private struct MacAttentionWatch: View {
+    @Environment(Fleet.self) private var fleet
+    var changed: (Bool) -> Void
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .onChange(of: !NeedsAttentionSection.issues(fleet).isEmpty, initial: true) { _, now in changed(now) }
+    }
+}
+
+/// A row's name in Mac Settings' list, and beside TV Updates how many TVs have an update waiting, as the sidebar's own
+/// count (none: no count). A view of its own: that count changes as the TVs report, and only this row redraws then.
+private struct MacSettingsRowName: View {
+    @Environment(Fleet.self) private var fleet
+    var id: String
+    /// Needs Attention, while it isn't the row picked: in the warning colour.
+    var attention: Bool
+
+    var body: some View {
+        Text(id)
+            .foregroundStyle(attention ? AnyShapeStyle(Palette.attention) : AnyShapeStyle(.foreground))
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .badge(id == "TV Updates" ? fleet.updatesWaiting : 0)
     }
 }
 

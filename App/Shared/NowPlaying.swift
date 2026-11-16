@@ -207,13 +207,15 @@ struct LiveProgress: View {
 /// left paused). Click for Now Playing. (On iPhone and iPad it's the tab bar's own accessory: `TabViewNowPlaying`.)
 struct NowPlayingBar: View {
     @Environment(Fleet.self) private var fleet
-    @State private var open = false
+    /// Opens Now Playing. The window presents it (`MacRoot`), not this bar: the bar goes as the TV stops, and Now
+    /// Playing went with it as Move to, or another TV picked in it, left nothing playing on the remote's TV.
+    var open: () -> Void
     private let widest: CGFloat = .infinity
 
     var body: some View {
         if let tv = fleet.selected, let p = tv.nowPlaying {
             HStack(spacing: 12) {
-                Button { open = true } label: {
+                Button { open() } label: {
                     HStack(spacing: 10) {
                         NowPlayingArt(playing: p, maxPixel: 256)
                             .frame(width: 40, height: 40)
@@ -234,10 +236,6 @@ struct NowPlayingBar: View {
             .frame(maxWidth: widest)
             .padding(.horizontal, 16)
             .padding(.bottom, 6)
-            .sheet(isPresented: $open) { NowPlayingSheet().sheetBanner().macResizable(width: 560, height: 780) }
-            // The bar going (the TV stopped) takes its sheet with it: forgotten too, or the sheet opened by itself
-            // the next time something played.
-            .onDisappear { open = false }
             .transition(.move(edge: .bottom).combined(with: .opacity))
         }
     }
@@ -436,7 +434,9 @@ struct NowPlayingDropdown: View {
     var tv: FleetTV
     var playing: NowPlaying
     @Binding var expanded: Bool
-    @State private var open = false
+    /// Opens Now Playing. The remote presents it, not this bar: the bar is there only while the remote's TV plays,
+    /// and Now Playing went with it as Move to, or another TV picked in it, changed that.
+    var open: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -457,7 +457,7 @@ struct NowPlayingDropdown: View {
 
             if expanded {
                 HStack(spacing: 12) {
-                    Button { open = true } label: {
+                    Button { open() } label: {
                         // A picture only of what's playing now (not of a title left paused long ago).
                         Group {
                             if tv.nowPlaying != nil { NowPlayingArt(playing: playing, maxPixel: 256) } else { Color.secondary.opacity(0.18) }
@@ -480,7 +480,6 @@ struct NowPlayingDropdown: View {
             }
         }
         .glass(RoundedRectangle(cornerRadius: expanded ? 24 : 22, style: .continuous))
-        .sheet(isPresented: $open) { NowPlayingSheet().sheetBanner().macResizable(width: 560, height: 780) }
     }
 }
 
