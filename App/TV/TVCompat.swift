@@ -349,6 +349,11 @@ final class MJPEGReader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     /// URLSession hands over one part at a time: its expected length (-1 unknown).
     private var partMode = false
     private var partLength: Int64 = -1
+    /// That part's age as its headers say; nil when they don't say, or can't be read (a part handed over that way may
+    /// come without them).
+    private var partAge: Double?
+    /// The picture last handed over that way, by a fingerprint of its bytes, and since when the same one has kept coming.
+    private var same: (sum: UInt64, since: Date)?
 
     init(url: URL) {
         var c: AsyncStream<ShareFrame>.Continuation?
@@ -379,11 +384,11 @@ final class MJPEGReader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         if let http, http.statusCode != 200 { completionHandler(.cancel); cancel(); return }
         if mime.hasPrefix("image/") {
             // A part of its own: the one before it is done.
-            if partMode, partLength < 0, buffer.count > 500 { out.yield(ShareFrame(jpeg: buffer, age: age)) }
+            if partMode, partLength < 0, buffer.count > 500 { out.yield(partFrame(buffer)) }
             partMode = true
             buffer = Data()
             partLength = response.expectedContentLength
-            age = http?.value(forHTTPHeaderField: "X-Frame-Age").flatMap(Double.init) ?? 0
+            partAge = http?.value(forHTTPHeaderField: "X-Frame-Age").flatMap(Double.init)
         } else if !mime.hasPrefix("multipart/") {
             completionHandler(.cancel); cancel(); return
         }
@@ -394,7 +399,7 @@ final class MJPEGReader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         buffer.append(data)
         if partMode {
             if partLength > 0, buffer.count >= Int(partLength) {
-                out.yield(ShareFrame(jpeg: Data(buffer.prefix(Int(partLength))), age: age))
+                out.yield(partFrame(Data(buffer.prefix(Int(partLength)))))
                 buffer = Data()
                 partLength = 0
             }
@@ -406,8 +411,26 @@ final class MJPEGReader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         // The last part (of no stated length) only if the stream ended cleanly: one cut off by a dropped connection
         // is part of a picture, which would show half grey.
-        if error == nil, partMode, partLength < 0, buffer.count > 500 { out.yield(ShareFrame(jpeg: buffer, age: age)) }
+        if error == nil, partMode, partLength < 0, buffer.count > 500 { out.yield(partFrame(buffer)) }
         cancel()
+    }
+
+    /// A part URLSession handed over: its age as its headers say, else how long the same picture has kept coming. (The
+    /// Mac Studio sends its last picture again every few seconds while there's no newer one: taken as new each time,
+    /// a stream that had stopped looked live.)
+    private func partFrame(_ jpeg: Data) -> ShareFrame {
+        let now = Date(), sum = Self.fingerprint(jpeg)
+        if same?.sum != sum { same = (sum, now) }
+        return ShareFrame(jpeg: jpeg, age: partAge ?? now.timeIntervalSince(same?.since ?? now))
+    }
+
+    /// A fingerprint of a picture's bytes (FNV-1a): the same picture again has the same one.
+    private static func fingerprint(_ d: Data) -> UInt64 {
+        d.withUnsafeBytes { bytes in
+            var h: UInt64 = 0xcbf29ce484222325
+            for b in bytes { h = (h ^ UInt64(b)) &* 0x100000001b3 }
+            return h
+        }
     }
 
     /// Each part: "--frame", its headers (Content-Length, X-Frame-Age), a blank line, then the JPEG.
