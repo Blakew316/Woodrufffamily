@@ -11,12 +11,30 @@ struct TVMacRoot: View {
     /// The library last opened (Movies or TV Shows): the one whose pictures are made ready as the app opens.
     @AppStorage("watch.section") private var watchSection = "movies"
     @State private var query = ""
-    /// The title opened from Search (its page over the results).
-    @State private var searchTitle: String?
+    /// The title opened from Search (its page over the results), kept for the next launch.
+    @State private var searchTitle: String? = UserDefaults.standard.string(forKey: TVMacRoot.searchTitleKey)
     /// Search asked again (a result was marked watched on its page).
     @State private var searchAgain = 0
     /// Settings' open pages: closed whenever another part of the app is picked, so coming back starts at its list.
-    @State private var settingsPath = NavigationPath()
+    /// Kept for the next launch, as the tab is: an update closes the app and opens it again.
+    @State private var settingsPath = TVMacRoot.keptSettingsPath()
+
+    private static let searchTitleKey = "tv.searchTitle"
+    private static let settingsPathKey = "tv.settingsPath"
+
+    private static func keptSettingsPath() -> NavigationPath {
+        guard let d = UserDefaults.standard.data(forKey: settingsPathKey),
+              let r = try? JSONDecoder().decode(NavigationPath.CodableRepresentation.self, from: d) else { return NavigationPath() }
+        return NavigationPath(r)
+    }
+
+    private static func keep(_ path: NavigationPath) {
+        guard !path.isEmpty, let r = path.codable, let d = try? JSONEncoder().encode(r) else {
+            UserDefaults.standard.removeObject(forKey: settingsPathKey)
+            return
+        }
+        UserDefaults.standard.set(d, forKey: settingsPathKey)
+    }
 
     init() {
         // Watch used to be one tab with Movies | TV Shows on its page: an Apple TV left on it opens on the one it was
@@ -68,6 +86,8 @@ struct TVMacRoot: View {
             if now != "settings" { settingsPath = NavigationPath() }
             if now == "movies" || now == "shows" { watchSection = now }
         }
+        .onChange(of: searchTitle) { _, now in UserDefaults.standard.set(now, forKey: Self.searchTitleKey) }
+        .onChange(of: settingsPath) { _, path in Self.keep(path) }
         // A photo chosen on the Top Shelf (woodruff://home): the app opens on Home, whichever page it was left on.
         // (Nothing took the link, so it opened wherever that was.)
         .onOpenURL { url in

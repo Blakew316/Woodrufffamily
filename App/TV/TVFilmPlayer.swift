@@ -120,7 +120,8 @@ final class OwnPlayer {
             NativePlayer.shared.present(play)
             return
         }
-        closeForAnother()
+        // (The TV is left in the film before's picture mode: this one asks for its own.)
+        closeForAnother(keepDisplay: true)
         // Camera tiles no page shows any more let go now: their pictures came down the same connection.
         CameraStreams.shared.filmStarting()
         let audio = AVAudioSession.sharedInstance()
@@ -211,7 +212,8 @@ final class OwnPlayer {
             screen.attach(player)
             player.seek(to: play.start > 5 ? play.start : 0)
             let waited = await screen.matchDisplay(to: player.film.picture)
-            guard current?.id == play.id, self.screen === screen else { return }
+            // (Not once it's been said that it didn't start in time: it played on under that alert.)
+            guard current?.id == play.id, self.screen === screen, !said else { return }
             switchWait = waited
             // The picture's display layer made again now that the TV shows the film's mode: the one it had its first
             // frames in (under the menus' 60) went on timing them for that, and about one frame in ten was never shown
@@ -267,6 +269,22 @@ final class OwnPlayer {
                 }
                 return
             }
+            // The connection or Google failed while the film was being read (the Wi‑Fi dropped for a moment, Google
+            // busy or refusing it): said on the film's screen, and Play tries again here. It was handed to Apple's
+            // player for the rest of the session, as if the file couldn't be read, where a film with only DTS or
+            // TrueHD sound played in silence.
+            if stream.recentFailure != nil || stream.refusalNow() != nil || error is URLError {
+                let words = why(error)
+                Task { @MainActor [weak self, weak screen] in
+                    for _ in 0..<50 {
+                        guard let screen, screen.presentingViewController == nil || screen.isBeingPresented else { break }
+                        try? await Task.sleep(nanoseconds: 100_000_000)
+                    }
+                    guard let self, let screen, self.current?.id == play.id, self.screen === screen else { return }
+                    self.failed(words)
+                }
+                return
+            }
             giveToApple(play, error)
         }
     }
@@ -282,10 +300,12 @@ final class OwnPlayer {
         NativePlayer.shared.present(play)
     }
 
-    /// Closes the film showing here, without a word (another player, or another film, takes over).
-    func closeForAnother() {
+    /// Closes the film showing here, without a word (another player, or another film, takes over). [keepDisplay]: the
+    /// next is one of this player's own, so the TV stays in the film's picture mode for it (`FilmScreen.keepsDisplay`).
+    func closeForAnother(keepDisplay: Bool = false) {
         let old = screen
         old?.onGone = nil
+        old?.keepsDisplay = keepDisplay
         finish()
         old?.closeQuietly()
     }
@@ -600,7 +620,12 @@ final class OwnPlayer {
             }
         })
         watches.append(center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.screen?.left() }
+            // Where it got to, kept now (the last report could be ten seconds old, and an update may close the app).
+            MainActor.assumeIsolated {
+                self?.report()
+                DriveLibrary.shared.flush()
+                self?.screen?.left()
+            }
         })
         watches.append(center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.screen?.cameBack() }
@@ -639,7 +664,7 @@ final class OwnPlayer {
             again.start = max(0, (player?.time ?? play.start) - 3)
             Diagnostics.shared.notePlayback("\(play.title), the app’s own player: out of room, so it’s let go of and opened again from \(Int(again.start)) s in")
             report()
-            closeForAnother()
+            closeForAnother(keepDisplay: true)
             ImageStore.shared.memory.empty()
             BlurStore.empty()
             Task { @MainActor in

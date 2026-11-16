@@ -972,7 +972,10 @@ final class DriveLibrary: WatchSource {
             let mine = "woodruff-app-\(deviceID).json"
             if saved.syncFile == nil { saved.syncFile = files.first { $0.name == mine }?.id }
             var others: [[String: Any]] = []
-            for f in files where f.name != mine && f.name.hasPrefix("woodruff-") && f.name.hasSuffix(".json") {
+            // This device's own file too, the first time after the library here was started afresh (on Apple TV it's
+            // kept where tvOS may clear it): its places and watched marks were otherwise lost, and its copy in Drive
+            // written over with only the others'.
+            for f in files where (f.name != mine || saved.synced == nil) && f.name.hasPrefix("woodruff-") && f.name.hasSuffix(".json") {
                 if let j = try? await download(f.id) { others.append(j) }
             }
             merge(others)

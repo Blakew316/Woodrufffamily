@@ -127,8 +127,11 @@ final class PhonePlayback {
     static func play(_ a: PlayAction, fleet: Fleet, fromStart: Bool = false) -> PhonePlay? {
         var start = fromStart ? 0 : max(0, (a.position ?? 0) / 1000)
         // Resume from the Drive library: where it was left off as kept now, not as the page last read it (a page
-        // still showing, a title's card opening with what it showed last time, a TV's play merged in since).
-        if !fromStart, (a.position ?? 0) > 0, a.key.hasPrefix("drive:"), WatchSources.usesDrive,
+        // still showing, a title's card opening with what it showed last time, a TV's play merged in since). Also when
+        // the page's copy says it hasn't been started: Play pressed on a title's page as it opened (with what it showed
+        // last time) started an episode left halfway from the beginning, and its place was written over ten seconds
+        // later. (Nothing is resumed for a title finished or up next: `resumePosition` is nil for those.)
+        if !fromStart, a.key.hasPrefix("drive:"), WatchSources.usesDrive,
            let ms = DriveLibrary.shared.resumePosition(a.key) {
             start = ms / 1000
         }

@@ -4,6 +4,10 @@ import WoodruffKit
 /// Watch: Movies and TV Shows from the TV's Google Drive, laid out like the Apple TV app: a featured billboard,
 /// Continue Watching, Recently Added, Movies and TV Shows. Plays on the remote's TV, any TV, or all of them.
 struct WatchView: View {
+    #if os(tvOS)
+    /// Where the title page open on [library] is kept between launches.
+    static func keptTitleKey(_ library: String?) -> String { "tv.openTitle.\(library ?? "all")" }
+    #endif
     @Environment(Fleet.self) private var fleet
     @Namespace private var zoom
     @State private var home: WatchHome?
@@ -164,6 +168,16 @@ struct WatchView: View {
             #endif
         }
         .environment(\.openTitle, OpenTitleAction(page: "watch") { openTitle = $0 })
+        #if os(tvOS)
+        // The title page open on this library, kept: after an update (the app closed and opened again by the Mac
+        // Studio) or the system ending the app, it opens on that page again, not the top of the library.
+        .onChange(of: openTitle) { _, now in UserDefaults.standard.set(now, forKey: Self.keptTitleKey(library)) }
+        .onAppear {
+            if openTitle == nil, let kept = UserDefaults.standard.string(forKey: Self.keptTitleKey(library)), !kept.isEmpty {
+                openTitle = kept
+            }
+        }
+        #endif
         .environment(\.zoomNamespace, zoom)
         // Marked watched or taken off Continue Watching anywhere in Watch: gone at once, then asked again.
         .environment(\.watchChanged, WatchChanged(page: "watch") { key in

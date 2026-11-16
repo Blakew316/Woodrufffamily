@@ -26,8 +26,12 @@ enum FilmIndex {
     static func open(_ stream: DriveStream, id: String, fresh: Bool = false) async throws -> Opened {
         let url = file(id)
         if let url, !fresh, FileManager.default.fileExists(atPath: url.path) {
-            // (An index kept before the app had a decoder for DTS: its hidden DTS sound is named now, as below.)
-            if FilmSoundDecoders.make != nil { FilmHiddenSound.name(inIndexAt: url) }
+            // (An index kept before the app had a decoder for DTS: its hidden DTS sound is named now, as below. Once
+            // for each: it read the whole index, tens of megabytes, every time the film opened.)
+            if FilmSoundDecoders.make != nil, !named(url) {
+                FilmHiddenSound.name(inIndexAt: url)
+                noteNamed(url)
+            }
             if let asset = try? await FilmIndexFile.open(url) {
                 FilmIndexFile.used(url)
                 return Opened(asset: asset, file: url, fresh: false)
@@ -46,6 +50,7 @@ enum FilmIndex {
             // altogether: named in the kept index, so that it's a track there. Only where the app has a decoder to
             // play it with (the Apple TV: `TVFilmSound`); elsewhere nothing changes.
             let named = FilmSoundDecoders.make != nil ? FilmHiddenSound.name(inIndexAt: url) : []
+            if FilmSoundDecoders.make != nil { noteNamed(url) }
             let asset = try await FilmIndexFile.open(url, matching: marks, besides: named)
             // Apple's reader has done what it was for.
             stream.indexRead()
@@ -68,5 +73,21 @@ enum FilmIndex {
     /// Drive file [id]'s kept index is let go (the film has changed, or wouldn't play from it).
     static func forget(_ id: String) {
         if let url = file(id) { try? FileManager.default.removeItem(at: url) }
+    }
+
+    /// The kept indexes whose hidden DTS sound has been named (the newest few hundred).
+    private static let namedKey = "filmIndex.named"
+
+    private static func named(_ url: URL) -> Bool {
+        (UserDefaults.standard.stringArray(forKey: namedKey) ?? []).contains(url.lastPathComponent)
+    }
+
+    private static func noteNamed(_ url: URL) {
+        var list = UserDefaults.standard.stringArray(forKey: namedKey) ?? []
+        let name = url.lastPathComponent
+        guard !list.contains(name) else { return }
+        list.append(name)
+        if list.count > 300 { list.removeFirst(list.count - 300) }
+        UserDefaults.standard.set(list, forKey: namedKey)
     }
 }

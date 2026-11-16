@@ -573,9 +573,14 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
         UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
     }
 
+    /// Another of the app's own films takes over (Next Episode, a film opened again): the TV is left in the film's
+    /// picture mode for it, which asks for its own, rather than sent back to the menus' and switched again (two
+    /// black-screen changes between episodes). Should the next one not get as far, it gives the mode back as it goes.
+    var keepsDisplay = false
+
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        if isBeingDismissed { releaseDisplay() }
+        if isBeingDismissed, !keepsDisplay { releaseDisplay() }
     }
 
     private func changed() {
@@ -867,7 +872,8 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
             skipWork = nil
             bar.moved = nil
             bar.setNeedsLayout()
-        } else if shownControls, player?.state == .playing {
+        } else if shownControls, player?.state == .playing || (hasPlayed && player?.state == .waiting) {
+            // (Also while it loads again after a skip or a chapter: Back there closed the film.)
             hideControls()
         } else {
             close()
@@ -1217,7 +1223,7 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
         skipWork?.cancel()
         spinnerWork?.cancel()
         UIApplication.shared.isIdleTimerDisabled = false
-        releaseDisplay()
+        if !keepsDisplay { releaseDisplay() }
         onGone?()
     }
 }

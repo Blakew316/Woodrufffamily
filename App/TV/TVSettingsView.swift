@@ -69,7 +69,19 @@ struct TVSettingsView: View {
             .frame(maxWidth: .infinity)
         }
         .navigationDestination(for: String.self) { id in
-            if let r = groups.flatMap(\.1).first(where: { $0.id == id }) {
+            // Needs Attention stays open once what it showed is put right (it's only listed while something needs
+            // it, and the page went blank, with nothing for the remote to land on).
+            if id == "Needs Attention" {
+                TVSettingsPage(title: id) {
+                    Form {
+                        if NeedsAttentionSection.issues(fleet).isEmpty {
+                            Text("Nothing needs attention.").foregroundStyle(.secondary)
+                        } else {
+                            NeedsAttentionSection(hub: HubSettings.shared)
+                        }
+                    }
+                }
+            } else if let r = groups.flatMap(\.1).first(where: { $0.id == id }) {
                 TVSettingsPage(title: r.id) { r.page() }
             }
         }
