@@ -85,7 +85,10 @@ final class TVAlerts {
         loop = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.poll()
-                if let self { self.tellScreen(!self.held) }
+                if let self {
+                    self.tellScreen(!self.held)
+                    self.forgetFilmMode()
+                }
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
         }
@@ -364,10 +367,11 @@ final class TVAlerts {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 250_000_000)
                 guard let self, let c = self.current else { return }
-                // A video started (or ended) under it: it moves to where it can be seen.
+                // A video started (or ended) under it: it moves to where it can be seen. (Nothing over the app any more:
+                // its window asks for no film's picture mode, unless Woodruff's own player is between two films.)
                 let now = Self.appCovered(except: self.window)
                 if now != self.covered {
-                    if now { self.showWindow() }
+                    if now { self.showWindow() } else { self.window?.avDisplayManager.preferredDisplayCriteria = FilmScreen.filmCriteria }
                     withAnimation(Self.slide) { self.covered = now }
                 }
                 let up = Date().timeIntervalSince(c.shownAt)
@@ -450,14 +454,35 @@ final class TVAlerts {
         }
         // Over a film the TV is in the film's picture mode: this window asks for the same, so a pill coming up (or
         // going) never sends the TV back to the menus' mode (it went to 60 pictures a second under a 24-frame film).
-        window?.avDisplayManager.preferredDisplayCriteria = FilmScreen.filmCriteria
+        window?.avDisplayManager.preferredDisplayCriteria = filmCriteria()
         window?.isHidden = false
     }
 
+    /// The picture mode the film on screen asks the TV for, nil with none: Woodruff's own player's
+    /// (`FilmScreen.filmCriteria`), else what Apple's player asked for. AVKit asks on the app's own window only, so over
+    /// a film in Apple's player this window asked for nothing, and the TV's picture went dark as each pill came and went.
+    private func filmCriteria() -> AVDisplayCriteria? {
+        if let c = FilmScreen.filmCriteria { return c }
+        for scene in UIApplication.shared.connectedScenes {
+            guard let s = scene as? UIWindowScene else { continue }
+            for w in s.windows where w !== window && !w.isHidden {
+                if let c = w.avDisplayManager.preferredDisplayCriteria { return c }
+            }
+        }
+        return nil
+    }
+
     /// The window away. (What picture mode it asks for is the film's while one shows, and nothing once it's over:
-    /// `FilmScreen` sees to both.)
+    /// `FilmScreen` sees to both for Woodruff's own player, `forgetFilmMode` for Apple's.)
     private func hideWindow() {
         window?.isHidden = true
+    }
+
+    /// The window put away asks for no picture mode once no film does: the one Apple's player asked for, taken while a
+    /// pill was over its film, goes once that film has closed.
+    private func forgetFilmMode() {
+        guard let w = window, w.isHidden, w.avDisplayManager.preferredDisplayCriteria != nil, filmCriteria() == nil else { return }
+        w.avDisplayManager.preferredDisplayCriteria = nil
     }
 }
 
