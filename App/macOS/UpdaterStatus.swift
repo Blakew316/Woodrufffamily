@@ -280,39 +280,24 @@ final class UpdaterStatus {
     /// (again does nothing). The status is made then too, so it sees each wake from the start.
     nonisolated static func listenForQuit() {
         _ = quitForUpdateObserver
-        _ = quitForUpdateToken
         DispatchQueue.main.async { MainActor.assumeIsolated { _ = UpdaterStatus.shared } }
     }
 }
 
-private let quitForUpdateName = "com.woodruff.family.mac.quit-for-update"
+/// A Darwin notification reaches every user's Woodruff on this Mac, so each listens to its own user's name: deploy.sh
+/// posts the one of the user it's updating, then the plain one (without the user's id) for an app from before this,
+/// which this one doesn't listen to.
+private let quitForUpdateName = "com.woodruff.family.mac.quit-for-update.\(getuid())"
 
 /// Registered the first time listenForQuit() reads it (a global is set up only once). The callback is a C function, so
-/// it captures nothing: it quits Woodruff on the main queue, when the update is this Mac user's (quitIsForThisUser).
+/// it captures nothing: it quits Woodruff on the main queue.
 private let quitForUpdateObserver: Void = CFNotificationCenterAddObserver(
     CFNotificationCenterGetDarwinNotifyCenter(),
     nil,
-    { _, _, _, _, _ in
-        DispatchQueue.main.async { MainActor.assumeIsolated { if quitIsForThisUser() { NSApp.terminate(nil) } } }
-    },
+    { _, _, _, _, _ in DispatchQueue.main.async { MainActor.assumeIsolated { NSApp.terminate(nil) } } },
     quitForUpdateName as CFString,
     nil,
     .deliverImmediately)
-
-/// What reads the notification's state; -1 when it couldn't be registered.
-private let quitForUpdateToken: Int32 = {
-    var token: Int32 = -1
-    return notify_register_check(quitForUpdateName, &token) == 0 ? token : -1
-}()
-
-/// A Darwin notification reaches every user's Woodruff on this Mac, so deploy.sh sets its state to the id of the user
-/// it's updating (notifyutil -s) just before it posts, and another user's Woodruff stays open. Unset (0: no deploy.sh
-/// has set it yet), every Woodruff quits, as before; so it does when the state can't be read.
-private func quitIsForThisUser() -> Bool {
-    var state: UInt64 = 0
-    guard quitForUpdateToken >= 0, notify_get_state(quitForUpdateToken, &state) == 0 else { return true }
-    return state == 0 || state == UInt64(getuid())
-}
 
 // MARK: - status.json
 
