@@ -1302,17 +1302,18 @@ public final class SmartHome {
         #if canImport(Darwin)
         let hosts = LANScan.prefixes().flatMap { p in (1...254).map { p + String($0) } }
         let found: String? = await withTaskGroup(of: String?.self) { g in
-            for h in hosts {
-                g.addTask {
-                    guard let url = URL(string: "http://\(h):1400/xml/device_description.xml") else { return nil }
-                    var r = URLRequest(url: url, timeoutInterval: 1.5)
-                    r.httpMethod = "HEAD"
-                    guard let answer = try? await URLSession.shared.data(for: r),
-                          (answer.1 as? HTTPURLResponse)?.statusCode == 200 else { return nil }
-                    return h
-                }
+            // 48 addresses at a time, as the TVs' search does (`LANScan.find`): every address at once was a burst of
+            // 254 or more connections, every five minutes while the app is in view (on the Mac that runs the cameras
+            // too).
+            var rest = hosts[...]
+            for _ in 0..<48 {
+                guard let h = rest.popFirst() else { break }
+                g.addTask { await Self.answersAsSonos(h) }
             }
-            for await h in g { if let h { g.cancelAll(); return h } }
+            while let answer = await g.next() {
+                if let h = answer { g.cancelAll(); return h }
+                if let h = rest.popFirst() { g.addTask { await Self.answersAsSonos(h) } }
+            }
             return nil
         }
         if let h = found, let rooms = try? await Sonos.rooms(from: h), !rooms.isEmpty {
@@ -1320,6 +1321,16 @@ public final class SmartHome {
             merge(rooms)
         }
         #endif
+    }
+
+    /// [host] if a Sonos speaker answers there (on its port 1400), else nil.
+    nonisolated private static func answersAsSonos(_ host: String) async -> String? {
+        guard let url = URL(string: "http://\(host):1400/xml/device_description.xml") else { return nil }
+        var r = URLRequest(url: url, timeoutInterval: 1.5)
+        r.httpMethod = "HEAD"
+        guard let answer = try? await URLSession.shared.data(for: r),
+              (answer.1 as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        return host
     }
 
     private func merge(_ rooms: [SonosRoom]) {
