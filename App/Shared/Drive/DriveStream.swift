@@ -24,8 +24,8 @@ private let streamSession: URLSession = {
 
 /// Plays a Drive video in Apple's player straight from Google: the player asks for the parts it needs (where it
 /// starts, wherever it's moved to) and each part is fetched with a current Google token, so a film longer than the
-/// token's hour keeps playing. The start of the file (and its index, wherever it is) can be fetched ahead, when the
-/// title's page opens, so the player has what it needs to begin as soon as Play is pressed.
+/// token's hour keeps playing. The start of the file can be fetched ahead, when the title's page opens, so the
+/// player has it as soon as Play is pressed.
 final class DriveStream: NSObject {
     let fileID: String
     private let loader: Loader
@@ -191,37 +191,29 @@ private final class StreamRouter: NSObject, URLSessionDataDelegate {
     }
 }
 
-/// Parts of files fetched ahead of Play (the start, and the index when it's further on), kept for a while. Only
-/// touched on the stream queue.
+/// The start of files fetched ahead of Play, kept for a while. Only touched on the stream queue.
 private enum Prefetch {
-    struct Part { let offset: Int64; let data: Data }
-    struct Entry { var total: Int64; var mime: String?; var parts: [Part]; var at: Date }
+    struct Entry { var total: Int64; var mime: String?; var head: Data; var at: Date }
 
     static var cache: [String: Entry] = [:]
     /// Files being fetched ahead, and what's waiting for them (the player's first requests).
     static var waiting: [String: [() -> Void]] = [:]
 
     static let headBytes: Int64 = 1 << 20
-    static let indexCap: Int64 = 8 << 20
 
     static func start(_ id: String, token: String) {
         if let e = cache[id], Date().timeIntervalSince(e.at) < 1800 { return }
         guard waiting[id] == nil else { return }
         waiting[id] = []
-        // The player never waits longer than this for it.
-        streamQueue.asyncAfter(deadline: .now() + 5) { Prefetch.release(id) }
+        // The player waits for it until it has come or failed (its request gives up after a few seconds without a
+        // word from Google): let go of sooner, after five seconds as it was, the player asked Google for the same
+        // start again whenever Google took longer than that to answer.
         PartFetch.run(id, token: token, from: 0, count: headBytes) { head in
-            guard let head, head.total > 0 else { Prefetch.release(id); return }
-            Prefetch.cache[id] = Entry(total: head.total, mime: head.mime, parts: [Part(offset: 0, data: head.data)], at: Date())
-            Prefetch.trim()
-            guard DriveStream.unplayable(head.mime) == nil, let more = Prefetch.indexRange(head.data, total: head.total) else {
-                Prefetch.release(id)
-                return
+            if let head, head.total > 0 {
+                Prefetch.cache[id] = Entry(total: head.total, mime: head.mime, head: head.data, at: Date())
+                Prefetch.trim()
             }
-            PartFetch.run(id, token: token, from: more.lowerBound, count: more.upperBound - more.lowerBound) { index in
-                if let index { Prefetch.cache[id]?.parts.append(Part(offset: more.lowerBound, data: index.data)) }
-                Prefetch.release(id)
-            }
+            Prefetch.release(id)
         }
     }
 
@@ -237,35 +229,10 @@ private enum Prefetch {
         w.forEach { $0() }
     }
 
-    /// The three most recent files only.
+    /// The eight most recent files only (a megabyte each): going back to a title's page a moment later doesn't
+    /// fetch its start again.
     static func trim() {
-        while cache.count > 3, let oldest = cache.min(by: { $0.value.at < $1.value.at })?.key { cache[oldest] = nil }
-    }
-
-    /// Where an MP4's index (its "moov" box) is when it isn't all in the first part: after the media data, or running
-    /// past the first part. Nil when it's all there already, or the file isn't laid out as boxes.
-    static func indexRange(_ d: Data, total: Int64) -> Range<Int64>? {
-        let b = [UInt8](d)
-        func u32(_ i: Int) -> UInt64 { UInt64(b[i]) << 24 | UInt64(b[i + 1]) << 16 | UInt64(b[i + 2]) << 8 | UInt64(b[i + 3]) }
-        let have = Int64(b.count)
-        var off = 0
-        while off + 8 <= b.count {
-            var size = Int64(u32(off))
-            let type = String(bytes: b[(off + 4)..<(off + 8)], encoding: .ascii) ?? ""
-            if size == 1 {
-                guard off + 16 <= b.count else { return nil }
-                size = Int64(bitPattern: u32(off + 8) << 32 | u32(off + 12))
-            } else if size == 0 {
-                size = total - Int64(off)
-            }
-            guard size >= 8 else { return nil }
-            let end = Int64(off) + size
-            if type == "moov" { return end > have ? have..<min(end, have + indexCap) : nil }
-            if type == "mdat" { return end < total ? end..<min(total, end + indexCap) : nil }
-            guard end < have else { return nil }
-            off = Int(end)
-        }
-        return nil
+        while cache.count > 8, let oldest = cache.min(by: { $0.value.at < $1.value.at })?.key { cache[oldest] = nil }
     }
 }
 
@@ -757,20 +724,18 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         return overflow ? nil : end
     }
 
-    /// What was fetched ahead of Play (the file's start, and its index when that's further on) becomes pieces like
-    /// any others.
+    /// What was fetched ahead of Play (the file's start) becomes a piece like any other.
     private func adopt() {
         guard !adopted, let e = Prefetch.cache[fileID] else { return }
         adopted = true
         if e.total > 0 { total = e.total; notes.sized(e.total) }
         mime = e.mime
         unplayable = DriveStream.unplayable(e.mime)
-        for part in e.parts where !part.data.isEmpty && piece(holding: part.offset) == nil {
-            let p = Piece(offset: part.offset, asked: Int64(part.data.count), step: 0)
-            p.data = part.data
-            p.fetching = false
-            pieces.append(p)
-        }
+        guard !e.head.isEmpty, piece(holding: 0) == nil, piece(bringing: 0) == nil else { return }
+        let p = Piece(offset: 0, asked: Int64(e.head.count), step: 0)
+        p.data = e.head
+        p.fetching = false
+        pieces.append(p)
     }
 
     /// The piece that holds the byte at [at], and the one being fetched that will.

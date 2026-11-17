@@ -117,7 +117,13 @@ final class PhonePlayback {
     static func warm(_ a: PlayAction) {
         guard playsHere, canPlay(a), a.key.hasPrefix("drive:"), GoogleDrive.signedIn,
               DriveDownloads.shared.local(a.key) == nil else { return }
-        DriveStream.prefetch(fileID: String(a.key.dropFirst(6)))
+        let id = String(a.key.dropFirst(6))
+        #if os(tvOS)
+        // The Apple TV's own player opens a film from the index kept here, and reads it from where it was left off:
+        // the film's start, fetched ahead, went unused (every page opened, whether or not Play was pressed).
+        if FilmIndex.isKept(id) { return }
+        #endif
+        DriveStream.prefetch(fileID: id)
     }
 
     /// Something that plays one particular file (not "the next episode", which the TV works out).
