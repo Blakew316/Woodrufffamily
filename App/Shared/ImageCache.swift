@@ -458,7 +458,10 @@ private struct BlurredArtworkFill: View {
         // All the space it's given (its key has that size only in steps of 64).
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task(id: key) {
-            guard let url = key.url, key.w > 0, key.h > 0, BlurStore.cached(key) == nil else { return }
+            // Made already (for this tile before, or another): kept here too. Only the store had it, and once it let it
+            // go (it keeps a dozen), the next redraw fell back to the live blur, drawn on every frame from then on.
+            if let hit = BlurStore.cached(key) { made = hit; madeFor = key; return }
+            guard let url = key.url, key.w > 0, key.h > 0 else { return }
             guard let picture = await ImageStore.shared.image(url, maxPixel: maxPixel), !Task.isCancelled else { return }
             let source = BlurStore.cgImage(picture)
             let k = key

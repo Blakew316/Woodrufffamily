@@ -462,6 +462,9 @@ struct Clickpad: View {
     @State private var touch: CGPoint?
     @State private var swiped = false
     @State private var bumps = 0
+    /// A fling's last few steps, still going: stopped by the next touch (OK too) and when the pad goes, so they never
+    /// land after it.
+    @State private var momentum: Task<Void, Never>?
     /// A finger is on the pad. Back to false by itself when the system takes the touch away (a sheet, a call), which
     /// never ends the gesture: the hold then stops, and the next touch starts clean.
     @GestureState private var touching = false
@@ -505,6 +508,8 @@ struct Clickpad: View {
                     withAnimation(.interactiveSpring(response: 0.18)) { touch = v.location }
                     if !began {
                         began = true
+                        momentum?.cancel()
+                        momentum = nil
                         let zone = zoneAt(v.startLocation)
                         pressed = zone
                         startHold(zone)
@@ -527,9 +532,11 @@ struct Clickpad: View {
                         let fling = abs(dx) > abs(dy) ? abs(v.predictedEndTranslation.width - dx) : abs(v.predictedEndTranslation.height - dy)
                         let extra = fling.isFinite ? min(5, Int(fling / 90)) : 0
                         if extra > 0 {
-                            Task {
+                            momentum?.cancel()
+                            momentum = Task {
                                 for i in 1...extra {
                                     try? await Task.sleep(nanoseconds: UInt64(70_000_000 + i * 35_000_000))
+                                    guard !Task.isCancelled else { return }
                                     onRepeat(dir, i)
                                 }
                             }
@@ -549,7 +556,7 @@ struct Clickpad: View {
                 pressed = nil; began = false; held = false; swiped = false
             }
         }
-        .onDisappear { hold?.cancel(); pressed = nil; began = false; held = false; swiped = false; touch = nil }
+        .onDisappear { hold?.cancel(); momentum?.cancel(); momentum = nil; pressed = nil; began = false; held = false; swiped = false; touch = nil }
         .accessibilityElement()
         .accessibilityLabel("Clickpad")
         .accessibilityAction(named: "OK") { onKey("ok") }

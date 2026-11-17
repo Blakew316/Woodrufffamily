@@ -349,8 +349,9 @@ struct TVPicker: View {
             .labelsHidden()
             #else
             if allowAll {
+                // A checkmark when it's the one picked, as for each TV below; no icon of its own otherwise.
                 Button { fleet.remoteAll = true } label: {
-                    Label("All TVs", systemImage: fleet.remoteAll ? "checkmark" : "tv.and.mediabox")
+                    if fleet.remoteAll { Label("All TVs", systemImage: "checkmark") } else { Text("All TVs") }
                 }
                 Divider()
             }

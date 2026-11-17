@@ -191,6 +191,8 @@ struct HomeView: View {
                         ForEach(layout.visibleSections.filter { $0 != "status" && $0 != "rooms" }, id: \.self) { key in
                             section(key, c)
                         }
+                        // Each tile's menu has Rooms & Sections (`ArrangeHomeButton`).
+                        .environment(\.inHomeSections, true)
                     }
                 }
             }
