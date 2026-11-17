@@ -243,17 +243,24 @@ public final class Fleet {
         lanScannedAt = Date()
         lanFound = await LANScan.find()
         await refresh()
-        // A paired TV that has stopped answering, found by this search under its own name at another address on the
-        // home network: asked there, and talked to there from now on if it answers as that TV, with its key
-        // (`adoptAddress`). Otherwise only its announcement on the Wi‑Fi (`moveIfNeeded`), or another device that
-        // already had its new address, moved one, and an LG's announcement doesn't reach this device: one the router
-        // gave a new address stayed off everywhere (not offered to pair again either, its name being the paired TV's)
-        // until it was paired again by hand.
+        // A paired TV that has stopped answering, found by this search at another address on the home network: asked
+        // there, and talked to there from now on if it answers as that TV, with its key (`adoptAddress`). Otherwise
+        // only its announcement on the Wi‑Fi (`moveIfNeeded`), or another device that already had its new address,
+        // moved one, and an LG's announcement doesn't reach this device: one the router gave a new address stayed off
+        // everywhere until it was paired again by hand.
+        // Every TV the search found is asked, whatever it's called (but not at an address where a paired TV answers
+        // now: that's that TV). The search knows a TV only by its manifest's name, and a TV with no name of its own
+        // gives the app's there ("Woodruff Family"), never what it calls itself (an LG's "LG TV"): matched by name,
+        // Elliot's Room was never asked, and it showed as off for good, with a "Woodruff Family" offered for pairing.
+        var moved = false
         for hub in hubs where !isAnswering(hub.id) {
-            for f in lanFound where f.name.caseInsensitiveCompare(hub.name) == .orderedSame && f.host != hub.connection.base.host {
-                if let base = f.base, await adoptAddress(base, forHub: hub.id) { break }
+            let taken = Set(hubs.filter { isAnswering($0.id) }.compactMap { $0.connection.base.host })
+            for f in lanFound where f.host != hub.connection.base.host && !taken.contains(f.host) {
+                if let base = f.base, await adoptAddress(base, forHub: hub.id) { moved = true; break }
             }
         }
+        // Shown where it is now straight away (not as a TV found on the Wi‑Fi, to pair).
+        if moved { await refresh() }
         #endif
     }
     private var notifiedAlerts: [String: String] = Saved.load("notifiedAlerts", as: [String: String].self) ?? [:]
