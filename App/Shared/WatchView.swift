@@ -11,8 +11,13 @@ struct WatchView: View {
     @Environment(Fleet.self) private var fleet
     @Namespace private var zoom
     @State private var home: WatchHome?
-    /// When each library was last read by this page. Kept outside the page, which the Mac builds again at each visit.
-    private static var lastRead: [String: Date] = [:]
+    /// What each library last answered this page, and when (`answerKey`). Kept outside the page, which the Mac builds
+    /// again at each visit: back within half a minute, the page shows it at once (it showed the app's own copy, older,
+    /// with a film just taken off Continue Watching still in it).
+    private static var lastAnswer: [String: (at: Date, home: WatchHome)] = [:]
+    /// An answer with nothing in it, for the rows kept from last time to be drawn under (banner and all) until the
+    /// library's own comes: never placeholders while it's read.
+    private static let keptRowsOnly: WatchHome? = try? JSONDecoder().decode(WatchHome.self, from: Data(#"{"state":"ready"}"#.utf8))
     /// The screenshot run's title has been opened (once).
     @State private var routedTitle = false
     @State private var error: String?
@@ -88,13 +93,8 @@ struct WatchView: View {
         // Worked out once for the page: the tiles are handed their pictures' addresses, so none of them looks at the
         // fleet (which would redraw every one whenever the TVs change).
         let client = self.client
-        // Until this page's own answer arrives, the library the app already has (it keeps one for the pictures of
-        // what's playing): Watch opens with its shelves instead of placeholders. Only when it came from this page's
-        // TV: another TV's library may hold titles this one doesn't.
-        let kept = client.flatMap { c in fleet.libraryFrom == c.sourceID ? fleet.library : nil }
-        // Never the last TV's answer once the remote has moved to another (its Continue Watching isn't this one's).
-        let mine = homeFrom == client?.sourceID ? home : nil
-        let shown = mine ?? (error == nil ? kept : nil)
+        // This page's answer, or what stands in for it until it arrives (`shownHome`).
+        let shown = shownHome(client)
         ScrollView {
             #if os(tvOS)
             // Apple TV: the banner first, always there (never unloaded); the rows under it load as they come up.
@@ -187,17 +187,30 @@ struct WatchView: View {
                 await loadSection(force: true)
             }
         })
-        .refreshable { await load() }
+        // Pulled down: the rows read again too (otherwise at most every ten minutes), the Drive library's folders first,
+        // so a film just added is in Recently Added.
+        .refreshable {
+            if let drive = client as? DriveLibrary { await drive.refresh(force: true) }
+            await load(rows: true)
+        }
         // A film or episode played on this device stopped: Continue Watching (and each Resume) shows where it was left
-        // off at once, not a minute later. Heard by a view of its own: heard here, the whole page was drawn again for it
-        // as it came back from the film, before anything on it had changed.
+        // off at once, not a minute later. The same when the family's other devices' places come in to the Drive
+        // library (the share as the app comes back on screen runs behind the page). Heard by a view of its own: heard
+        // here, the whole page was drawn again for it as it came back from the film, before anything on it had changed.
         .background {
-            StoppedWatcher {
+            StoppedWatcher(stopped: {
                 Task {
                     await load()
                     if client?.sourceID == "drive" { await loadSection(force: true) }
                 }
-            }
+            }, synced: {
+                // (The TV's library has its own Continue Watching.)
+                guard client?.sourceID == "drive" else { return }
+                Task {
+                    await load()
+                    await loadSection(force: true)
+                }
+            })
         }
         #if !os(tvOS)
         // Movies | TV Shows (on the Mac, switched in the window's top bar). (Not on Apple TV, where each has a page
@@ -232,10 +245,12 @@ struct WatchView: View {
             }
         }
         // The screenshot run (-route title) opens a title's page: the sample show, or the first title a real library
-        // shows (a Mac reads its own library even with sample TVs).
+        // shows (a Mac reads its own library even with sample TVs): its banner's, else its rows' (the Drive library's
+        // answer, and the rows kept from last time before it, have no banner of their own).
         .onChange(of: shown == nil, initial: true) { _, _ in
             guard !routedTitle, UserDefaults.standard.string(forKey: "route") == "title", let h = shown else { return }
-            guard let id = Demo.isOn ? "t_backyard_science" : ((h.featured ?? []) + (h.recent ?? [])).first?.id else { return }
+            let first: String? = ((h.featured ?? []) + (h.recent ?? [])).first?.id ?? sectionTitles[place]?.first?.id
+            guard let id = Demo.isOn ? "t_backyard_science" : first else { return }
             routedTitle = true
             openTitle = id
         }
@@ -393,12 +408,33 @@ struct WatchView: View {
         Set((h?.continue ?? []).filter { ($0.kind == "show") == (place == "shows") }.compactMap(\.titleId))
     }
 
-    /// The library the page shows, as `body` works it out: its own answer, else the one the app kept from its TV.
-    private var showing: WatchHome? {
-        let client = self.client
-        let kept = client.flatMap { c in fleet.libraryFrom == c.sourceID ? fleet.library : nil }
-        let mine = homeFrom == client?.sourceID ? home : nil
-        return mine ?? (error == nil ? kept : nil)
+    /// What the page shows for [client]'s library: its own answer, never the last TV's once the remote has moved to
+    /// another (its Continue Watching isn't this one's). Until that arrives, so that Watch opens with its banner and
+    /// shelves instead of placeholders: the answer this page had moments ago (the Mac builds it again at each visit);
+    /// else the library the app keeps for the pictures of what's playing, only when it came from this page's TV
+    /// (another TV's library may hold titles this one doesn't); else the rows kept from last time, with nothing over
+    /// them (the Drive library, which Apple TV always uses: the app keeps no copy of it).
+    private func shownHome(_ client: (any WatchSource)?) -> WatchHome? {
+        guard let id = client?.sourceID else { return nil }
+        if homeFrom == id, let home { return home }
+        guard error == nil else { return nil }
+        if let last = Self.lastAnswer[answerKey(id)], Date().timeIntervalSince(last.at) < 30 { return last.home }
+        if fleet.libraryFrom == id, let kept = fleet.library { return kept }
+        if loadedHub == id, !(sectionTitles[place] ?? []).isEmpty { return Self.keptRowsOnly }
+        return nil
+    }
+
+    /// The library the page shows, as `body` works it out.
+    private var showing: WatchHome? { shownHome(client) }
+
+    /// `lastAnswer`'s key for [source]'s library: on Apple TV with the page's own (Movies and TV Shows are two pages,
+    /// each reading on its own: TV Shows opened just after Movies was read waited, showing its own older answer).
+    private func answerKey(_ source: String) -> String {
+        #if os(tvOS)
+        return source + "|" + place
+        #else
+        return source
+        #endif
     }
 
     /// Every title of the section shown (a page at a time from the library), for its banner and rows.
@@ -426,11 +462,11 @@ struct WatchView: View {
         defer { readingSections.remove(reading) }
         var all: [Title] = []
         var offset = 0
-        var read = false
+        // The whole list came (not a read that stopped at a page that failed).
+        var complete = false
         while let p = try? await c.library(place: place, sort: "recent", unwatched: false, genre: nil, q: nil, offset: offset, limit: 120) {
             // The remote moved to a TV with another library meanwhile: these are the old one's.
             guard client?.sourceID == source else { return }
-            read = true
             all += p.items
             offset += p.items.count
             // The first page shows at once (the rows fill in as the rest arrives), unless the rows kept from last time
@@ -439,18 +475,22 @@ struct WatchView: View {
                 await shelves.make(place: place, titles: all, shown: Self.watchingIDs(showing, place: place))
                 if client?.sourceID == source, (sectionTitles[place] ?? []).isEmpty { sectionTitles[place] = all }
             }
-            if p.items.isEmpty || offset >= p.count || offset >= 3000 { break }
+            if p.items.isEmpty || offset >= p.count || offset >= 3000 { complete = true; break }
         }
         guard client?.sourceID == source else { return }
+        // A read that failed partway (a blink in the Wi‑Fi) isn't the library: what's shown stays, and it's read again
+        // with the next look. (The newest pages alone were kept as the whole list, here and on disk, and Top Rated and
+        // the genre rows made from them, until the next read and on the next launch.)
+        guard complete || (sectionTitles[place] ?? []).isEmpty else { return }
         // Its rows worked out before the list is shown (in the page's body, they held up its drawing).
         if !all.isEmpty {
             await shelves.make(place: place, titles: all, shown: Self.watchingIDs(showing, place: place))
             guard client?.sourceID == source else { return }
         }
         if !all.isEmpty || sectionTitles[place] == nil { sectionTitles[place] = all }
-        // An empty or failed read is tried again with the next one (a library still being read, a TV that didn't
-        // answer), not ten minutes later.
-        if read && !all.isEmpty {
+        // An empty, failed or partly failed read is tried again with the next one (a library still being read, a TV
+        // that didn't answer), not ten minutes later.
+        if complete && !all.isEmpty {
             sectionRead[place] = Date()
             ShelfStore.shared.keep(all, source: source, place: place)
         }
@@ -476,12 +516,14 @@ struct WatchView: View {
         }
     }
 
-    private func load() async {
+    /// The library's answer (Continue Watching), and its rows alongside. [forced]: the rows are read again even if they
+    /// were read in the last ten minutes (the page pulled down).
+    private func load(rows forced: Bool = false) async {
         guard let c = client else { error = TVError.notPaired.localizedDescription; return }
         let hubID = c.sourceID
         if loadedHub != hubID { loadedHub = hubID; sectionTitles = [:]; sectionRead = [:] }
         // The rows' titles are read alongside the home, not after it: the rows show a round trip sooner.
-        async let rows: Void = loadSection()
+        async let rows: Void = loadSection(force: forced)
         do {
             let h = try await c.watchHome()
             // The remote moved to a TV with another library meanwhile: this answer is for the old one.
@@ -504,15 +546,18 @@ struct WatchView: View {
             }
             if homeFrom != hubID { homeFrom = hubID }
             if error != nil { error = nil }
-            Self.lastRead[hubID] = Date()
+            Self.lastAnswer[answerKey(hubID)] = (at: Date(), home: h)
             await rows
             let place = self.place
             // A library that was still being read when the rows were asked for (a fresh install): asked again now.
-            if newer || (h.state == "ready" && sectionRead[place] == nil) { await loadSection(force: true) }
+            // (Not when they were just read afresh anyway.)
+            if !forced && (newer || (h.state == "ready" && sectionRead[place] == nil)) { await loadSection(force: true) }
         } catch {
             if Task.isCancelled { return }
-            // A library already shown stays (a blink in the Wi‑Fi isn't worth an empty page); another TV's doesn't.
-            if home == nil || homeFrom != hubID {
+            // What's shown stays (a blink in the Wi‑Fi isn't worth an empty page): this page's answer, the library the
+            // app keeps from this TV, or the rows kept from last time. Only with nothing to show is it said why. (A
+            // slow hub turned the kept library into "Can't Load the Library", though the page went on showing it.)
+            if showing == nil {
                 home = nil
                 self.error = error.localizedDescription
             }
@@ -522,14 +567,26 @@ struct WatchView: View {
     private func loop() async {
         // Last time's rows at once (an app update keeps them), then read afresh behind them.
         await restoreSections()
-        // Read moments ago by this page before it was left and come back to (the Mac builds it again each time Watch
-        // is picked): what the app kept shows, and the next read waits until it's due. Reading again at once was a
-        // request and a redraw at every visit. The Drive library (Apple TV's) too, when this page still has its answer
-        // to show meanwhile (Movies and TV Shows keep theirs between visits; the app keeps no copy of it to show).
-        if let id = client?.sourceID, let at = Self.lastRead[id],
-           (fleet.libraryFrom == id && fleet.library != nil) || (id == "drive" && homeFrom == id && home != nil) {
-            let since = Date().timeIntervalSince(at)
-            if since >= 0 && since < 30 { try? await Task.sleep(nanoseconds: UInt64((30 - since) * 1_000_000_000)) }
+        // Answered moments ago, before this page was left and come back to (the Mac builds it again each time Watch is
+        // picked): that answer shows, and the next read waits until it's due. Reading again at once was a request and
+        // a redraw at every visit. (The page showed the app's own copy meanwhile, older.)
+        if let id = client?.sourceID, let last = Self.lastAnswer[answerKey(id)] {
+            let since = Date().timeIntervalSince(last.at)
+            if since >= 0 && since < 30 {
+                if homeFrom != id || home == nil {
+                    // Its rows worked out for its Continue Watching first (it leaves its titles out of them).
+                    if let titles = sectionTitles[place] {
+                        await shelves.make(place: place, titles: titles, shown: Self.watchingIDs(last.home, place: place))
+                    }
+                    guard client?.sourceID == id else { return }
+                    home = last.home
+                    homeFrom = id
+                }
+                // The Drive library is read at once all the same: it's on this device (no request to save), and it may
+                // have changed meanwhile with no page there to hear it (a film stopped, the other devices' places came
+                // in). An answer that's the same redraws nothing.
+                if id != "drive" { try? await Task.sleep(nanoseconds: UInt64((30 - since) * 1_000_000_000)) }
+            }
         }
         while !Task.isCancelled {
             await load()
@@ -591,16 +648,19 @@ private struct PlayingWatcher: View {
     }
 }
 
-/// Notices a film or episode played on this device stopping (`DriveLibrary.stoppedHere`) and says so. A view of its own
-/// behind Watch, as `PlayingWatcher` is: only it is drawn again for it.
+/// Notices a film or episode played on this device stopping (`DriveLibrary.stoppedHere`), and the family's other
+/// devices' places coming in to the Drive library (`DriveLibrary.syncedChanges`), and says which. A view of its own
+/// behind Watch, as `PlayingWatcher` is: only it is drawn again for them.
 private struct StoppedWatcher: View {
     var stopped: () -> Void
+    var synced: () -> Void
 
     var body: some View {
         Color.clear
             .allowsHitTesting(false)
             .accessibilityHidden(true)
             .onChange(of: DriveLibrary.shared.stoppedHere) { _, _ in stopped() }
+            .onChange(of: DriveLibrary.shared.syncedChanges) { _, _ in synced() }
     }
 }
 
@@ -619,7 +679,8 @@ extension View {
     }
 }
 
-struct LibraryRef: Hashable {
+/// Codable: Apple TV keeps each library's open pages for its next launch (`TVMacRoot`).
+struct LibraryRef: Hashable, Codable {
     var place: String
     /// Opened from a genre's row: the list filtered to it.
     var genre: String? = nil
@@ -1846,6 +1907,13 @@ struct TitleSheet: View {
     @State private var episodesNote: String?
     /// Why the title couldn't be read (with Try Again, instead of a spinner that never ends).
     @State private var failed: String?
+    /// The page's own read is under way (`load`).
+    @State private var reading = false
+    /// Play pressed while the page's own read was under way, so on what the title said the last time it was read
+    /// (opened before, or the banner's look at its story): for a show that can be an episode finished since, which then
+    /// played again from where it had been, and Continue Watching went back to it. Played once the read is in, as it
+    /// says then.
+    @State private var playOnRead: PlayAction?
     #if os(macOS)
     /// How tall the sheet's contents are (its window follows them).
     @State private var macContentHeight: CGFloat = 0
@@ -1855,6 +1923,25 @@ struct TitleSheet: View {
 
     /// A play went out: the sheet closes, so what's playing shows.
     private func played() { dismiss() }
+
+    /// The page's Play: at once, or while the page's own read is still coming in, as soon as it's in (`playOnRead`).
+    private func play(_ p: PlayAction) {
+        if d == nil && reading {
+            playOnRead = p
+            return
+        }
+        if PlayRouter.start(p, fleet: fleet) { played() }
+    }
+
+    /// Play pressed while the page's own read comes in, and it still hasn't a few seconds on (a slow TV): what was
+    /// pressed plays then, as it did before, not nothing for as long as the TV takes. (Not once the page is closed.)
+    private func playWhenSlow() async {
+        guard playOnRead != nil else { return }
+        try? await Task.sleep(nanoseconds: 3_000_000_000)
+        guard !Task.isCancelled, let p = playOnRead else { return }
+        playOnRead = nil
+        if PlayRouter.start(p, fleet: fleet) { played() }
+    }
 
     /// What's shown: the answer read here, else the one kept from the last time this title was opened.
     private func details(_ c: (any WatchSource)?) -> TitleDetails? { d ?? TitleCache.shared.details(hub: c?.sourceID, id: id) }
@@ -1915,7 +2002,7 @@ struct TitleSheet: View {
         .background { tvBackdrop(t?.art, shelf: hasShelf) }
         .defaultFocus($tvFocus, startOn)
         // Play/Pause plays the title from anywhere on its page (on an episode, that episode).
-        .onPlayPauseCommand { if let p = t?.play, PlayRouter.start(p, fleet: fleet) { dismiss() } }
+        .onPlayPauseCommand { if let p = t?.play { play(p) } }
         // Play wasn't known as the page opened (a show not started yet, or a title opened before it was read) and now
         // is: the remote goes to it, unless it has been moved onto something else meanwhile. (The remote used to be
         // left on the X, and the next click closed the card.)
@@ -1933,6 +2020,7 @@ struct TitleSheet: View {
         .task { await load() }
         .task(id: "\(shown?.id ?? "")|\(season)") { await loadEpisodes() }
         .task(id: warmPlay?.key) { if let p = warmPlay { PhonePlayback.warm(p) } }
+        .task(id: playOnRead != nil) { await playWhenSlow() }
         .sheetBanner()
     }
 
@@ -2025,14 +2113,17 @@ struct TitleSheet: View {
                 Button {
                     if let p = t?.play {
                         // Closes once the play has gone out; if there's nowhere to play it, stays open and says why.
-                        if PlayRouter.start(p, fleet: fleet) { dismiss() }
+                        play(p)
                     } else if failed != nil {
                         failed = nil
                         Task { await load() }
                     }
                 } label: {
                     Group {
-                        if let p = t?.play {
+                        if playOnRead != nil {
+                            // Pressed while the title is read: it plays as soon as it's in.
+                            ProgressView()
+                        } else if let p = t?.play {
                             Label((p.position ?? 0) > 0 ? "Resume" : (p.label ?? "Play"), systemImage: "play.fill")
                         } else if failed != nil {
                             Text("Try Again")
@@ -2245,6 +2336,7 @@ struct TitleSheet: View {
             .task(id: "\(shown?.id ?? "")|\(season)") { await loadEpisodes() }
             // Its Play made ready to start at once.
             .task(id: warmPlay?.key) { if let p = warmPlay { PhonePlayback.warm(p) } }
+            .task(id: playOnRead != nil) { await playWhenSlow() }
         }
         // Errors from here (a play that failed, Mark as Watched) show over the sheet, not hidden behind it.
         .sheetBanner()
@@ -2343,7 +2435,7 @@ struct TitleSheet: View {
     private func playButtons(_ top: SheetTop) -> some View {
         HStack(spacing: 10) {
             // Closes once the play has gone out; if there's nowhere to play it, stays open and says why.
-            if let p = top.play { CapsuleButton(title: p.label ?? "Play", symbol: "play.fill") { if PlayRouter.start(p, fleet: fleet) { played() } } }
+            if let p = top.play { CapsuleButton(title: p.label ?? "Play", symbol: "play.fill") { play(p) } }
             if let r = top.restart {
                 Button { if PlayRouter.start(r, fleet: fleet, fromStart: true) { played() } } label: {
                     Image(systemName: "arrow.counterclockwise").font(.headline).foregroundStyle(.white)
@@ -2361,9 +2453,13 @@ struct TitleSheet: View {
 
     private func facts(_ d: TitleDetails) -> String {
         var f: [String] = []
-        if let name = d.playName, let code = d.play?.title { f.append("\(code) · \(name)") }
+        // The episode Play plays, as the TVs and the Drive library both name it: "S2 E4 · The Volcano". (It came after
+        // Play's own title, which is the player's, "Backyard Science S02E04 The Volcano", or a file's name: only the
+        // sample library's was "S2 E4".)
+        let episode = d.playName.flatMap { $0.isEmpty ? nil : $0 }
+        if let episode { f.append(episode) }
         if let m = d.playMinutes ?? d.runtime {
-            if d.playName == nil { f.append("\(Int(m)) min") }
+            if episode == nil { f.append("\(Int(m)) min") }
             f.append("Ends at " + Date().addingTimeInterval(m * 60 - (d.play?.position ?? 0) / 1000).formatted(date: .omitted, time: .shortened))
         }
         if let a = d.ageRating { f.append(a) }
@@ -2372,6 +2468,8 @@ struct TitleSheet: View {
 
     private func load() async {
         guard let c = client else { failed = TVError.notPaired.localizedDescription; return }
+        reading = true
+        defer { reading = false }
         do {
             let t = try await c.title(id)
             TitleCache.shared.keep(t, hub: c.sourceID, id: id)
@@ -2379,9 +2477,19 @@ struct TitleSheet: View {
             failed = nil
             // The season the TV suggests (the one in progress), the first time only: a reload keeps the one picked.
             if picked == nil { picked = t.season ?? 0 }
+            // Play pressed while it was read: what it says to play now (unless the page was closed meanwhile).
+            if playOnRead != nil {
+                playOnRead = nil
+                if !Task.isCancelled, let p = t.play, PlayRouter.start(p, fleet: fleet) { played() }
+            }
         } catch {
             if Task.isCancelled { return }
             if details(c) == nil { failed = error.localizedDescription } else { fleet.show(error) }
+            // Play pressed while it was read: what was pressed, as before.
+            if let p = playOnRead {
+                playOnRead = nil
+                if PlayRouter.start(p, fleet: fleet) { played() }
+            }
         }
     }
 
@@ -2696,6 +2804,11 @@ struct EpisodeRow: View {
 
 /// All Movies or TV Shows, sorted and filtered, loading more as you scroll.
 struct LibraryGrid: View {
+    #if os(tvOS)
+    /// Apple TV: where the title page open on [place]'s See All is kept between launches, as Watch's own is (and the
+    /// See All itself, in `TVMacRoot`): after an update it opens on that page again, not the top of the library.
+    static func keptTitleKey(_ place: String) -> String { "tv.gridTitle.\(place)" }
+    #endif
     @Environment(Fleet.self) private var fleet
     @Environment(\.watchChanged) private var watchChanged
     @State private var openTitle: String?
@@ -2778,6 +2891,14 @@ struct LibraryGrid: View {
             Task { await reloadShown() }
         })
         .titleSheet(Binding(get: { openTitle.map { TitleRef(id: $0) } }, set: { openTitle = $0?.id })) { TitleSheet(id: $0.id) }
+        #if os(tvOS)
+        .onChange(of: openTitle) { _, now in UserDefaults.standard.set(now, forKey: Self.keptTitleKey(place)) }
+        .onAppear {
+            if openTitle == nil, let kept = UserDefaults.standard.string(forKey: Self.keptTitleKey(place)), !kept.isEmpty {
+                openTitle = kept
+            }
+        }
+        #endif
         #if os(iOS) || os(tvOS)
         .toolbar { filterMenu }
         #endif
@@ -2870,17 +2991,28 @@ struct LibraryGrid: View {
         .accessibilityLabel("Filter and Sort")
     }
 
-    /// Asks again for everything shown (a title was just marked watched), keeping the place in the list.
+    /// Asks again for everything shown (a title was just marked watched), keeping the place in the list. A page at a
+    /// time, as both libraries send at most 120 titles a page: asked for all of them at once, the list was cut to 120,
+    /// and the grid jumped up from where it had been scrolled to.
     private func reloadShown() async {
         guard let c = WatchSources.current(fleet), !items.isEmpty else { return }
         generation += 1
         let gen = generation
         defer { if gen == generation { loading = false } }
+        let want = max(60, items.count)
+        var fresh: [Title] = []
+        var total = count
         do {
-            let p = try await c.library(place: place, sort: sort, unwatched: unwatched, genre: genre, q: query, offset: 0, limit: max(60, items.count))
-            guard gen == generation else { return }
-            items = p.items
-            count = p.count
+            while fresh.count < want {
+                let p = try await c.library(place: place, sort: sort, unwatched: unwatched, genre: genre, q: query,
+                                            offset: fresh.count, limit: min(120, want - fresh.count))
+                guard gen == generation else { return }
+                fresh += p.items
+                total = p.count
+                if p.items.isEmpty || fresh.count >= p.count { break }
+            }
+            items = fresh
+            count = total
         } catch {
             // The list stays as it was; the next scroll or filter asks again.
         }

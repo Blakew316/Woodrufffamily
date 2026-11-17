@@ -674,7 +674,12 @@ struct NowPlayingSheet: View {
                 }
                 #endif
             }
-            .task(id: "\(tv?.id ?? "")-\(showScreen)") { await screenLoop(tv) }
+            // The TV's screen asked for only while it's being shown and can be. Once the TV leaves Woodruff, or another
+            // TV is picked here, it's the picture again: the screen stayed on (an old frame, or an error) with no way
+            // back to the picture but closing, and was asked for every second or so meanwhile.
+            .task(id: "\(tv?.id ?? "")-\(showScreen && showsScreen(tv))") { await screenLoop(tv) }
+            .onChange(of: tv?.id) { _, _ in if showScreen { showScreen = false } }
+            .onChange(of: showsScreen(tv)) { _, can in if !can && showScreen { showScreen = false } }
         }
         .presentationDragIndicator(.visible)
         #if os(macOS)
@@ -701,8 +706,11 @@ struct NowPlayingSheet: View {
     }
     #endif
 
+    /// The TVs it can be moved to: the other paired ones that are on and take their link (as Play On… allows). One
+    /// that's off was listed: the film paused here and nothing played there (its hub gives a TV a moment to answer, and
+    /// one waking takes longer), and the remote went over to it.
     private func otherTVs(than tv: FleetTV) -> [FleetTV] {
-        fleet.tvs.filter { $0.id != tv.id && !$0.isUnpaired }
+        fleet.tvs.filter { $0.id != tv.id && !$0.isUnpaired && $0.online && $0.link != "refused" }
     }
 
     /// Whether what [tv] is playing can carry on in another room: one of the family's own titles, with another TV to
@@ -742,7 +750,6 @@ struct NowPlayingSheet: View {
         #endif
         let action = PlayAction(key: key, title: now.title, position: now.estimatedPosition(at: Date()), label: nil,
                                 duration: now.duration, resume: nil, latest: nil)
-        if !other.online { fleet.wake(other) }
         guard PlayRouter.start(action, fleet: fleet, on: other) else { return }
         if now.isPlaying, let c = fleet.client(for: tv) { Task { try? await c.key("playpause") } }
         // The sheet (when it follows the remote's TV) and the remote move with it.
@@ -859,7 +866,7 @@ struct NowPlayingSheet: View {
     }
 
     private func screenLoop(_ tv: FleetTV?) async {
-        guard showScreen, let tv else { return }
+        guard showScreen, showsScreen(tv), let tv else { return }
         // Another TV's screen never shows as this one's while its first grab comes.
         if screenOf != tv.id { screen = nil; screenNote = nil; screenOf = tv.id }
         while !Task.isCancelled {

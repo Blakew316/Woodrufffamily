@@ -17,23 +17,34 @@ struct TVMacRoot: View {
     @State private var searchAgain = 0
     /// Settings' open pages: closed whenever another part of the app is picked, so coming back starts at its list.
     /// Kept for the next launch, as the tab is: an update closes the app and opens it again.
-    @State private var settingsPath = TVMacRoot.keptSettingsPath()
+    @State private var settingsPath = TVMacRoot.keptPath(TVMacRoot.settingsPathKey)
+    /// Movies' and TV Shows' open pages (a row's See All), kept for the next launch the same way, with the title page
+    /// open on See All (`LibraryGrid.keptTitleKey`): after an update the app went back to the top of the library.
+    @State private var moviesPath = TVMacRoot.keptPath(TVMacRoot.watchPathKey("movies"))
+    @State private var showsPath = TVMacRoot.keptPath(TVMacRoot.watchPathKey("shows"))
 
     private static let searchTitleKey = "tv.searchTitle"
     private static let settingsPathKey = "tv.settingsPath"
+    private static func watchPathKey(_ library: String) -> String { "tv.watchPath.\(library)" }
 
-    private static func keptSettingsPath() -> NavigationPath {
-        guard let d = UserDefaults.standard.data(forKey: settingsPathKey),
+    private static func keptPath(_ key: String) -> NavigationPath {
+        guard let d = UserDefaults.standard.data(forKey: key),
               let r = try? JSONDecoder().decode(NavigationPath.CodableRepresentation.self, from: d) else { return NavigationPath() }
         return NavigationPath(r)
     }
 
-    private static func keep(_ path: NavigationPath) {
+    private static func keep(_ path: NavigationPath, as key: String) {
         guard !path.isEmpty, let r = path.codable, let d = try? JSONEncoder().encode(r) else {
-            UserDefaults.standard.removeObject(forKey: settingsPathKey)
+            UserDefaults.standard.removeObject(forKey: key)
             return
         }
-        UserDefaults.standard.set(d, forKey: settingsPathKey)
+        UserDefaults.standard.set(d, forKey: key)
+    }
+
+    /// A Watch tab's open pages kept. Back at the top of the library, the title page its See All had open goes too.
+    private static func keepWatch(_ path: NavigationPath, _ library: String) {
+        keep(path, as: watchPathKey(library))
+        if path.isEmpty { UserDefaults.standard.removeObject(forKey: LibraryGrid.keptTitleKey(library)) }
     }
 
     init() {
@@ -46,6 +57,10 @@ struct TVMacRoot: View {
         // Ultrawide mode is gone: its settings go with it, where an Apple TV had them.
         for key in ["watch.ultrawide", "watch.ultrawide.fill", "watch.ultrawide.squeeze"] where kept.object(forKey: key) != nil {
             kept.removeObject(forKey: key)
+        }
+        // A title page kept open on a See All that wasn't kept with it isn't opened over the next See All instead.
+        for library in ["movies", "shows"] where Self.keptPath(Self.watchPathKey(library)).isEmpty {
+            kept.removeObject(forKey: LibraryGrid.keptTitleKey(library))
         }
     }
 
@@ -75,8 +90,8 @@ struct TVMacRoot: View {
             }
             // Movies and TV Shows: a tab each, as the TV app's own sidebar has them, each with its own banner and rows
             // (they were one Watch tab, switched by a control over its banner).
-            Tab("Movies", systemImage: "film.fill", value: "movies") { watchPage("movies") }
-            Tab("TV Shows", systemImage: "tv.fill", value: "shows") { watchPage("shows") }
+            Tab("Movies", systemImage: "film.fill", value: "movies") { watchPage("movies", path: $moviesPath) }
+            Tab("TV Shows", systemImage: "tv.fill", value: "shows") { watchPage("shows", path: $showsPath) }
             // Set apart lower in the sidebar, as Apple TV keeps Library.
             TabSection("") {
                 Tab("Settings", systemImage: "gearshape.fill", value: "settings") {
@@ -91,7 +106,9 @@ struct TVMacRoot: View {
             if now == "movies" || now == "shows" { watchSection = now }
         }
         .onChange(of: searchTitle) { _, now in UserDefaults.standard.set(now, forKey: Self.searchTitleKey) }
-        .onChange(of: settingsPath) { _, path in Self.keep(path) }
+        .onChange(of: settingsPath) { _, path in Self.keep(path, as: Self.settingsPathKey) }
+        .onChange(of: moviesPath) { _, path in Self.keepWatch(path, "movies") }
+        .onChange(of: showsPath) { _, path in Self.keepWatch(path, "shows") }
         // A photo chosen on the Top Shelf (woodruff://home): the app opens on Home, whichever page it was left on.
         // (Nothing took the link, so it opened wherever that was.)
         .onOpenURL { url in
@@ -110,8 +127,8 @@ struct TVMacRoot: View {
     }
 
     /// Movies' or TV Shows' own page, behind the sidebar: its banner fills the screen to the top edge.
-    private func watchPage(_ library: String) -> some View {
-        NavigationStack {
+    private func watchPage(_ library: String, path: Binding<NavigationPath>) -> some View {
+        NavigationStack(path: path) {
             WatchView(library: library)
                 .toolbar(.hidden, for: .navigationBar)
                 .ignoresSafeArea(edges: .top)

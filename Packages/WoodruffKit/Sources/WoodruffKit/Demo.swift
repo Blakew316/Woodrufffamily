@@ -151,10 +151,13 @@ public enum Demo {
         t["runtime"] = show ? NSNull() : 113
         t["seasons"] = show ? [["id": "s1", "name": "Season 1"], ["id": "s2", "name": "Season 2"]] : []
         t["season"] = show ? 1 : 0
-        t["playName"] = show ? "The Volcano" : NSNull()
+        // As the TVs send them: the episode's code and name ("S2 E4 · The Volcano"), and Play's title the player's own.
+        let name = t["title"] as? String ?? ""
+        let playTitle = show ? "\(name) S02E04 The Volcano" : name
+        t["playName"] = show ? "S2 E4 · The Volcano" : NSNull()
         t["playMinutes"] = show ? 24 : 113
-        t["play"] = ["key": "drive:\(id)-e4", "title": "S2 E4", "position": 390_000, "label": show ? "Resume S2 E4" : "Resume", "duration": 1_440_000, "resume": true]
-        t["restart"] = ["key": "drive:\(id)-e4", "title": "S2 E4", "position": 0, "label": show ? "Play from the Start" : "Start Over", "duration": 1_440_000]
+        t["play"] = ["key": "drive:\(id)-e4", "title": playTitle, "position": 390_000, "label": show ? "Resume S2 E4" : "Resume", "duration": 1_440_000, "resume": true]
+        t["restart"] = ["key": "drive:\(id)-e4", "title": playTitle, "position": 0, "label": show ? "Play from the Start" : "Start Over", "duration": 1_440_000]
         t["watchKey"] = "drive:\(id)"
         return t
     }

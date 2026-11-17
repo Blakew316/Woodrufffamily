@@ -752,7 +752,10 @@ struct FirstFocusRow<Content: View>: View {
     var spacing: CGFloat
     var alignment: VerticalAlignment = .center
     @ViewBuilder var content: Content
-    @FocusState private var focus: Int?
+    /// The item the remote is on, by what it is, not where it is: when the row changes under the remote (Continue
+    /// Watching read again with another device's play at its front, Home's tiles arriving), it stays on the same title.
+    /// By position it stayed in the same slot, on whatever had moved into it, and a click opened that.
+    @FocusState private var focus: Subview.ID?
     /// The item the remote was last on in this row, by what it is rather than where it was: found again if the row
     /// changes around it, and a row of other things (new search results) starts at its first.
     @State private var last: Subview.ID?
@@ -761,14 +764,14 @@ struct FirstFocusRow<Content: View>: View {
         Group(subviews: content) { subs in
             let ids = subs.map(\.id)
             LazyHStack(alignment: alignment, spacing: spacing) {
-                ForEach(Array(subs.enumerated()), id: \.offset) { i, sub in
-                    sub.focused($focus, equals: i)
+                ForEach(subs) { sub in
+                    sub.focused($focus, equals: sub.id)
                 }
             }
             .focusSection()
-            .defaultFocus($focus, ids.firstIndex(where: { $0 == last }) ?? 0, priority: .userInitiated)
+            .defaultFocus($focus, ids.contains(where: { $0 == last }) ? last : ids.first, priority: .userInitiated)
             .onChange(of: focus) { _, now in
-                if let now, let id = ids[safe: now], id != last { last = id }
+                if let now, now != last { last = now }
             }
         }
     }
