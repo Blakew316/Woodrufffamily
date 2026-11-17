@@ -190,9 +190,6 @@ enum GoogleDrive {
     nonisolated static func cachedToken() -> String? { memo.get(minLife: 60) }
     /// The kept token if it lasts at least [minLife] seconds more.
     nonisolated static func cachedToken(minLife: Double) -> String? { memo.get(minLife: minLife) }
-    /// The kept token and when it runs out (seconds since 1970), if it lasts at least [minLife] seconds more: a film
-    /// given it renews it before then.
-    nonisolated static func cachedTokenUntil(minLife: Double) -> (token: String, expires: Double)? { memo.lasting(minLife: minLife) }
 
     nonisolated private static let memo = DriveTokenMemo()
 

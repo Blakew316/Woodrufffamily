@@ -90,27 +90,13 @@ final class DriveStream: NSObject {
         }
     }
 
-    /// Not used for playing any more: the player fetching from Drive's own address asks Google for everything from
-    /// where it is to the end of the film each time it starts, seeks or reconnects, which the app can't change, and
-    /// the day it was used Google refused the big films for the rest of the day
-    /// (downloadQuotaExceeded). The asset above asks for a piece at a time instead.
-    ///
-    /// Drive's own address with the sign-in in the request's header, for the player to fetch and buffer itself. Nil
-    /// without a kept token lasting at least [minLife] seconds. [expires] is when the sign-in it was given runs out
-    /// (seconds since 1970): the player's requests are refused after that.
-    nonisolated static func directAsset(fileID: String, minLife: Double = 900) -> (asset: AVURLAsset, expires: Double)? {
-        guard let kept = GoogleDrive.cachedTokenUntil(minLife: minLife) else { return nil }
-        let asset = AVURLAsset(url: GoogleDrive.mediaURL(fileID),
-                               options: ["AVURLAssetHTTPHeaderFieldsKey": ["Authorization": "Bearer \(kept.token)"]])
-        return (asset, kept.expires)
-    }
-
     /// Why the last part couldn't be fetched, in the last few seconds: Google's reason or the connection's (the
     /// player passes on only a number, "OSStatus -1001").
     var recentFailure: Error? { loader.failure.recent(within: 20) }
 
-    /// Gets a token that will last the film's start and fetches the file's first part (and its index when that's
-    /// further on), kept for a while for the player. Asked again for the same file, it does nothing.
+    /// Gets a token that will last the film's start and fetches the file's first part, kept for a while for the
+    /// player. Asked again for the same file, it does nothing. (Its index too, when that was further on, until a page
+    /// opened without Play being pressed cost up to 9 MB: nothing more than the start is fetched now.)
     static func prefetch(fileID: String) {
         Task {
             // One that lasts: the film's first minutes then never wait for a new sign-in.
