@@ -47,13 +47,38 @@ final class DecoWifi {
     /// Signed in with a password the Deco hasn't turned down here (`refusedPasswords`).
     var connected: Bool {
         guard let p = Keychain.get("deco.password") else { return false }
-        return !refusedPasswords.contains(p)
+        return !refusedPasswords.contains(Self.mark(p))
     }
-    /// Passwords the Deco turned down on this device, kept in memory only. Not tried again (that would lock the owner
-    /// out), and not removed either: the password travels to every device, so removing it here signed them all out,
-    /// even the one where the new password had just been typed (this device may only hold the old one, the newer one
-    /// not here yet). A newer one arriving from another device is used as it comes.
-    private var refusedPasswords: Set<String> = []
+    /// Passwords the Deco turned down on this device, as salted hashes (never the password), kept on this device
+    /// across launches: in memory only, every release (which opens the app again everywhere) tried the old password
+    /// again on every device. Not tried again (that would lock the owner out), and not removed either: the password
+    /// travels to every device, so removing it here signed them all out, even the one where the new password had just
+    /// been typed (this device may only hold the old one, the newer one not here yet). A newer one arriving from
+    /// another device is used as it comes.
+    private var refusedPasswords: Set<String> = Set(UserDefaults.standard.stringArray(forKey: DecoWifi.refusedKey) ?? []) {
+        didSet { UserDefaults.standard.set(Array(refusedPasswords), forKey: Self.refusedKey) }
+    }
+    private static let refusedKey = "deco.refused"
+    static let passwordChanged = "The Deco password changed. Sign in again."
+
+    /// The password here is one the Deco turned down (said on the Wi‑Fi page after the app opens again, too).
+    var passwordRefused: Bool {
+        guard let p = Keychain.get("deco.password") else { return false }
+        return refusedPasswords.contains(Self.mark(p))
+    }
+
+    /// A password as `refusedPasswords` keeps it: hashed with this device's own random salt.
+    private static func mark(_ password: String) -> String {
+        SHA256.hash(data: Data((salt + password).utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static let salt: String = {
+        let d = UserDefaults.standard
+        if let s = d.string(forKey: "deco.refusedSalt"), !s.isEmpty { return s }
+        let s = UUID().uuidString
+        d.set(s, forKey: "deco.refusedSalt")
+        return s
+    }()
     var host: String { Keychain.get("deco.host") ?? Self.guessHost() ?? "192.168.68.1" }
     var internetUp: Bool? { nodes.first(where: \.main)?.internet }
 
@@ -103,7 +128,7 @@ final class DecoWifi {
         busy = true; error = nil
         defer { busy = false }
         // Typed in by hand: tried, even if the Deco turned it down before.
-        refusedPasswords.remove(password)
+        refusedPasswords.remove(Self.mark(password))
         Keychain.set(h.isEmpty ? nil : h, for: "deco.host")
         Keychain.set(password, for: "deco.password")
         stok = nil
@@ -112,7 +137,7 @@ final class DecoWifi {
         LocalTrust.forget()
         await refresh(evenAway: true)
         if nodes.isEmpty {
-            if error == "The Deco password changed. Sign in again." { error = "The Deco didn’t accept that password." }
+            if error == Self.passwordChanged { error = "The Deco didn’t accept that password." }
             Keychain.set(nil, for: "deco.password")
             if error == nil { error = "The Deco didn’t answer. Check you’re on the home Wi‑Fi." }
         } else {
@@ -139,6 +164,8 @@ final class DecoWifi {
         guard evenAway || Fleet.shared.atHome else {
             // Refresh used to do nothing here without a word, the page showing the last look as if it were now.
             if !nodes.isEmpty { error = "Away from the home Wi‑Fi: this is how the Deco was when last seen." }
+            // Away, as at home: the last "Internet Online" isn't shown for good (it was, while everyone was out).
+            forgetInternetIfOld()
             return
         }
         if let running = refreshing { await running.value; return }
@@ -211,7 +238,7 @@ final class DecoWifi {
             // the Keychain, turned down here only (`refusedPasswords`).
             loop?.cancel(); loop = nil
             stok = nil; nodes = []; clients = []
-            self.error = "The Deco password changed. Sign in again."
+            self.error = Self.passwordChanged
         } catch {
             stok = nil
             if let main = nodes.first(where: \.main), restarts[main.id] != nil {
@@ -229,15 +256,18 @@ final class DecoWifi {
                 // with the way out (it showed only as "cancelled").
                 self.error = LocalTrust.shared.isRefused(host) ? "The Deco’s certificate changed. Disconnect and connect again."
                     : error.localizedDescription
-                // Nothing read for a few minutes: what the main Deco last said about the internet no longer holds, and
-                // isn't shown (Home went on showing the last "Internet Online" for good).
-                if let u = updated, Date().timeIntervalSince(u) > 300, nodes.contains(where: { $0.internet != nil }) {
-                    var unknown = nodes
-                    for i in unknown.indices { unknown[i].internet = nil }
-                    nodes = unknown
-                }
+                forgetInternetIfOld()
             }
         }
+    }
+
+    /// Nothing read for a few minutes: what the main Deco last said about the internet no longer holds, and isn't
+    /// shown (Home went on showing the last "Internet Online" for good).
+    private func forgetInternetIfOld() {
+        guard let u = updated, Date().timeIntervalSince(u) > 300, nodes.contains(where: { $0.internet != nil }) else { return }
+        var unknown = nodes
+        for i in unknown.indices { unknown[i].internet = nil }
+        nodes = unknown
     }
 
     /// A restarting Deco shows offline until it has been seen down and come back (or five minutes pass). The
@@ -345,7 +375,7 @@ final class DecoWifi {
         let data = try decrypt(r)
         let code = (data["error_code"] as? NSNumber)?.intValue ?? -1
         if code == -5002 {
-            refusedPasswords.insert(password)
+            refusedPasswords.insert(Self.mark(password))
             throw WrongPassword.refused
         }
         guard code == 0, let t = (data["result"] as? [String: Any])?["stok"] as? String else {
@@ -613,7 +643,9 @@ struct WifiView: View {
                         HStack { Text("Connect to Deco"); if deco.busy { Spacer(); ProgressView() } }
                     }
                     .disabled(deco.busy || password.isEmpty)
-                    if let e = deco.error { Text(e).foregroundStyle(Palette.attention) }
+                    if let e = deco.error ?? (deco.passwordRefused ? DecoWifi.passwordChanged : nil) {
+                        Text(e).foregroundStyle(Palette.attention)
+                    }
                 } header: { Text("TP-Link Deco") } footer: {
                     // iPhone and iPad: one plain sentence (the rest was what could go wrong, which the app says if it does).
                     #if os(iOS)

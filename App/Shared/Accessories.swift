@@ -330,6 +330,10 @@ struct DeviceDetailView: View {
                     sliding = editing
                     if !editing { store.send(d, .position(Int(position))) }
                 }
+                // The arrow keys and VoiceOver move it without a drag: those reach the blinds too.
+                .onChange(of: position) { _, v in
+                    if !sliding && Int(v) != ((store.device(d.id) ?? d).position ?? 0) { store.send(d, .position(Int(v))) }
+                }
                 Text("\(Int(position))% open").font(.subheadline).foregroundStyle(.secondary)
                 HStack(spacing: 12) {
                     Button("Close") { position = 0; store.send(d, .position(0)) }.buttonStyle(.glass)
@@ -441,6 +445,12 @@ struct FanControls: View {
                     Slider(value: $speed, in: 0...100, step: 1) { e in
                         editing = e
                         if !e { AccessoryStore.shared.send(device, .speed(Int(speed))) }
+                    }
+                    // The arrow keys and VoiceOver move it without a drag: those reach the fan too.
+                    .onChange(of: speed) { _, v in
+                        if !editing && Int(v) != ((AccessoryStore.shared.device(device.id) ?? device).speed ?? 0) {
+                            AccessoryStore.shared.send(device, .speed(Int(v)))
+                        }
                     }
                     Text(speed == 0 ? "Off" : "Speed \(Int(speed))%").font(.subheadline).foregroundStyle(.secondary).monospacedDigit()
                 }
