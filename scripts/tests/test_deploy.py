@@ -327,6 +327,7 @@ class SigningRetries(DeployHarness):
         self.tool("xcrun", XCRUN)
         self.tool("xcodegen", LOG)
         self.tool("codesign", LOG)
+        self.tool("sleep", LOG)   # the pause before a build is tried once more: said, not waited for
         webrtc = os.path.join(self.repo, "scripts", "fetch_webrtc.sh")
         with open(webrtc, "w") as handle:
             handle.write('#!/bin/sh\necho "WebRTC already here"\n')
@@ -483,34 +484,52 @@ class SigningRetries(DeployHarness):
         self.assertEqual(self.xcodebuilds(), [("build", None, None, None), ("build", APP, WIDGETS_PUSH, ""),
                                               ("build", APP_PUSH, "", "")])
 
-    def test_iphone_never_without_the_widgets_push_or_an_app_group_for_another_failure(self):
-        # One build fails as Apple's servers can make it fail, and the log names push and the app group only among the
-        # entitlements it prints: nothing is built without either (one passing glitch dropped the widgets' push from a
-        # shipped build: it was built again without it, which worked). Xcode's signing failed, so the Mac's own
-        # profiles are tried next (there are none here), and the updater tries again later.
+    def sleeps(self):
+        return [line for line in self.calls() if line.startswith("sleep ")]
+
+    def test_iphone_after_one_glitch_is_built_again_with_everything(self):
+        # A build fails as Apple's servers can make it fail, naming no entitlement (the log names push and the app group
+        # only among the entitlements it prints): the same build once more, half a minute on, which works, and ships
+        # with nothing left out. (Built again without the widgets' push, it shipped without it; going to the Mac's own
+        # profiles instead would leave out the camera add-on, the alerts' pictures.)
         self.flaky(1)
+        out = self.iphone()
+        self.assertEqual(self.xcodebuilds(), [("build", None, None, None)] * 2)
+        self.assertEqual(self.sleeps(), ["sleep [30]"])
+        self.assertIn("the iPhone build failed with nothing refused; building it the same way again in 30 seconds", out)
+        self.assertNotIn("without the", out)
+        self.assertNotIn("this Mac's own certificate and profiles", out)
+        self.assertEqual(len(self.iphone_installs()), 1)
+
+    def test_iphone_after_two_glitches_goes_to_the_macs_own_profiles(self):
+        # Built once more, and that fails the same way: nothing is built without anything Apple didn't refuse, and the
+        # Mac's own profiles are tried next (there are none here); the updater tries again later.
+        self.flaky(2)
         out = self.failed("iphone", "--no-launch")
-        self.assertEqual(self.xcodebuilds(), [("build", None, None, None)])
-        self.assertNotIn("without the widgets' push", out)
+        self.assertEqual(self.xcodebuilds(), [("build", None, None, None)] * 2)
+        self.assertEqual(self.sleeps(), ["sleep [30]"])
+        self.assertNotIn("without the", out)
         self.assertIn("signing it with this Mac's own certificate and profiles instead", out)
         self.assertEqual([r[:2] for r in self.rows(self.results)], [["iphone-build", "failed"]])
         self.assertEqual(self.iphone_installs(), [])
 
     def test_iphone_not_without_the_widgets_push_after_a_glitch_once_the_add_ons_group_was_refused(self):
-        # Apple refused the camera add-on's group; the build without it then failed as Apple's servers can make it
-        # fail. Building without the widgets' push as well (both) would only drop what Apple never refused.
+        # Apple refused the camera add-on's group (so the first build isn't tried as it was again); the build without
+        # it then failed as Apple's servers can make it fail. Building without the widgets' push as well (both) would
+        # only drop what Apple never refused.
         self.refuse("notify-group")
         self.flaky(2)   # the first build and the one after it
         self.failed("iphone", "--no-launch")
         self.assertEqual(self.xcodebuilds(), [("build", None, None, None), ("build", APP, WIDGETS_PUSH, "")])
+        self.assertEqual(self.sleeps(), [])
         self.assertEqual([r[:2] for r in self.rows(self.results)], [["iphone-build", "failed"]])
 
     def test_iphone_compile_error_isnt_a_refusal(self):
         # It names timeSensitive, but it's no signing error: not said to be Apple's refusal, and nothing is built
-        # without an entitlement for it.
+        # without an entitlement for it (it's built as it was once more, as a passing glitch at Apple would be).
         self.refuse("compile-error")
         out = self.failed("iphone", "--no-launch")
-        self.assertEqual(self.xcodebuilds(), [("build", None, None, None)])
+        self.assertEqual(self.xcodebuilds(), [("build", None, None, None)] * 2)
         self.assertNotIn("Apple refused", out)
         self.assertNotIn("Apple refused", self.rows(self.results)[0][3])
 

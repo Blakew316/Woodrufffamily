@@ -91,6 +91,7 @@ HELPER_INSTALLED="/Applications/$HELPER_NAME.app"
 ICLOUD="$HOME/Library/Mobile Documents/com~apple~CloudDocs"
 SHARE_DIR="$ICLOUD/Woodruff Family builds"
 SHARE_WAIT=1200   # seconds mac-shared waits for the zip to arrive (--wait)
+GLITCH_PAUSE=30   # seconds before an iPhone build that failed with nothing refused by Apple is built once more
 QUIT_NOTIFICATION="com.woodruff.family.mac.quit-for-update"   # the Mac app quits itself when it's posted for its user
 
 DETACH=0          # --branch: check out origin/$BRANCH detached instead of pulling claude/native-apps
@@ -258,6 +259,11 @@ app_group_refused() {  # $1 = log
 # Apple refused push.
 push_refused() {  # $1 = log
   signing_error "$1" 'aps-environment|push notifications'
+}
+
+# Apple refused something the build asked it to sign: Time Sensitive, an app group, the widgets' push or push.
+refused_by_apple() {  # $1 = log
+  time_sensitive_refused "$1" || app_group_refused "$1" || widgets_push_refused "$1" || push_refused "$1"
 }
 
 asc_key_args() {  # adds the API key to "sign" when there is one (see ASC_DIR)
@@ -1355,6 +1361,20 @@ deploy_iphone() {
     ${VERSION_SETTINGS[@]+"${VERSION_SETTINGS[@]}"} build </dev/null >"$log" 2>&1
   status=$?
   show_build "$log"
+  # It failed, and Apple refused nothing (out of reach for a moment, say): the same build once more, half a minute on,
+  # before anything is left out of it, and before it's signed with this Mac's own profiles (that copy goes without the
+  # camera add-on, the alerts' pictures). When that fails too, it goes on as below.
+  if [ "$XCODE_SIGNING" -eq 1 ] && ! build_succeeded "$status" "$log" "$product" && ! refused_by_apple "$log"; then
+    warn "the iPhone build failed with nothing refused; building it the same way again in $GLITCH_PAUSE seconds"
+    sleep "$GLITCH_PAUSE"
+    log="$LOGDIR/iphone-build-again.log"
+    xcodebuild -project WoodruffFamily.xcodeproj -scheme WoodruffFamily -destination 'generic/platform=iOS' \
+      -configuration Release -derivedDataPath build DEVELOPMENT_TEAM="$TEAM" \
+      WOODRUFF_BUNDLE_ID="$IPHONE_BUNDLE_ID" "${sign[@]}" \
+      ${VERSION_SETTINGS[@]+"${VERSION_SETTINGS[@]}"} build </dev/null >"$log" 2>&1
+    status=$?
+    show_build "$log"
+  fi
   # Xcode couldn't sign with everything: drop only what Apple refused, so the iPhones still update. First the widgets'
   # push alone (their App ID may lack Push Notifications; the alerts and the app still reload them), then the camera
   # add-on's app group alone (its App ID may lack the group; it then shows the picture the Mac puts in the push), then
