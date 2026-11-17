@@ -144,6 +144,11 @@ extension DriveStream: FilmBytes {
         let l = loader
         streamQueue.async { l.forgetReads() }
     }
+
+    func done(lane: Int) {
+        let l = loader
+        streamQueue.async { l.done(lane: lane) }
+    }
 }
 
 /// Why a stream's last part couldn't be fetched, and when: set on the stream queue, read from the main thread.
@@ -596,7 +601,8 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
     private var byTask: [Int: Piece] = [:]
     private var wants: [Want] = []
     /// The app's own player's reads still being gathered, and where each of its readers has got to (its picture 0,
-    /// its sound 1, its subtitles 2): places the film is read from, like the player's requests.
+    /// its sound 1, its subtitles 2): places the film is read from, like the player's requests. Not its chapters
+    /// (`FilmLane.chapters`), read once.
     private var reads: [Read] = []
     private var lanes: [Int: Int64] = [:]
     /// The app's own player has the file's index: Apple's reader isn't answered any more (`dropPlayerRequests`).
@@ -761,14 +767,24 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         let read = Read(lane: lane, at: offset, end: offset + Int64(max(0, count)), then: then)
         read.data.reserveCapacity(max(0, count))
         reads.append(read)
-        lanes[lane] = offset
+        if lane != FilmLane.chapters { lanes[lane] = offset }
         pump(read)
     }
 
     /// The app's own player wants nothing it asked for before (it was moved to another place, or closed). What's
-    /// on its way from Google carries on and is kept, as for the player's dropped requests.
+    /// on its way from Google carries on and is kept, as for the player's dropped requests. Where its readers had got
+    /// to is no place the film is read from any more: each says where it reads next. (Kept as places, the old ones
+    /// kept what was around them for the rest of the film, and what the picture had just left went first.)
     func forgetReads() {
         reads = []
+        lanes = [:]
+    }
+
+    /// The app's own player has stopped reading with [lane] (its subtitles turned off, say): what that reader asked
+    /// for and hasn't had is dropped, and where it had got to is no longer a place the film is read from.
+    func done(lane: Int) {
+        reads.removeAll { $0.lane == lane }
+        lanes[lane] = nil
     }
 
     /// Apple's reader has done what it was for (it read the file's index, which the app's own player now keeps):
@@ -797,9 +813,13 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
     }
 
     /// Gathers [read] as far as it can be: from the pieces that are held, else it waits for the one on its way,
-    /// else Google is asked for the piece it needs next.
+    /// else Google is asked for the piece it needs next. The chapters, read once, are asked for no further than the
+    /// read goes, and nothing is fetched after them: a few hundred bytes of names cost a 4 MB piece and an 8 MB one
+    /// ahead of it, every time a film was opened part-way, and that again for each chapter in a film whose names are
+    /// spread through it.
     private func pump(_ read: Read) {
         guard reads.contains(where: { $0 === read }) else { return }
+        let once = read.lane == FilmLane.chapters
         while read.at < read.end {
             // Past the end of the file: what there is.
             if let size = total, read.at >= size { break }
@@ -808,9 +828,9 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
                     coming.used = Date()
                     return
                 }
-                if !ask(from: read.at, upTo: nil, sizeOnly: false, most: mostStep(lane: read.lane, at: read.at)) {
+                if !ask(from: read.at, upTo: once ? read.end : nil, sizeOnly: false, most: mostStep(lane: read.lane, at: read.at)) {
                     fail(read, URLError(.resourceUnavailable))
-                } else if let asked = piece(bringing: read.at) {
+                } else if !once, let asked = piece(bringing: read.at) {
                     // And the piece after it, at the same moment: a film starts with two pieces on their way, not
                     // with the second asked for only once the first has come.
                     ahead(reading: asked, lane: read.lane)
@@ -821,9 +841,11 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
             let lo = piece.data.startIndex + Int(read.at - piece.offset), hi = piece.data.startIndex + Int(upTo - piece.offset)
             read.data.append(piece.data[lo..<hi])
             read.at = upTo
-            lanes[read.lane] = upTo
             piece.used = Date()
-            ahead(reading: piece, lane: read.lane)
+            if !once {
+                lanes[read.lane] = upTo
+                ahead(reading: piece, lane: read.lane)
+            }
         }
         reads.removeAll { $0 === read }
         notes.readerGot(Int64(read.data.count))
@@ -833,8 +855,11 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
     /// The app's own player reading [piece]: the piece after it is asked for at once, so the film never waits for
     /// Google to start sending between pieces. (From a film's first piece on: it reads only where it plays, where
     /// Apple's player looks at many places as it opens a film.) Sound read near the picture leaves that to the
-    /// picture's reader, whose pieces hold both.
+    /// picture's reader, whose pieces hold both. Not for the subtitles or the chapters: read a little at a time, well
+    /// before they're shown, they wait for a piece as well as anything (subtitles stored apart from the picture
+    /// fetched 8 MB ahead of them each time, where a few kilobytes of them were read).
     private func ahead(reading piece: Piece, lane: Int) {
+        guard lane == FilmLane.picture || lane == FilmLane.sound else { return }
         let next = piece.limit
         guard next < (total ?? .max) else { return }
         if lane != 0, let picture = lanes[0], abs(picture - next) < Loader.nearPicture { return }

@@ -108,6 +108,42 @@ final class FilmRunsTests: XCTestCase {
         XCTAssertEqual(FilmText.subtitle(Data([0x00, 0x05] + Array("  Hi\n".utf8))), "Hi")
     }
 
+    /// A decoder that let go of what it held at each return from the Home screen, minutes apart: never more than one
+    /// in a row, however many times (the sixth stopped the film when they were counted over all of it).
+    func testReturnsFromTheHomeScreenNeverAddUp() {
+        var mends = FilmMends()
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        for n in 0..<12 {
+            XCTAssertEqual(mends.note(at: start.addingTimeInterval(Double(n) * 300)), 1, "return \(n + 1)")
+        }
+    }
+
+    /// A decoder that keeps giving up, every few seconds: each one adds to the run, which the player stops at.
+    func testADecoderThatKeepsGivingUpAddsUp() {
+        var mends = FilmMends()
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        let counts = (0..<6).map { mends.note(at: start.addingTimeInterval(Double($0) * 3)) }
+        XCTAssertEqual(counts, [1, 2, 3, 4, 5, 6])
+        // A minute without one, and the count starts again.
+        XCTAssertEqual(mends.note(at: start.addingTimeInterval(15 + FilmMends.within + 1)), 1)
+        XCTAssertEqual(mends.note(at: start.addingTimeInterval(15 + FilmMends.within + 5)), 2)
+        // A minute exactly is still the same run.
+        XCTAssertEqual(mends.note(at: start.addingTimeInterval(15 + 2 * FilmMends.within + 5)), 3)
+    }
+
+    /// The sound that takes over from one the app's decoder made nothing of: the same language first, then the
+    /// others, each in the film's own order.
+    func testTheSoundThatTakesOverIsInTheSameLanguageFirst() {
+        let languages: [String?] = ["eng", "spa", "eng", nil, "fra"]
+        XCTAssertEqual(FilmSounds.order(languages, like: "eng"), [0, 2, 1, 3, 4])
+        XCTAssertEqual(FilmSounds.order(languages, like: "spa"), [1, 0, 2, 3, 4])
+        XCTAssertEqual(FilmSounds.order(languages, like: "FRA"), [4, 0, 1, 2, 3])
+        // None in its language, or it had none: the film's own order, those without a language first for the latter.
+        XCTAssertEqual(FilmSounds.order(languages, like: "deu"), [0, 1, 2, 3, 4])
+        XCTAssertEqual(FilmSounds.order(languages, like: nil), [3, 0, 1, 2, 4])
+        XCTAssertEqual(FilmSounds.order([], like: "eng"), [])
+    }
+
     func testAFilmsTimeAsItsPlayerShowsIt() {
         XCTAssertEqual(FilmText.clock(7, hours: false), "0:07")
         XCTAssertEqual(FilmText.clock(123.9, hours: false), "2:03")
