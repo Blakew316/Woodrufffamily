@@ -271,6 +271,7 @@ final class DriveLibrary: WatchSource {
             }
             saved.movies = movies
             saved.shows = shows
+            pruneFolders()
             saved.updated = Date().timeIntervalSince1970 * 1000
             error = nil
             unresolved = []
@@ -414,6 +415,20 @@ final class DriveLibrary: WatchSource {
         // A film kept loose in Movies is its own entry, named as its file is.
         for e in saved.movies where e.file == e.id && out[e.id] == nil && ids.contains(e.id) { out[e.id] = (e.name, "") }
         return out
+    }
+
+    /// Each folder's listing kept only while it's one the library still reads: a film's folder, a collection, a show
+    /// or one of its seasons. Every folder ever listed was kept for good, in the library written every minute while a
+    /// film plays and waited for as the app leaves.
+    private func pruneFolders() {
+        var keep = Set(saved.movies.map(\.id))
+        for s in saved.shows {
+            keep.insert(s.id)
+            for f in saved.folders[s.id] ?? [] where f.isFolder { keep.insert(f.id) }
+        }
+        if saved.folders.keys.contains(where: { !keep.contains($0) }) {
+            saved.folders = saved.folders.filter { keep.contains($0.key) }
+        }
     }
 
     private func entry(_ id: String) -> Entry? { saved.movies.first(where: { $0.id == id }) ?? saved.shows.first(where: { $0.id == id }) }
