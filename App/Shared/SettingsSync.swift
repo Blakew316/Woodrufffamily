@@ -173,6 +173,8 @@ final class SettingsSync {
     @ObservationIgnored private var parsed: [String: (Data, String)] = [:]
     @ObservationIgnored private var pushSoon: Task<Void, Never>?
     @ObservationIgnored private var folders: [String: String] = [:]
+    /// Rounds in a row each TV answered that its hidden folder can't be made or read there (`folder`).
+    @ObservationIgnored private var hiddenRefused: [String: Int] = [:]
     /// Rounds in a row each TV couldn't be asked, and rounds its copy was listed but wouldn't come.
     @ObservationIgnored private var misses: [String: Int] = [:]
     @ObservationIgnored private var stuck: [String: Int] = [:]
@@ -1307,18 +1309,65 @@ final class SettingsSync {
         }
     }
 
-    /// Where the copy lives on a TV: a hidden folder at the top of its built-in storage.
+    /// Where the copy lives on a TV: a hidden folder at the top of its built-in storage. "Woodruff Settings" beside it
+    /// only on a TV that has said, three rounds in a row, that the hidden one can't be made or read there. A TV that
+    /// doesn't answer just now (one still waking up) is asked again next round: taken at a moment's silence, the other
+    /// folder stayed this device's for as long as the app ran, and its copy no longer met the other devices' there.
     private func folder(_ c: TVClient, wait: TimeInterval) async -> String? {
-        if let f = folders[c.hub.id] { return f }
+        let id = c.hub.id
+        if let f = folders[id] { return f }
         // Built-in storage, never a USB drive that might be unplugged.
         guard let roots = try? await c.t.get("/api/roots", as: [StorageRoot].self, timeout: wait),
               let root = (roots.first(where: { $0.removable != true }) ?? roots.first)?.path else { return nil }
-        for name in [".woodruff", "Woodruff Settings"] {
-            let f = root.hasSuffix("/") ? root + name : root + "/" + name
-            if (try? await c.t.get("/api/list", ["path": f], as: FolderListing.self, timeout: wait)) == nil { try? await c.mkdir(in: root, name: name) }
-            if (try? await c.t.get("/api/list", ["path": f], as: FolderListing.self, timeout: wait)) != nil { folders[c.hub.id] = f; return f }
+        let hidden = Self.inside(root, ".woodruff")
+        // Nearly always there already.
+        switch await Self.listing(c, hidden, wait) {
+        case .yes: hiddenRefused[id] = nil; folders[id] = hidden; return hidden
+        case .silent: return nil
+        case .no: break
         }
-        return nil
+        // Not there, or it can't be read: the storage itself says which (and that the TV is answering). Made if it
+        // isn't there (one that's there is never made again: the TV would make another beside it).
+        guard let top = try? await c.t.get("/api/list", ["path": root], as: FolderListing.self, timeout: wait) else { return nil }
+        if !top.files.contains(where: { $0.name == ".woodruff" }) {
+            do { try await c.mkdir(in: root, name: ".woodruff") } catch { if !Self.saidNo(error) { return nil } }
+        }
+        switch await Self.listing(c, hidden, wait) {
+        case .yes: hiddenRefused[id] = nil; folders[id] = hidden; return hidden
+        case .silent: return nil
+        case .no: break
+        }
+        let refusals = (hiddenRefused[id] ?? 0) + 1
+        hiddenRefused[id] = refusals
+        guard refusals >= 3 else { return nil }
+        let other = Self.inside(root, "Woodruff Settings")
+        if await Self.listing(c, other, wait) != .yes {
+            if !top.files.contains(where: { $0.name == "Woodruff Settings" }) { try? await c.mkdir(in: root, name: "Woodruff Settings") }
+            guard await Self.listing(c, other, wait) == .yes else { return nil }
+        }
+        folders[id] = other
+        return other
+    }
+
+    private static func inside(_ root: String, _ name: String) -> String { root.hasSuffix("/") ? root + name : root + "/" + name }
+
+    /// Whether a TV lists a folder: it does, it answered that it can't (not there, or not to be read), or it didn't answer.
+    private enum Listed { case yes, no, silent }
+
+    private static func listing(_ c: TVClient, _ f: String, _ wait: TimeInterval) async -> Listed {
+        do {
+            _ = try await c.t.get("/api/list", ["path": f], as: FolderListing.self, timeout: wait)
+            return .yes
+        } catch {
+            return saidNo(error) ? .no : .silent
+        }
+    }
+
+    /// Whether [error] is the TV's own answer that it can't, not silence: no answer, none in time, too busy, a gateway
+    /// on the way, or this device's key turned down say nothing about a folder.
+    private static func saidNo(_ error: Error) -> Bool {
+        guard let s = (error as? TVError)?.status else { return false }
+        return ![401, 403, 408, 429].contains(s) && s < 502
     }
 
     // MARK: 2. Straight across the Wi‑Fi
