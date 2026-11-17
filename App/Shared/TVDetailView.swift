@@ -654,10 +654,8 @@ struct AndroidRemoteSection: View {
             let known = fleet.androidAddress(for: tv)
             let host = known ?? typedHost.trimmingCharacters(in: .whitespacesAndNewlines)
             Section {
-                if remote.isPaired(host: host) {
-                    LabeledContent("Remote for Every App", value: "On")
-                    Button("Forget", role: .destructive) { remote.forget(host: host) }
-                } else if askingCode {
+                // The code first: pairing again (below) asks for it while the old pairing is still saved.
+                if askingCode {
                     TextField("Enter the code on the TV", text: $code)
                         .autocorrectionDisabled()
                         #if os(iOS) || os(tvOS)
@@ -667,6 +665,17 @@ struct AndroidRemoteSection: View {
                     Button(busy ? "Checking…" : "Done") { finish(host) }
                         .disabled(busy || code.filter(\.isHexDigit).count != 6)
                     Button("Cancel") { cancel(host) }
+                } else if let refused = remote.refusal(host: host) {
+                    // Saved, but the TV turned it down when last used: Pair Again, not On.
+                    LabeledContent("Remote for Every App") {
+                        Button(busy ? "Pairing…" : "Pair Again") { start(host) }.disabled(busy)
+                    }
+                    Text(refused == .identityChanged ? "It was reset, or another TV has its address." : "\(tv.name) turned the remote down.")
+                        .font(.footnote).foregroundStyle(Palette.attention)
+                    Button("Forget", role: .destructive) { remote.forget(host: host) }
+                } else if remote.isPaired(host: host) {
+                    LabeledContent("Remote for Every App", value: "On")
+                    Button("Forget", role: .destructive) { remote.forget(host: host) }
                 } else {
                     if known == nil {
                         TextField("TV’s address, e.g. 192.168.1.40", text: $typedHost).autocorrectionDisabled()
@@ -678,9 +687,13 @@ struct AndroidRemoteSection: View {
             } footer: {
                 Text("Lets the remote work in every app and turn \(tv.name) on and off.")
             }
-            // A TV at a new address keeps its pairing: it's looked for there before Pair is the only way.
+            // A TV at a new address keeps its pairing: it's looked for there before Pair is the only way. One saved there
+            // is tried as the page opens, so it says On only while the TV takes it.
             .task(id: known) {
-                if let known, !remote.isPaired(host: known) {
+                guard let known else { return }
+                if remote.isPaired(host: known) {
+                    await remote.check(host: known)
+                } else {
                     await remote.adoptMoved(host: known, inUse: fleet.androidAddressesInUse(except: tv))
                 }
             }

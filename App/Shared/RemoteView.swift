@@ -750,7 +750,8 @@ enum RemoteKeys {
         let canWake = !tv.online && fleet.extras[tv.id]?.mac != nil
         let atvHost = android && AndroidTVRemote.handles(key) ? fleet.androidRemoteHost(for: tv) : nil
         // An Android TV that answers at an address with no pairing: one made at its old address is looked for there
-        // (`adoptMoved`), so the next keys go the remote's way again. This key goes the way it would have.
+        // (`adoptMoved`), so the next keys go the remote's way again. This key goes the way it would have. (A pairing
+        // the TV turns down as another TV's is looked for by the remote itself, as the key fails: `adoptSwapped`.)
         if android, atvHost == nil, AndroidTVRemote.handles(key), let h = fleet.androidAddress(for: tv) {
             let inUse = fleet.androidAddressesInUse(except: tv)
             Task { await AndroidTVRemote.shared.adoptMoved(host: h, inUse: inUse) }
@@ -770,6 +771,9 @@ enum RemoteKeys {
                 guard key != "power", fleet.client(for: tv) != nil else { throw error }
             }
         }
+        // The TV turned its remote pairing down (`refused`, `identityChanged`): said when Woodruff on the TV can't take
+        // the key either, rather than Woodruff's own reason ("Press Home first"), which hid that pairing again fixes it.
+        var refusal: ATVError?
         if let atvHost {
             // The Android TV remote reaches every app; when it can't, Woodruff on the TV still takes the key.
             do {
@@ -781,12 +785,17 @@ enum RemoteKeys {
                     if canWake { fleet.wake(tv); return }
                     throw error
                 }
+                if let e = error as? ATVError, e == .refused || e == .identityChanged { refusal = e }
             }
         }
         // Not paired yet: only its remote (or an LG's own connection) can turn a TV off.
         if key == "power" { throw Failure.powerNeedsPairing(tv.name) }
-        guard let c = fleet.client(for: tv) else { throw Failure.unreachable(tv.name) }
-        try await c.key(key, repeat: n)
+        guard let c = fleet.client(for: tv) else { throw refusal ?? Failure.unreachable(tv.name) }
+        do {
+            try await c.key(key, repeat: n)
+        } catch {
+            throw refusal ?? error
+        }
     }
 }
 
