@@ -1,5 +1,10 @@
 import Foundation
 import WoodruffKit
+#if os(iOS) || os(tvOS)
+import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
 
 /// Finds the moments the app stutters: twice a second, a quiet check from the background asks the main thread to
 /// answer, and when it takes more than a quarter of a second the screen was frozen that long. Each one is written to a
@@ -9,26 +14,50 @@ import WoodruffKit
 enum StallMonitor {
     nonisolated(unsafe) private static var started = false
     private static let queue = DispatchQueue(label: "com.woodruff.family.stalls", qos: .utility)
+    /// Goes up as the app goes into the background or comes back, and as the Mac goes to sleep or wakes: a check asked
+    /// before one of those and answered after it measured the time away, not a freeze.
+    @MainActor private static var away = 0
 
     @MainActor static func start() {
         guard !started, !Demo.isOn else { return }
         started = true
-        tick()
+        let center: NotificationCenter
+        let names: [Notification.Name]
+        #if os(iOS) || os(tvOS)
+        center = NotificationCenter.default
+        names = [UIApplication.didEnterBackgroundNotification, UIApplication.willEnterForegroundNotification]
+        #elseif os(macOS)
+        center = NSWorkspace.shared.notificationCenter
+        names = [NSWorkspace.willSleepNotification, NSWorkspace.didWakeNotification]
+        #else
+        center = NotificationCenter.default
+        names = []
+        #endif
+        for name in names {
+            _ = center.addObserver(forName: name, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated { StallMonitor.away += 1 }
+            }
+        }
+        tick(seen: away)
     }
 
-    private static func tick(after delay: Double = 0.5) {
+    /// [seen]: `away` as the check before this one was answered.
+    private static func tick(after delay: Double = 0.5, seen: Int) {
         queue.asyncAfter(deadline: .now() + delay) {
-            let asked = Date()
+            // Timed on the clock that stops while the device sleeps, so the Mac asleep never counts. (Timed on the wall
+            // clock, any gap over 20 seconds was taken for sleep and dropped: a freeze that long was never noted.)
+            let asked = ProcessInfo.processInfo.systemUptime
             DispatchQueue.main.async {
-                let late = Date().timeIntervalSince(asked)
-                // Only while the app is in use (a suspended app isn't stuttering), and not absurd gaps (the Mac asleep).
-                let inUse: Bool = MainActor.assumeIsolated {
+                let late = ProcessInfo.processInfo.systemUptime - asked
+                // Only while the app is in use (a suspended app isn't stuttering), and not across a trip to the
+                // background or the Mac's sleep (`away`): an iPhone app can be held there while the phone stays awake.
+                let (inUse, now): (Bool, Int) = MainActor.assumeIsolated {
                     let on = Fleet.shared.isActive
-                    if late > 0.25, late < 20, on { note(late) }
-                    return on
+                    if late > 0.25, on, away == seen { note(late) }
+                    return (on, away)
                 }
                 // Not in use (the Mac's window hidden): looked at now and then, not twice a second for nothing.
-                tick(after: inUse ? 0.5 : 5)
+                tick(after: inUse ? 0.5 : 5, seen: now)
             }
         }
     }
