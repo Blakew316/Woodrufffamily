@@ -480,14 +480,19 @@ struct SetpointSpec {
     var step: Double = 1
 }
 
-/// A temperature to set, − and + either side, in the appliance's own units.
+/// A temperature to set, − and + either side, in the appliance's own units. Taps show at once and go together a
+/// moment after the last one, as the thermostat's do: each went at once on its own, and three quick taps could
+/// arrive out of order and leave the fridge a degree short.
 struct SetpointRow: View {
     var spec: SetpointSpec
     var device: HomeDevice
     private let st = SmartThings.shared
+    /// Tapped to, and not sent yet.
+    @State private var shown: Double?
+    @State private var sending: Task<Void, Never>?
 
     var body: some View {
-        let value = (st.read(device.id, spec.cap, spec.attr, in: spec.component) as? NSNumber)?.doubleValue
+        let value = shown ?? (st.read(device.id, spec.cap, spec.attr, in: spec.component) as? NSNumber)?.doubleValue
         let unit = st.unit(device.id, spec.cap, spec.attr, in: spec.component) ?? "F"
         let range = unit == "C" ? ((spec.fahrenheit.lowerBound - 32) * 5 / 9).rounded()...((spec.fahrenheit.upperBound - 32) * 5 / 9).rounded() : spec.fahrenheit
         HStack {
@@ -510,6 +515,16 @@ struct SetpointRow: View {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         #endif
         let n = Int(v.rounded())
-        st.command(device, spec.cap, spec.command, [n], component: spec.component, sets: spec.attr, to: NSNumber(value: n))
+        shown = Double(n)
+        let d = device, spec = spec
+        sending?.cancel()
+        sending = Task {
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            guard !Task.isCancelled else { return }
+            st.command(d, spec.cap, spec.command, [n], component: spec.component, sets: spec.attr, to: NSNumber(value: n))
+            // The appliance's last status has the new value now (then whatever the appliance says).
+            shown = nil
+            sending = nil
+        }
     }
 }

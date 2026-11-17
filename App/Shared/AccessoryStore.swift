@@ -77,11 +77,25 @@ final class AccessoryStore {
     func send(_ d: HomeDevice, _ c: DeviceCommand) {
         switch d.source {
         case "home":
-            // Only the iPhone reaches Apple Home; it's set as soon as Apple Home starts there.
-            if let control = homeControl { control(d, c) }
+            // Set as soon as Apple Home starts on an iPhone or Apple TV; on the Mac, once Woodruff Home Helper first
+            // answers (up to a quarter of a minute after launch). A tap before then did nothing, without a word.
+            if let control = homeControl { control(d, c) } else { Fleet.shared.alert("Apple Home Isn’t Ready", Self.homeNotReady) }
         case "dreo": Dreo.shared.send(d, c)
         default: SmartThings.shared.send(d, c)
         }
+    }
+
+    /// Why a change to an Apple Home device can't go yet.
+    private static var homeNotReady: String {
+        #if os(macOS)
+        switch HomeBridgeClient.shared.status {
+        case .notInstalled: return "Woodruff Home Helper isn’t installed on this Mac."
+        case .needsAccess(let problem): return problem
+        default: return "Woodruff Home Helper is still starting. Try again in a moment."
+        }
+        #else
+        return "Apple Home is still starting. Try again in a moment."
+        #endif
     }
 
     private func make(_ names: [String: String]) {

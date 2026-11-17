@@ -217,15 +217,28 @@ final class Dreo {
                 }
                 fans = next
             }
+            var failures = 0
+            var lastFailure: Error?
             for sn in Array(fans.keys) {
                 let asked = Date()
-                guard let mixed = (try? await request("GET", "/api/user-device/device/state", query: ["deviceSn": sn]))?["mixed"] as? [String: Any] else { continue }
+                let state: [String: Any]
+                do {
+                    state = try await request("GET", "/api/user-device/device/state", query: ["deviceSn": sn])
+                } catch {
+                    failures += 1
+                    lastFailure = error
+                    continue
+                }
+                guard let mixed = state["mixed"] as? [String: Any] else { continue }
                 // A change sent while this was being read (or just before, Dreo's cloud still catching up) mustn't
                 // be undone by it: the fan's own report, and the check a few seconds after the change, say how it is.
                 if let sent = sentAt[sn], sent > asked.addingTimeInterval(-5) { continue }
                 apply(sn, mixed.mapValues { ($0 as? [String: Any])?["state"] ?? $0 }, initial: true)
             }
             if token.isEmpty { try await login() }   // a 401 on a state read: sign in again for the socket and next time
+            // Not one fan could be read (Dreo's cloud or the network down): said, as SmartThings does, rather than the
+            // last states shown as current with the error cleared (the wake's tries again then passed Dreo by).
+            if let lastFailure, failures == fans.count { throw lastFailure }
             if error != nil { error = nil }
             publish()
         } catch {

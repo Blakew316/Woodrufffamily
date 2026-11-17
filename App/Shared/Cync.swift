@@ -73,6 +73,11 @@ final class Cync {
     }
     /// Each home's device that answered on the Wi‑Fi: commands for the home's lights go through it.
     private var hubs: [Int: Int] = [:]
+    /// Devices that didn't pass a change of their home's on (switched off at the wall, or off the Wi‑Fi), by home:
+    /// passed over while none of the home's lights has answered on the Wi‑Fi, until one of them answers again.
+    @ObservationIgnored private var passedOver: [Int: Set<Int>] = [:]
+    /// When each home's lights were last asked again which of them is on the Wi‑Fi (`lookAgain`).
+    @ObservationIgnored private var probedAt: [Int: Date] = [:]
     private var password = ""
     private var loop: Task<Void, Never>?
     private var connection: NWConnection?
@@ -122,16 +127,30 @@ final class Cync {
     private var waitingCheck: Task<Void, Never>?
     /// On and off not yet seen to have happened: sent once more if the light doesn't say it changed.
     private var unconfirmed: [String: Bool] = [:]
+    /// Packets written and not yet taken by the network, and on and off changes still being checked (`confirm`): what
+    /// `settle` waits for.
+    @ObservationIgnored private var writing = 0
+    @ObservationIgnored private var confirming = 0
+
+    /// What's said when a change couldn't go out in time.
+    static let notAnswering = "Cync isn’t answering right now; try again in a moment."
+
+    /// Started (signed in, and not in Demo mode).
+    var isStarted: Bool { loop != nil }
+    /// Home has Cync's lights from here since the app opened (`publish`). Until then they show as they were left,
+    /// often offline: the app may have been started in the background (a scene, Siri), before Cync was.
+    var lightsShown: Bool { shown }
 
     func start() {
         guard connected, loop == nil, !Demo.isOn else { return }
         SmartHome.shared.cyncControl = { [weak self] l, c in self?.send(l, c) }
         // The lights as they were last listed: the connection opens with them now, without waiting for the list.
         if lights.isEmpty { loadKept() }
-        #if os(iOS) || os(tvOS)
+        #if os(iOS)
         // In front already (the app says so again each time it comes to the front).
         if UIApplication.shared.applicationState != .background { inUse = true }
         #endif
+        // (The Apple TV holds it only while its Home is on screen, and says so itself: `TVCyncUse`.)
         connect()
         loop = Task { [weak self] in
             // The list every ten minutes (lights added or renamed in the Cync app); states come over the connection.
@@ -199,7 +218,7 @@ final class Cync {
         for k in ["cync.access", "cync.refresh", "cync.authorize", "cync.user", "cync.expires"] { Keychain.set(nil, for: k) }
         // Signing in again trusts the server's certificate afresh.
         UserDefaults.standard.removeObject(forKey: Self.pinKey)
-        lights = [:]; hubs = [:]; index()
+        lights = [:]; hubs = [:]; passedOver = [:]; index()
         needsCode = false
         error = nil
         SmartHome.shared.cyncControl = nil
@@ -244,6 +263,8 @@ final class Cync {
     private func renewToken() async throws {
         guard let refresh = Keychain.get("cync.refresh") else { throw Failure("Sign in to Cync again.") }
         let (code, j) = try await post("/v2/user/token/refresh", ["refresh_token": refresh])
+        // Signed out meanwhile: nothing is written back (it put the sign-in back in the Keychain, for every device).
+        guard Keychain.get("cync.authorize") != nil else { throw Failure("Sign in to Cync again.") }
         guard code == 200, let access = j["access_token"] as? String else {
             // Another of the family's devices renewed first (the renewal works once) and its new sign-in is here, or
             // comes in a moment: that one is used, rather than saying Cync signed Woodruff out.
@@ -403,6 +424,9 @@ final class Cync {
                     found[id] = l
                 }
             }
+            // Signed out while the list was being read: none of it is kept (the lights came back on Home, offline,
+            // and were kept for the next launch).
+            guard connected else { return true }
             lights = found
             index()
             keep()
@@ -412,6 +436,7 @@ final class Cync {
             connect()
             return true
         } catch {
+            guard connected else { return true }
             listMissed += 1
             if listMissed >= 3 || lights.isEmpty { self.error = error.localizedDescription }
             return false
@@ -438,6 +463,8 @@ final class Cync {
     // MARK: The command server
 
     private func connect() {
+        // Signed out (while the list was being read, say): nothing to sign in with.
+        guard connected else { return }
         guard connection == nil, !lights.isEmpty else {
             if loggedIn { queryStates() }
             return
@@ -513,8 +540,11 @@ final class Cync {
         loggedIn = false
         signedInAt = nil
         pongs = 0
+        // Nothing more goes out through this one.
+        writing = 0
         // The hubs are found again by the next sign-in's probes.
         hubs = [:]
+        probedAt = [:]
     }
 
     /// The connection went. [taken]: Cync closed it after signing it in, which is what it does when another of the
@@ -559,10 +589,12 @@ final class Cync {
     /// word, and nothing would come back): it's started again.
     private func write(_ d: Data) {
         guard let c = connection else { return }
+        writing += 1
         c.send(content: d, completion: .contentProcessed { [weak self] err in
-            guard let err else { return }
             Task { @MainActor in
                 guard let self, c === self.connection else { return }
+                if self.writing > 0 { self.writing -= 1 }
+                guard let err else { return }
                 self.changed(.failed(err), c)
             }
         })
@@ -637,6 +669,7 @@ final class Cync {
             let device = be32(body, 0)
             if let home = homeOfDevice[device], hubs[home] == nil {
                 hubs[home] = device
+                passedOver[home]?.remove(device)
                 queryStates()
                 flush()
             }
@@ -705,8 +738,8 @@ final class Cync {
         }
         if let online {
             l.online = online
-            // A hub gone offline can't carry the home's commands; another is used until one answers again.
-            if !online, hubs[home] == l.deviceID { hubs[home] = nil }
+            // A hub gone offline can't carry the home's commands: another is looked for.
+            if !online, hubs[home] == l.deviceID { lookAgain(home, passing: l.deviceID) }
         }
         lights[id] = l
         return before != (l.on, l.brightness, l.kelvin, l.color, l.online)
@@ -720,9 +753,32 @@ final class Cync {
         }
     }
 
-    /// The device commands for a home go through: one that answered on the Wi‑Fi, else any of its lights.
+    /// The device commands for a home go through: one that answered on the Wi‑Fi, else any of its lights (its first,
+    /// unless that one has just failed to pass a change on).
     private func hub(_ home: Int) -> Int? {
-        hubs[home] ?? firstDevice[home]
+        if let h = hubs[home] { return h }
+        let skip = passedOver[home] ?? []
+        if let f = firstDevice[home], !skip.contains(f) { return f }
+        return lights.values.filter { $0.home == home && !skip.contains($0.deviceID) }.map(\.deviceID).min() ?? firstDevice[home]
+    }
+
+    /// [dead] didn't pass a change of [home]'s on: it's passed over, and the home's lights are asked again which of them
+    /// is on the Wi‑Fi. The first to answer carries the home's commands from then on. (The one carrying them was found
+    /// only as Cync signed in, and the status check that would notice it gone went through it too: once it was switched
+    /// off, every change went nowhere until the connection was opened again.)
+    private func lookAgain(_ home: Int, passing dead: Int) {
+        passedOver[home, default: []].insert(dead)
+        if hubs[home] == dead { hubs[home] = nil }
+        guard loggedIn, hubs[home] == nil else { return }
+        // Once for a burst (a whole room's changes not passed on).
+        if let at = probedAt[home], Date().timeIntervalSince(at) < Self.hubWait { return }
+        probedAt[home] = Date()
+        for l in lights.values where l.home == home { write(probePacket(l.deviceID)) }
+        // What waits for the home meanwhile goes as soon as a light answers (`handle`), or in a moment through another.
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(Self.hubWait * 1_000_000_000) + 50_000_000)
+            self?.flush()
+        }
     }
 
     // MARK: Commands
@@ -733,15 +789,17 @@ final class Cync {
 
     func send(_ g: GoveeLight, _ c: LightCommand) {
         guard let l = lights[g.id] else { SmartHome.shared.cyncControlFailed(g.id, "Cync doesn’t list \(g.name) any more."); return }
-        // Not connected, or just connected and no light has answered yet: it waits (a second or so) and goes then.
-        let settled = hubs[l.home] != nil || (signedInAt.map { Date().timeIntervalSince($0) >= Self.hubWait } ?? false)
+        // Not connected, or just connected (or the home's lights just asked again which carries its commands) and no
+        // light has answered yet: it waits (a second or so) and goes then.
+        let since = [signedInAt, probedAt[l.home]].compactMap { $0 }.max()
+        let settled = hubs[l.home] != nil || (since.map { Date().timeIntervalSince($0) >= Self.hubWait } ?? false)
         guard loggedIn, settled, let hub = hub(l.home) else {
             hold(g, c)
             return
         }
         guard let frame = self.packet(l, c) else { return }
         write(pipePacket(hub, frame))
-        if case .power(let on) = c { confirm(l.id, on) }
+        if case .power(let on) = c { confirm(l.id, on, via: hub) }
         // Cync pushes the new state; ask too, in case the push doesn't come (once for a burst of changes: turning on
         // and setting the brightness, or a whole room).
         queryStatesSoon(after: 1.5)
@@ -783,18 +841,34 @@ final class Cync {
         }
     }
 
-    /// On or off was sent to [id]: if the light hasn't said it changed in a moment, it's sent once more (a command
-    /// can be lost on the way through another light).
-    private func confirm(_ id: String, _ on: Bool) {
+    /// On or off was sent to [id] through [via]: if the light hasn't said it changed in a moment, it's sent once more
+    /// (a command can be lost on the way through another light). The light that carried it is taken for gone and the
+    /// home's lights are asked again (`lookAgain`), so the change goes again through one that answers: through the
+    /// same one, it was lost again.
+    private func confirm(_ id: String, _ on: Bool, via: Int) {
         unconfirmed[id] = on
+        confirming += 1
         Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 900_000_000)
-            guard let self, self.unconfirmed[id] == on, let l = self.lights[id] else { return }
-            self.unconfirmed[id] = nil
-            guard l.on != on, self.loggedIn, let hub = self.hub(l.home), let again = self.packet(l, .power(on)) else { return }
-            self.write(self.pipePacket(hub, again))
-            self.queryStatesSoon(after: 1)
+            await self?.recheck(id, on, via: via)
+            self?.confirming -= 1
         }
+    }
+
+    private func recheck(_ id: String, _ on: Bool, via: Int) async {
+        try? await Task.sleep(nanoseconds: 900_000_000)
+        guard unconfirmed[id] == on, let l = lights[id] else { return }
+        unconfirmed[id] = nil
+        guard l.on != on, loggedIn else { return }
+        lookAgain(l.home, passing: via)
+        // A moment for a light on the Wi‑Fi to answer, else it goes through another of the home's lights.
+        var waited = 0.0
+        while hubs[l.home] == nil && waited < Self.hubWait {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            waited += 0.1
+        }
+        guard loggedIn, lights[id]?.on != on, let hub = hub(l.home), let again = packet(l, .power(on)) else { return }
+        write(pipePacket(hub, again))
+        queryStatesSoon(after: 1)
     }
 
     /// Which of a light's settings a command changes (a newer one for the same setting replaces one still waiting).
@@ -817,7 +891,7 @@ final class Cync {
             guard let self, !Task.isCancelled else { return }
             let late = self.waiting
             self.waiting = []
-            for w in late { SmartHome.shared.cyncControlFailed(w.light.id, "Cync isn’t answering right now; try again in a moment.") }
+            for w in late { SmartHome.shared.cyncControlFailed(w.light.id, Self.notAnswering) }
             // The lights go back on Home as Cync last said they are, not as asked (Home changed only its own copy).
             if self.shown { self.publish() }
             // Away from the front all this while: the connection opened for them isn't kept.
@@ -829,6 +903,20 @@ final class Cync {
         takenAt = nil
         reconnecting?.cancel(); reconnecting = nil
         connect()
+    }
+
+    /// Waits (up to [seconds]) until every change asked for has gone out to Cync: none waiting for the connection,
+    /// none still on its way to the network, and on and off seen to happen (or sent once more). A scene, Siri or a
+    /// Control Center button that started Woodruff in the background answers only then: the connection takes a second
+    /// or two to open, and the app can be suspended as soon as it answers. False when some still hadn't gone.
+    func settle(within seconds: Double) async -> Bool {
+        var waited = 0.0
+        // (In use, nothing suspends the app: the check of on and off, and a second try, go on by themselves.)
+        while waited < seconds && (!waiting.isEmpty || writing > 0 || (!inUse && confirming > 0)) {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            waited += 0.1
+        }
+        return waiting.isEmpty
     }
 
     /// Everything waiting goes now (each through `send`, which holds it again if its home isn't ready yet).

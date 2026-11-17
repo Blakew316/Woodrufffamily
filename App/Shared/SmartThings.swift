@@ -132,26 +132,13 @@ final class SmartThings {
         // theirs, and renews by itself only after that (no Mac about).
         if let e = Keychain.get("st.expires").flatMap(Double.init), Date().timeIntervalSince1970 >= e,
            Date().timeIntervalSince1970 < e + 3600 {
-            let before = Keychain.get("st.access")
-            // The family's copy on the TVs, read now (at home, or away through Tailscale) rather than at the next round.
-            await SettingsSync.shared.syncNow()
-            func fresh() -> String? {
-                guard let a = Keychain.get("st.access"), a != before, let e2 = Keychain.get("st.expires").flatMap(Double.init),
-                      e2 > Date().timeIntervalSince1970 else { return nil }
-                return a
-            }
-            if let a = fresh() { return a }
-            try? await Task.sleep(nanoseconds: 4_000_000_000)
-            if let a = fresh() { return a }
-            throw OAuthRelay.Failure.refused(Self.waitingForMac)
+            return try await fromMac(newer: true)
         }
         #endif
         #if os(tvOS)
         // The Apple TV never renews the family's sign-in itself (the Macs do, and pass it on): it reads the
         // family's copy and uses the new key once it's there.
-        await SettingsSync.shared.syncNow()
-        if let a = Keychain.get("st.access"), let e = Keychain.get("st.expires").flatMap(Double.init), e > Date().timeIntervalSince1970 { return a }
-        throw OAuthRelay.Failure.refused(Self.waitingForMac)
+        return try await fromMac(newer: false)
         #else
         if let running = renewing { return try await running.value }
         let t = Task { try await self.renew() }
@@ -159,6 +146,47 @@ final class SmartThings {
         defer { renewing = nil }
         return try await t.value
         #endif
+    }
+
+    /// A look for the sign-in a Mac renewed and passed on, shared by every request waiting for it: each ran a look of
+    /// its own, which reads the family's copy on the TVs and sends all of this device's settings to every device
+    /// (`syncNow`), twice for each appliance in a round. One that found nothing makes the requests after it fail at
+    /// once for a minute, rather than look again.
+    @ObservationIgnored private var macLook: Task<String, Error>?
+    @ObservationIgnored private var macLookFailedAt: Date?
+
+    /// The access key a Mac passed on: with [newer], only one other than the one here when the look began (that one
+    /// has run out); without, any that hasn't run out.
+    private func fromMac(newer: Bool) async throws -> String {
+        if let running = macLook { return try await running.value }
+        if let at = macLookFailedAt, Date().timeIntervalSince(at) < 60 { throw OAuthRelay.Failure.refused(Self.waitingForMac) }
+        let t = Task { () async throws -> String in
+            let before = Keychain.get("st.access")
+            func fresh() -> String? {
+                guard let a = Keychain.get("st.access"), !newer || a != before,
+                      let e = Keychain.get("st.expires").flatMap(Double.init), e > Date().timeIntervalSince1970 else { return nil }
+                return a
+            }
+            // The family's copy on the TVs, read now (at home, or away through Tailscale) rather than at the next round.
+            await SettingsSync.shared.syncNow()
+            if let a = fresh() { return a }
+            if newer {
+                // A moment more for one coming straight across the Wi‑Fi.
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                if let a = fresh() { return a }
+            }
+            throw OAuthRelay.Failure.refused(Self.waitingForMac)
+        }
+        macLook = t
+        defer { macLook = nil }
+        do {
+            let a = try await t.value
+            macLookFailedAt = nil
+            return a
+        } catch {
+            macLookFailedAt = Date()
+            throw error
+        }
     }
 
     private func renew() async throws -> String {
@@ -280,6 +308,9 @@ final class SmartThings {
             let wasFull = refreshingFull
             await running.value
             if !full || wasFull { return }
+            // Another full one asked for meanwhile may have started already: that one is waited for (two asked for
+            // during a quick one each ran their own, side by side).
+            if let again = refreshing, again != running, refreshingFull { await again.value; return }
         }
         refreshGen += 1
         let gen = refreshGen
@@ -771,11 +802,12 @@ final class SmartThings {
         var c: [String: Any] = ["component": component, "capability": cap, "command": command]
         if !args.isEmpty { c["arguments"] = args }
         var expect = Expect.nothing
+        let before = raw[d.id]
         if let attr, let newValue, d.reachable {
             patch(d.id, component, cap, attr, newValue)
             expect = .attribute(cap: cap, attr: attr, component: component, value: "\(newValue)")
         }
-        perform(d, c, expect: expect)
+        perform(d, c, expect: expect, rawBefore: before)
     }
 
     /// Sets a thermostat's heat or cool temperature, in the units the thermostat uses (whole degrees in °F).
@@ -803,6 +835,7 @@ final class SmartThings {
             command(d, "switch", on ? "on" : "off", component: component, sets: "switch", to: on ? "on" : "off")
             return
         }
+        let before = raw[d.id]
         if d.reachable {
             patch(d.id, "main", "switch", "switch", on ? "on" : "off")
             updateLocal(d.id) { x in
@@ -810,7 +843,7 @@ final class SmartThings {
                 if !on { x.status = "Off" } else if x.status == "Off" { x.status = x.machineState == nil ? "On" : "Idle" }
             }
         }
-        perform(d, ["component": "main", "capability": "switch", "command": on ? "on" : "off"], expect: .power(on))
+        perform(d, ["component": "main", "capability": "switch", "command": on ? "on" : "off"], expect: .power(on), rawBefore: before)
     }
 
     /// Starts ("run"), pauses ("pause") or stops ("stop") a washer, dryer, dishwasher or oven, with whichever
@@ -867,7 +900,9 @@ final class SmartThings {
         }
     }
 
-    private func perform(_ d: HomeDevice, _ c: [String: Any], expect: Expect, stops: Bool = false) {
+    /// [d]: the appliance as it was before the change (what shows again if the change fails and it can't be read).
+    /// [rawBefore]: its last status before the change was written into it (`patch`).
+    private func perform(_ d: HomeDevice, _ c: [String: Any], expect: Expect, stops: Bool = false, rawBefore: [String: Any]? = nil) {
         let key = d.id
         let id = String(key.dropFirst(3))
         guard d.reachable else {
@@ -899,7 +934,17 @@ final class SmartThings {
                 if self.commandSeq[key] == seq {
                     self.commandError[key] = self.describe(error, d, c)
                     self.holdUntil[key] = nil
-                    await self.reread(id)   // put back what it really says
+                    // Put back what it really says; if it can't be read either (SmartThings busy, the network down),
+                    // how it was before the change, rather than the change that failed (it stayed, as if it had
+                    // happened, for as long as the reads failed).
+                    if !(await self.reread(id)), self.commandSeq[key] == seq {
+                        if let rawBefore { self.raw[key] = rawBefore }
+                        self.updateLocal(key) { x in
+                            let name = x.name
+                            x = d
+                            x.name = name
+                        }
+                    }
                 }
             }
             guard self.commandSeq[key] == seq else { return }

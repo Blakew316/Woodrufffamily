@@ -104,6 +104,8 @@ struct TVMacRoot: View {
         .onChange(of: tab) { _, now in
             if now != "settings" { settingsPath = NavigationPath() }
             if now == "movies" || now == "shows" { watchSection = now }
+            // Cync's connection is this Apple TV's only while Home, which shows the lights, is on screen.
+            TVCyncUse.showing(now)
         }
         .onChange(of: searchTitle) { _, now in UserDefaults.standard.set(now, forKey: Self.searchTitleKey) }
         .onChange(of: settingsPath) { _, path in Self.keep(path, as: Self.settingsPathKey) }

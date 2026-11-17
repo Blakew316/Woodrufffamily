@@ -26,6 +26,12 @@ final class HomeKitLights: NSObject, HMHomeManagerDelegate, HMHomeDelegate, HMAc
     /// the value, and which write it came from). The accessory's answer replaces them.
     private var showing: [String: [String: (value: Double, stamp: Int)]] = [:]
     private var writes = 0
+    /// Apple Home has read its homes since it started, and its lights have gone to SmartHome: before then it lists
+    /// nothing, and a change to one of its lights or accessories is turned away. Also true when it never will here
+    /// (not allowed, or restricted).
+    private(set) var ready = false
+    private var homesRead = false
+    var isStarted: Bool { manager != nil }
 
     func start() {
         guard manager == nil, !Demo.isOn else { return }
@@ -66,7 +72,10 @@ final class HomeKitLights: NSObject, HMHomeManagerDelegate, HMHomeDelegate, HMAc
     // MARK: HomeKit
 
     nonisolated func homeManagerDidUpdateHomes(_ manager: HMHomeManager) {
-        Task { @MainActor in self.load() }
+        Task { @MainActor in
+            self.homesRead = true
+            self.load()
+        }
     }
 
     /// Permission given (or taken away) for Apple Home.
@@ -150,6 +159,8 @@ final class HomeKitLights: NSObject, HMHomeManagerDelegate, HMHomeDelegate, HMAc
             problem = nil
         }
         if AccessoryStore.shared.homeProblem != problem { AccessoryStore.shared.homeProblem = problem }
+        // Nothing will ever be listed here: nothing to wait for.
+        if s.contains(.restricted) || (s.contains(.determined) && !s.contains(.authorized)) { ready = true }
     }
 
     private func load() {
@@ -234,6 +245,7 @@ final class HomeKitLights: NSObject, HMHomeManagerDelegate, HMHomeDelegate, HMAc
         // In a steady order (by id), and only when something changed: HomeKit reports often, and mostly nothing new.
         let devices = others.values.compactMap { self.device($0) }.sorted { $0.id < $1.id }
         if AccessoryStore.shared.fromHome != devices { AccessoryStore.shared.fromHome = devices }
+        if homesRead { ready = true }
     }
 
     // MARK: Other accessories

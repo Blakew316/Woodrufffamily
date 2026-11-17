@@ -320,6 +320,10 @@ enum PlayCrumb {
         #if os(iOS) || os(tvOS)
         keepFresh()
         #endif
+        #if os(tvOS)
+        // A film on screen: Cync's connection is left for the family's other devices meanwhile.
+        TVCyncUse.filmOpen(true)
+        #endif
     }
 
     static func clear() {
@@ -327,6 +331,9 @@ enum PlayCrumb {
         #if os(iOS) || os(tvOS)
         keeper?.invalidate()
         keeper = nil
+        #endif
+        #if os(tvOS)
+        TVCyncUse.filmOpen(false)
         #endif
     }
 
