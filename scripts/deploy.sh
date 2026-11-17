@@ -25,7 +25,8 @@
 #            TestFlight then updates itself, on Wi-Fi or cellular, at home or away. App Store Connect needs an app for
 #            com.blakew316.woodruff first: until then this reports skipped.
 #
-#   --expect <commit>   Stop before building unless the checkout is that commit (a prefix is enough).
+#   --expect <commit>   Stop before building unless the checkout is that commit (a prefix is enough). With --branch,
+#                       it stops before the checkout moves at all unless origin/<name> is that commit.
 #   --branch <name>     Deploy origin/<name>, checked out detached, instead of the newest claude/native-apps.
 #   --wait <seconds>    mac-shared: how long to wait for the shared zip (default 1200; 0 looks once).
 #   --keep-iphone <dir> iphone: once the signed copy verifies, keep it as <dir>/Woodruff Family.app, with
@@ -183,6 +184,7 @@ nothing_built() {
   if [ "$DO_MAC_SHARED" -eq 1 ]; then result mac-shared failed "" "$why"; fi
   if [ "$DO_IPHONE" -eq 1 ]; then result iphone-build failed "" "$why"; fi
   if [ "$DO_TV" -eq 1 ]; then result tv-build failed "" "$why"; fi
+  if [ "$DO_TESTFLIGHT" -eq 1 ]; then result testflight failed "" "$why"; fi
   return 0
 }
 
@@ -390,6 +392,20 @@ update_checkout() {  # $1 = the --expect commit, or ""
       problem "origin/$BRANCH isn't a commit here even after fetching it (--branch $BRANCH), so nothing was built"
       return 1
     fi
+    # --expect before the checkout moves: a release other than the one asked for (one out since) is never checked out
+    # here, so its scripts never run before the updater has checked them on this Mac.
+    if [ -n "$1" ]; then
+      head=$(git rev-parse --verify --quiet "$ref^{commit}" </dev/null 2>/dev/null)
+      head_lc=$(printf '%s' "$head" | tr 'A-F' 'a-f')
+      expect_lc=$(printf '%s' "$1" | tr 'A-F' 'a-f')
+      case "$head_lc" in
+        "$expect_lc"*) ;;
+        *)
+          problem "origin/$BRANCH is at ${head:-an unknown commit}, not $1 (--expect), so nothing was built"
+          return 1
+          ;;
+      esac
+    fi
     if ! git checkout --detach "$ref" </dev/null >>"$log" 2>&1; then
       problem "git checkout --detach origin/$BRANCH failed (local changes in the way?), so nothing was built:"
       tail -n 5 "$log" | indent
@@ -586,7 +602,9 @@ put_helper() {
   fi
   # Quit only now, with the new one ready next to it. The old one is moved aside, not deleted, until the new one is in
   # place: when the swap fails it's put back and started again (the Mac app can only start a helper that's there).
-  pkill -U "$(id -u)" -x "$HELPER_NAME" >/dev/null 2>&1
+  # By the path it runs from: macOS's pkill -x compares the kernel's name for a process, cut to 16 characters
+  # ("Woodruff Home He"), so the helper's whole name never matched and it went on running.
+  pkill -U "$(id -u)" -f "$HELPER_INSTALLED/Contents/MacOS/" >/dev/null 2>&1
   if [ -e "$HELPER_INSTALLED" ] && ! mv "$HELPER_INSTALLED" "$old" 2>>"$hlog"; then
     rm -rf "$staged"
     open -g -j "$HELPER_INSTALLED" </dev/null >/dev/null 2>&1
@@ -687,7 +705,7 @@ install_shared_helper() {
   local refused="$HOME/Library/Application Support/Woodruff Family/helper-refused.stamp"
   # One installed that this Mac won't open: taken out, so the Mac app doesn't keep trying to start it.
   if [ -d "$HELPER_INSTALLED" ] && ! helper_runs_here "$HELPER_INSTALLED"; then
-    pkill -U "$(id -u)" -x "$HELPER_NAME" >/dev/null 2>&1
+    pkill -U "$(id -u)" -f "$HELPER_INSTALLED/Contents/MacOS/" >/dev/null 2>&1   # by its path, as in put_helper
     rm -rf "$HELPER_INSTALLED"
     rm -f "$stamp"
   fi
@@ -1216,7 +1234,7 @@ deploy_iphone() {
   local -a targets usable sign
   local udid name i status identity identity_name cert_expires cert_days app_profile app_uuid app_expires app_days
   local widgets_profile widgets_uuid widgets_expires widgets_days log product copy appex slog vlog
-  local bid item ilog llog installed=0 kept kept_ok=0 why variant ents wents nents group=0 built=""
+  local bid item ilog llog installed=0 kept kept_ok=0 why variant ents wents nents group=0 wpush=0 built=""
 
   step "iPhone: the iPhones paired with this Mac"
   if ! signing devices >"$devs" 2>"$LOGDIR/iphones.log"; then
@@ -1338,7 +1356,8 @@ deploy_iphone() {
   # add-on's app group alone (its App ID may lack the group; it then shows the picture the Mac puts in the push), then
   # both, then the app group everywhere (the Home Screen widgets then say to open the app) but with push, then neither.
   # An app group goes only once Apple has refused one (the camera add-on's after any such error so far; the app's and
-  # the widgets' after one in the build just before), and push only once Apple has refused it too: a build that
+  # the widgets' after one in the build just before), and push only once Apple has refused it too (the widgets' push
+  # alone after an error about it in the build just before; with the add-on's group, after one so far): a build that
   # failed for something else (Apple out of reach, say) is never tried without them. Time Sensitive (the camera alerts
   # through Sleep and Focus) never goes, whichever build is tried: when Apple refuses it, the build fails (below) and
   # the iPhones keep the one they have, even when its error names the app group too.
@@ -1346,8 +1365,11 @@ deploy_iphone() {
     if [ "$XCODE_SIGNING" -ne 1 ] || build_succeeded "$status" "$log" "$product"; then break; fi
     if time_sensitive_refused "$log"; then break; fi
     if app_group_refused "$log"; then group=1; fi
+    if widgets_push_refused "$log"; then wpush=1; fi
     case "$variant" in
-      notify | both) [ "$group" -eq 1 ] || continue ;;
+      widgets) widgets_push_refused "$log" || continue ;;
+      notify) [ "$group" -eq 1 ] || continue ;;
+      both) { [ "$group" -eq 1 ] && [ "$wpush" -eq 1 ]; } || continue ;;
       push) app_group_refused "$log" || continue ;;
       basic) { [ "$built" = push ] && push_refused "$log"; } || continue ;;
     esac
@@ -1409,7 +1431,13 @@ deploy_iphone() {
   fi
 
   if [ "$XCODE_SIGNING" -eq 1 ]; then
-    copy=$product   # Xcode signed it already
+    # Signed by Xcode already, and checked as the copy signed here is below: another id loses the TVs' pairings.
+    bid=$(signing bundle-id "$product" 2>>"$log")
+    if [ "$bid" != "$IPHONE_BUNDLE_ID" ]; then
+      iphone_failed "the built app is '$bid', not $IPHONE_BUNDLE_ID"
+      return 1
+    fi
+    copy=$product
   else
     step "iPhone: signing a copy"
     WORK=$(mktemp -d "$TMPROOT/woodruff-iphone.XXXXXX") || WORK=""
@@ -1928,6 +1956,8 @@ main() {
       iphone | iphones) DO_IPHONE=1 ;;
       tv | appletv | appletvs) DO_TV=1 ;;
       testflight) DO_TESTFLIGHT=1 ;;
+      # scripts/updater.py starts each release's deploy.sh with --help before installing it, and installs it only when
+      # that says 0: keep it doing nothing else, before here or after.
       -h | --help) usage; return 0 ;;
       *) say "Unknown argument: $opt"; usage; return 2 ;;
     esac

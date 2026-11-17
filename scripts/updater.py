@@ -84,6 +84,7 @@ COPY_TIMED_OUT = "asking it whether a film is playing timed out"
 RELEASE_BRANCH = "release"
 ROLES = ("hub", "follower")
 PYTHON = "/usr/bin/python3"
+BASH = "/bin/bash"           # macOS's bash 3.2, which deploy.sh is written for: it's run with it, and checked with it
 LAUNCHD_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 TESTING = "WOODRUFF_UPDATER_TESTING"   # set by the tests: install works off macOS, launchctl comes from PATH
 
@@ -193,6 +194,13 @@ def backoff(attempts):
 def due(record, now):
     when = parse_iso((record or {}).get("next_try"))
     return when is None or when <= now
+
+
+def needs(record, release):
+    """An iPhone (or Apple TV) still to be put on release: its record names another release, or names this one without
+    being up to date on it (a rollback to the release it was being updated from, when it may have another build since,
+    from TestFlight say). Not one left out for this release (retry false: a profile that doesn't list it)."""
+    return (record.get("commit") != release or record.get("state") != "current") and record.get("retry", True)
 
 
 def testing(environ):
@@ -908,11 +916,42 @@ class Updater(object):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def deploy_sh_runs(self, commit):
+        """The release's deploy.sh read and started by the bash every Mac runs it with (BASH, macOS's 3.2): bash -n,
+        then --help, which runs it up to reading its options and stops there. CI checks it with Linux's bash, which
+        takes what 3.2 refuses (&>>, |&, ;&), and once a release's deploy.sh is checked out it does every later
+        checkout itself: one that stops at once would keep this Mac where it is, even once the fix is released.
+        (None, True) when it parses and starts, (why, True) when it doesn't. (why, False) when it couldn't be told this
+        time: git couldn't show it, the check took longer than it may, or bash didn't start."""
+        status, source, err = self.git(["show", "%s:scripts/deploy.sh" % commit])
+        if status != 0:
+            return "couldn't read its scripts/deploy.sh (%s)" % one_line(err or "git exited %d" % status, 200), False
+        tmp = tempfile.mkdtemp(prefix="woodruff-check.")
+        try:
+            path = os.path.join(tmp, "deploy.sh")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(source)
+            for argv, what in (([BASH, "-n", path], "doesn't parse"), ([BASH, path, "--help"], "doesn't start")):
+                # (HOME given: deploy.sh reads it as it starts, under set -u. The check is of the script, not of the
+                # environment this runs in.)
+                status, out, err = self.env.run(argv, SMALL_TIMEOUT, cwd=tmp, env={"HOME": self.env.home})
+                if status == 0:
+                    continue
+                said = one_line(first_error(err or out) or "exit %d" % status, 200).replace(path, "scripts/deploy.sh")
+                if status in (124, 127):
+                    return "couldn't tell whether its scripts/deploy.sh runs with this Mac's %s (%s)" % (
+                        BASH, "it took over %d seconds" % SMALL_TIMEOUT if status == 124 else said), False
+                return "its scripts/deploy.sh %s with this Mac's %s (%s)" % (what, BASH, said), True
+            return None, True
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
     def release_problem(self, commit):
         """Why installing this release would leave this Mac unable to update again, or None: it has no
-        scripts/deploy.sh or scripts/updater.py, or its updater.py doesn't compile with the Python running this
-        (the LaunchAgent's /usr/bin/python3). Checked once per release, unless the check itself couldn't be done (it's
-        then done again at the next check, and the release isn't installed meanwhile): "checked" says it was."""
+        scripts/deploy.sh or scripts/updater.py, its updater.py or signing.py doesn't compile or start with the Python
+        running this (the LaunchAgent's /usr/bin/python3), or its deploy.sh doesn't parse or start with this Mac's bash
+        (deploy_sh_runs). Checked once per release, unless the check itself couldn't be done (it's then done again at
+        the next check, and the release isn't installed meanwhile): "checked" says it was."""
         rel = self.state.get("release") or {}
         if rel.get("commit") == commit and rel.get("checked"):
             return rel.get("problem")
@@ -934,6 +973,8 @@ class Updater(object):
                         sys.version_info[0], sys.version_info[1], one_line(exc, 200))
         if problem is None:
             problem, definite = self.scripts_run(commit)
+        if problem is None:
+            problem, definite = self.deploy_sh_runs(commit)
         if rel.get("commit") == commit and definite:
             rel.update(checked=True, problem=problem)
         return problem
@@ -1060,7 +1101,8 @@ class Updater(object):
             extra["WOODRUFF_DEPLOY_IDLE_UNTIL"] = str(int(idle_until.timestamp()))
         if keep_iphone_only:
             extra[KEEP_IPHONE_ONLY] = "1"
-        argv = [self.deploy_sh] + list(args) + ["--results", results]
+        # With the bash it's written for, as release_problem checked it (and needing no execute bit).
+        argv = [BASH, self.deploy_sh] + list(args) + ["--results", results]
         self.log("running deploy.sh %s (log %s)" % (" ".join(args), log))
         status, _, _ = self.env.run(argv, DEPLOY_TIMEOUT, cwd=self.repo, env=extra, output=log)
         try:
@@ -1192,7 +1234,9 @@ class Updater(object):
         phones = self.state["iphones"]
         if not phones:
             return not (ib.get("commit") == release and ib.get("state") == "ok")
-        return any(p.get("commit") != release and p.get("retry", True) for p in phones)
+        # Its record alone isn't enough: after a rollback one can name the release and have another build (install_kept
+        # asks it which build it has, and leaves one that already has the release's).
+        return any(needs(p, release) for p in phones)
 
     def apply_iphones(self, release, rows, status, log):
         """deploy.sh's iphone-build and iphone results."""
@@ -1218,7 +1262,7 @@ class Updater(object):
             when = now + timedelta(seconds=backoff(ib["attempts"]))
             ib.update(commit=release, state="failed", detail=sentence(detail), next_try=iso(when))
             for phone in st["iphones"]:
-                if phone.get("commit") != release:
+                if phone.get("commit") != release or phone.get("state") != "current":
                     phone.update(state="failed", next_try=iso(when),
                                  detail="The iPhone build failed: %s Next try at %s." % (sentence(detail), clock(when)))
             self.log("iPhone build: failed (try %d, next at %s): %s" % (ib["attempts"], iso(when),
@@ -1338,8 +1382,7 @@ class Updater(object):
         """Says so on each iPhone the build is about to be installed on (install_kept, right after it): one whose next
         try isn't due yet keeps what it says, and its time."""
         for phone in self.state["iphones"]:
-            if (phone.get("commit") != release and phone.get("retry", True) and
-                    (due(phone, self.now) or self.requested_now())):
+            if needs(phone, release) and (due(phone, self.now) or self.requested_now()):
                 phone.update(state="pending", detail="Building the iPhone app.")
 
     def phone_film(self, udid):
@@ -1360,7 +1403,14 @@ class Updater(object):
         return False, why
 
     def iphone_pass(self, release, built):
-        """The iPhones that don't have the release yet: from the kept copy, else by building it (iphone part)."""
+        """The iPhones that don't have the release yet: from the kept copy, else by building it (iphone part). Only once
+        the Mac app built from the release here (built_here), as for the Apple TVs and TestFlight: a release whose Mac
+        app doesn't build here goes nowhere else either. The iPhone app built alongside it is kept meanwhile."""
+        if not self.built_here(release):
+            for phone in self.state["iphones"]:
+                if needs(phone, release):
+                    phone.update(state="pending", detail="Waiting for the Mac app to build.")
+            return
         kept = self.kept_build(release)
         if kept is not None:
             self.install_kept(release, kept)
@@ -1370,7 +1420,7 @@ class Updater(object):
             return
         if self.battery_low():
             for phone in self.state["iphones"]:
-                if phone.get("commit") != release:
+                if phone.get("commit") != release or phone.get("state") != "current":
                     phone.update(state="pending", detail="Waiting for the Mac to charge before building.")
             return
         folder = os.path.join(self.files["builds"], release)
@@ -1680,8 +1730,7 @@ class Updater(object):
         self.testflight_pass(release)
         tf = st["testflight"]
         tf_ok = not self.testflight or (tf.get("commit") == release and tf.get("state") in ("ok", "skipped"))
-        if mac_ok and share_ok and tf_ok and not any(p.get("commit") != release and p.get("retry", True)
-                                           for p in st["iphones"] + st["appletvs"]):
+        if mac_ok and share_ok and tf_ok and not any(needs(p, release) for p in st["iphones"] + st["appletvs"]):
             self.log("up to date: %s, build %s" % (release[:12], self.release_build() or "?"))
 
     def hub_deploy(self, release):
@@ -1715,12 +1764,15 @@ class Updater(object):
         return with_iphone
 
     def link_pass(self, release):
-        """Publishes the release's kept iPhone app for the install link, once it's built. Never the updater's own
+        """Publishes the release's kept iPhone app for the install link, once it's built, and once the Mac app built
+        from the release here (built_here: what doesn't build here isn't published either). Never the updater's own
         failure: whatever goes wrong is noted and tried again later."""
         link = self.state["link"]
         if not self.install_link or not getattr(self.env, "gh", None):
             return
         if link.get("commit") == release and link.get("state") == "ok":
+            return
+        if not self.built_here(release):
             return
         kept = self.kept_build(release)
         if kept is None:
@@ -2079,7 +2131,10 @@ def cmd_run(env, args):
                 known = (updater.state.get("release") or {}).get("commit")
                 # Again for a new release, or (on a follower) for the shared build it's waiting for: it may have
                 # arrived in iCloud Drive since.
-                # Or someone pressed Check for Updates Now meanwhile.
+                # Or someone pressed Check for Updates Now meanwhile: its file is looked at afresh, against the time
+                # now (the check read it once, at its own time; launchd starts no other run while this one is alive).
+                updater._requested = None
+                updater.tick()
                 again = commit != known or updater.requested_now() or updater.shared_arrived(commit)
                 if error or not commit or not again:
                     continue
@@ -2140,8 +2195,13 @@ def cmd_install(env, args):
         print(BUSY)
         return 1
     try:
-        write_json(files["config"], {"role": args.role, "build_fallback": fallback, "repo": repo, "remote": remote,
-                                     "branch": RELEASE_BRANCH, "interval": args.interval})
+        # What else config.json says stays ("testflight", "install_link" or "appletv": false, added by hand): installing
+        # again sets only what install itself decides.
+        config = read_json(files["config"])
+        config = config if isinstance(config, dict) else {}
+        config.update(role=args.role, build_fallback=fallback, repo=repo, remote=remote, branch=RELEASE_BRANCH,
+                      interval=args.interval)
+        write_json(files["config"], config)
         os.makedirs(env.logs, exist_ok=True)
         write_plist(files["plist"], launchd_plist(env, repo, args.interval))
         env.run([env.launchctl, "bootout", service(env)], 60)   # fails when it isn't loaded yet; that's fine

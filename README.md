@@ -92,7 +92,8 @@ battery below 30% puts off building; installing a shared build still goes ahead.
 
 **The iPhones** get each release from the Mac Studio when they're on the home Wi-Fi while the Mac Studio is awake.
 The Mac Studio keeps trying until both have it, and it doesn't open the app on them. So keep the Mac Studio awake
-with its user logged in (a locked screen is fine).
+with its user logged in (a locked screen is fine). Like the Apple TVs, TestFlight and the install link, they get a
+release only once its Mac app has built on the Mac Studio: a release whose Mac app doesn't build there goes nowhere.
 
 **The Apple TVs** get each release from the Mac Studio too, over the home network (no cable, awake or asleep).
 Installing closes the app on an Apple TV, so the Mac Studio first asks each one whether a film is on screen (the app
@@ -121,7 +122,8 @@ Disk Access (System Settings > Privacy & Security > Full Disk Access, add `Pytho
 `python3 -c 'import sys; print(sys.executable)'`'s framework). macOS lets Terminal read iCloud Drive but not the
 updater when it runs by itself; without this, `status` says so and the Mac waits until someone runs it by hand.
 
-It saves its settings, adds a LaunchAgent for that Mac's user
+It saves its settings (running it again keeps what was added to its `config.json` by hand, such as
+`"testflight": false`), adds a LaunchAgent for that Mac's user
 (`~/Library/LaunchAgents/com.woodruff.family.updater.plist`), starts it and says what it did. If the checkout
 doesn't have `scripts/updater.py` yet, get it first with
 `git fetch origin claude/native-apps && git checkout claude/native-apps && git pull --ff-only origin claude/native-apps`.
@@ -204,11 +206,11 @@ A third way for an iPhone or iPad to get the newest build, for when it's away fr
 used. On the device, open <https://blakew316.github.io/Woodrufffamily/> in Safari and tap Install; iOS asks, then
 puts the newest build in the app's place.
 
-- After each release the Mac Studio's updater publishes the iPhone app it has just built as the files of one GitHub
-  release, `install-link`, on this repository: `WoodruffFamily.ipa`, `manifest.plist` (what iOS reads to install an
-  app from a web address) and `latest.json` (which build it is). The page is the `gh-pages` branch: one button whose
-  address is `itms-services://?action=download-manifest&url=` followed by the manifest's address. (That address
-  can't be tapped in a chat or a note, which is why there's a page.)
+- After each release the Mac Studio's updater publishes the iPhone app it has just built (once the release's Mac app
+  has built there too) as the files of one GitHub release, `install-link`, on this repository: `WoodruffFamily.ipa`,
+  `manifest.plist` (what iOS reads to install an app from a web address) and `latest.json` (which build it is). The
+  page is the `gh-pages` branch: one button whose address is `itms-services://?action=download-manifest&url=`
+  followed by the manifest's address. (That address can't be tapped in a chat or a note, which is why there's a page.)
 - It needs GitHub's command-line tool on the Mac Studio, signed in with an account that can write to this repository
   (`brew install gh`, then `gh auth login`). Without it nothing is published and nothing else changes.
 - The app is the one the Mac Studio installs at home: signed for the devices registered with the team, and it
@@ -236,7 +238,8 @@ puts the newest build in the app's place.
   is signed by a certificate with the same name and team as the installed app, which is what lets the new app read
   the TVs' pairings from the keychain.
 - `--expect <commit>` stops unless the checkout is at that commit. `--branch <name>` deploys `origin/<name>`,
-  checked out detached, instead of the newest `claude/native-apps`.
+  checked out detached, instead of the newest `claude/native-apps`; with both, it stops before the checkout moves
+  unless `origin/<name>` is at that commit.
 
 The updater keeps each Mac on the `release` build, so on a Mac that has it, deploy that by hand:
 `scripts/deploy.sh --branch release mac`. `scripts/deploy.sh --help` lists every option. A run by hand ends with a
