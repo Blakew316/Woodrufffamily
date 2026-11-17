@@ -619,13 +619,13 @@ final class NestAlerts {
         race.start(given: picture)
         let googleWait: Double = EventPicture.googleGives(camera) ? Self.pictureWait : 0
         return Task { [weak self] in
-            /// The alert with [got] as its picture, shown here and sent on: what its picture is, and whether it's cut
-            /// close on who or what was seen. [again]: the same alert with a better picture than it went out with,
-            /// quietly (no sound, no second banner, no second Live Activity); nil when that picture couldn't be read,
-            /// and nothing changed. [toTVs]: its picture goes to the Google TVs and the LG too (once per alert: the
-            /// first time it has one). On the main actor, as all it touches is (a function made inside the task isn't,
-            /// by itself).
-            @MainActor func show(_ got: (file: URL, source: EventPicture.Source)?, again: Bool, toTVs: Bool) async -> (picture: String, cut: Bool)? {
+            /// The alert with [got] as its picture, shown here and sent on: what its picture is, whether it's cut close
+            /// on who or what was seen, and its push to the iPhones, still going (nil when none went). [again]: the same
+            /// alert with a better picture than it went out with, quietly (no sound, no second banner, no second Live
+            /// Activity); nil when that picture couldn't be read, and nothing changed. [toTVs]: its picture goes to the
+            /// Google TVs and the LG too (once per alert: the first time it has one). On the main actor, as all it
+            /// touches is (a function made inside the task isn't, by itself).
+            @MainActor func show(_ got: (file: URL, source: EventPicture.Source)?, again: Bool, toTVs: Bool) async -> (picture: String, cut: Bool, push: Task<Void, Never>?)? {
                 if again {
                     c.sound = nil
                     c.interruptionLevel = .passive
@@ -715,15 +715,15 @@ final class NestAlerts {
                                                  event: event, clip: race.clip ?? clip, happened: happened)
                 }
                 self?.quietIfStale(c, happened: happened)
-                Notifier.deliver(c, id: id)
-                if !again { NestAlerts.noteAlerted(short, session: session, title: title) }
+                // (Its push, retries and all, goes on after this returns: the alert counts as sent once it has gone.)
+                let pushing = Notifier.deliver(c, id: id)
                 // The Google TVs' and the LG's card for it: its close-up, else the whole picture (the hub only).
                 if toTVs, !quiet, let forTVs = close ?? shown {
                     let kind = CameraEventMedia.alertKind(title)
                     TVCameraPicture.send(camera: camera, name: body, kind: kind == "event" ? "motion" : kind, event: event,
                                          session: eventSession, at: happened ?? received, cropped: close != nil, file: forTVs)
                 }
-                let result = (picture: what, cut: close != nil)
+                let result = (picture: what, cut: close != nil, push: pushing)
                 guard !quiet else { return result }
                 // The camera's page lists its last events: this one's picture is kept for it, and its clip (now, if
                 // Google's has come; else when it does, a few seconds after the event or in a later message).
@@ -791,6 +791,12 @@ final class NestAlerts {
                 Diagnostics.shared.noteAlert(line, at: shownAt)
                 if let session, self?.racing[session] === race { self?.racing[session] = nil }
             }
+            // Counted as alerted for (and its message acknowledged, as that waits for this) only once its push to the
+            // iPhones has gone, retries and all. Counted as it was handed over, a push still going when the app quit (an
+            // update) or the Mac's internet dropped never went, and the message Google sent again was taken for one
+            // already alerted: the iPhones with Woodruff closed got nothing, nor the doorbell's Live Activity.
+            await first?.push?.value
+            NestAlerts.noteAlerted(short, session: session, title: title)
         }
         #else
         return nil

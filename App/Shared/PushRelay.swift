@@ -272,15 +272,42 @@ final class PushRelay {
 
     // MARK: Mac: sending
 
-    /// Sends one alert to every iPhone (only on the Mac that's the sender; elsewhere nothing happens).
+    /// Sends one alert to every iPhone (only on the Mac that's the sender; elsewhere nothing happens). Returns the
+    /// sending, done once it has gone to every iPhone or given up (retries and all: up to half a minute), nil when
+    /// nothing is sent.
     /// [sound] false: a quiet update of an alert already shown (a camera's clip that came after it).
     /// [passive]: an update of an alert already shown (a camera's better picture): it replaces it in the list without
     /// lighting the screen or showing a second banner.
+    @discardableResult
     func relay(id: String, title: String, body: String, category: String? = nil, userInfo: [String: String] = [:], sound: Bool = true,
-               passive: Bool = false) {
-        guard isSender, !tokens.isEmpty else { return }
-        Task { await send(id: id, title: title, body: body, category: category, userInfo: userInfo, sound: sound, passive: passive) }
+               passive: Bool = false) -> Task<Void, Never>? {
+        guard isSender, !tokens.isEmpty else { return nil }
+        // Numbered now, in the order they're asked for (`superseded`).
+        sends += 1
+        latestSend[id] = sends
+        if latestSend.count > 200 {
+            let oldest = sends - 200
+            latestSend = latestSend.filter { $0.value > oldest }
+        }
+        let n = sends
+        return Task { await send(id: id, title: title, body: body, category: category, userInfo: userInfo, sound: sound, passive: passive, n: n) }
     }
+
+    /// How many alerts this Mac has sent, and the number of the latest send of each alert (by its id): a newer one, the
+    /// alert's update with a better picture, stops an older one's posts and retries (`superseded`).
+    @ObservationIgnored private var sends = 0
+    @ObservationIgnored private var latestSend: [String: Int] = [:]
+
+    /// Whether a newer send of the alert [id] than [n] has begun. Then [n]'s posts and retries stop: a first push retried
+    /// after its quieter update had gone could reach the iPhone after it, be taken there for a repeat, and put its older
+    /// picture back in the update's place (the update itself having been taken for the alert, sound and all).
+    private func superseded(_ id: String, _ n: Int?) -> Bool {
+        guard let n else { return false }
+        return (latestSend[id] ?? n) > n
+    }
+
+    /// The code a post that wasn't made has (a newer send of its alert had begun).
+    nonisolated private static let dropped = -1
 
     func sendTest() async {
         guard hasKey else { lastError = "Add the push key first."; return }
@@ -354,8 +381,9 @@ final class PushRelay {
         return min(max(r, 0), 3000)
     }
 
+    /// [n]: this send's number (`relay`): its posts stop once a newer send of the same alert has begun.
     private func send(id: String, title: String, body: String, category: String?, userInfo: [String: String], sound: Bool = true,
-                      passive: Bool = false) async {
+                      passive: Bool = false, n: Int? = nil) async {
         guard let auth = token() else { lastError = "The push key couldn’t be read. Add it again."; return }
         var payload = Self.payload(id: id, title: title, body: body, category: category, userInfo: userInfo, sound: sound, passive: passive)
         guard var data = Self.encoded(payload) else { return }
@@ -382,25 +410,27 @@ final class PushRelay {
             for (device, t) in targets {
                 g.addTask {
                     var env = t.env == "production" ? "production" : "development"
-                    var (code, reason) = await self.post(message, token: t, env: env, id: id, auth: auth)
+                    // (Each post is made only while no newer send of this alert has begun: `superseded`.)
+                    var (code, reason) = await self.post(message, token: t, env: env, id: id, auth: auth, n: n)
                     // It didn't get to Apple, or Apple was busy: once more a second later (the same alert: a second
                     // copy replaces the first).
                     if code == 0 || code == 429 || code >= 500 {
                         try? await Task.sleep(nanoseconds: 1_000_000_000)
-                        (code, reason) = await self.post(message, token: t, env: env, id: id, auth: auth)
+                        (code, reason) = await self.post(message, token: t, env: env, id: id, auth: auth, n: n)
                     }
                     // Still not to Apple at all (this Mac's internet out for a moment): twice more, 5 and then 20
                     // seconds on, rather than the iPhones never getting it.
                     for wait: UInt64 in [5, 20] where code == 0 {
                         try? await Task.sleep(nanoseconds: wait * 1_000_000_000)
-                        (code, reason) = await self.post(message, token: t, env: env, id: id, auth: auth)
+                        (code, reason) = await self.post(message, token: t, env: env, id: id, auth: auth, n: n)
                     }
                     var moved = false
                     // An address for the other service (an iPhone that signed up with the wrong one): try that one, and keep it.
                     if reason == "BadDeviceToken" {
                         let other = env == "production" ? "development" : "production"
-                        let (c2, r2) = await self.post(message, token: t, env: other, id: id, auth: auth)
-                        if c2 == 200 || r2 != "BadDeviceToken" { code = c2; reason = r2; env = other; moved = true }
+                        let (c2, r2) = await self.post(message, token: t, env: other, id: id, auth: auth, n: n)
+                        if c2 == Self.dropped { code = c2; reason = r2 }
+                        else if c2 == 200 || r2 != "BadDeviceToken" { code = c2; reason = r2; env = other; moved = true }
                     }
                     return Sent(device: device, name: t.name, env: env, code: code, reason: reason, moved: moved)
                 }
@@ -413,6 +443,8 @@ final class PushRelay {
             if r.moved { fixed[r.device] = r.env }
             Self.log.notice("push \(id, privacy: .public) to \(r.name, privacy: .public) (\(r.env, privacy: .public)): \(r.code) \(r.reason, privacy: .public)")
             if r.code == 200 { anySent = true; continue }
+            // Left to the newer send of it, which has its own retries: nothing failed.
+            if r.code == Self.dropped { continue }
             if r.code == 410 || r.reason == "BadDeviceToken" || r.reason == "Unregistered" { gone.append(r.device) }
             if r.code == 403 { jwt = nil }
             failure = "\(r.name): \(r.code == 0 ? r.reason : Self.explain(r.reason))"
@@ -547,9 +579,11 @@ final class PushRelay {
 
     /// One push to one iPhone on one of Apple's two services: the status code and Apple's reason ("OK" when sent;
     /// the error itself when it didn't get there, with code 0). [liveActivity] and [widgets]: that address instead of
-    /// the alerts', for the doorbell's Live Activity or the camera widgets.
+    /// the alerts', for the doorbell's Live Activity or the camera widgets. [n]: the alert's send it's part of: not made
+    /// (`dropped`) once a newer send of the same alert has begun.
     private func post(_ data: Data, token t: Token, env: String, id: String, auth: String, liveActivity: String? = nil,
-                      widgets: String? = nil) async -> (Int, String) {
+                      widgets: String? = nil, n: Int? = nil) async -> (Int, String) {
+        if superseded(id, n) { return (Self.dropped, "left to a newer send of it") }
         let host = env == "production" ? "api.push.apple.com" : "api.sandbox.push.apple.com"
         guard let url = URL(string: "https://\(host)/3/device/\(liveActivity ?? widgets ?? t.token)") else { return (0, "bad address") }
         var r = URLRequest(url: url, timeoutInterval: 20)
