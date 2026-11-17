@@ -58,11 +58,17 @@ final class SettingsSync {
     static let dataKeys = ["smartNames", "smartRooms", "smartExtraRooms", "goveeManualIPs", "extras", "hiddenAlerts", "pushTokens", "diagnostics",
                            "familyPairings", "atvRemote.paired", "smartSceneColors", "sonosRooms",
                            "scenes", "nestCameras", "tvHomeLayout"]
-    /// Plain preferences that travel (property-list values in UserDefaults): alert choices, the remote's click, and
-    /// Now Playing on the Lock Screen.
+    /// Plain preferences that travel (property-list values in UserDefaults): alert choices, the remote's click, Now
+    /// Playing and the appliances on the Lock Screen, Home's away line, and All Devices' Other.
     static let valueKeys = ["watch.source", "nest.alert.person", "nest.alert.motion", "nest.alert.doorbell", "nest.signedOut", "notifyFleet", "liveActivity", "remoteClick", "sonosSeed",
                             "scenes.filled", "vehicle.cameras", "vehicle.test", "vehicle.minConfidence", "vehicle.minChanged",
-                            "vehicle.maxChanged", "watch.cellularDownloads", "camera.native", "cameraShare.hosts"]
+                            "vehicle.maxChanged", "watch.cellularDownloads", "camera.native", "cameraShare.hosts",
+                            "applianceActivity", "home.awayNote", "allDevices.showOther"]
+    /// Preferences that began to travel after the family had set them on its devices, each with the value it comes
+    /// with. On the first look after that update each device's own counts as old, all of them as old as each other,
+    /// and between two the larger text stays ("true" over "false"): one still as it comes (saved anyway, by a switch
+    /// turned off and on again) would have undone a change made on another device. It only fills in (`firstStamp`).
+    static let lateDefaults: [String: String] = ["uv:applianceActivity": "true", "uv:home.awayNote": "true", "uv:allDevices.showOther": "false"]
 
     /// Saved settings kept entry by entry (one TV's name, one light's room, one paired TV), so two devices changing
     /// different entries at the same time both keep their change.
@@ -205,7 +211,7 @@ final class SettingsSync {
         seenGeneration = Keychain.generation
         // Settings from before syncing began count as old: they fill in what's missing elsewhere but never
         // replace anything set on another device (a new device mustn't overwrite the family's names and rooms).
-        for (k, v) in last where stamps[k] == nil && !v.isEmpty { stamps[k] = 1 }
+        for (k, v) in last where stamps[k] == nil && !v.isEmpty { stamps[k] = firstStamp(k, v) }
         saveStamps()
         watch()
         watchSignIns()
@@ -408,7 +414,16 @@ final class SettingsSync {
     }
 
     /// An item's age: its stamp, or never if it has no value and no stamp.
-    private func stamp(_ k: String) -> Double { stamps[k] ?? ((last[k] ?? "").isEmpty ? 0 : 1) }
+    private func stamp(_ k: String) -> Double {
+        if let s = stamps[k] { return s }
+        let v = last[k] ?? ""
+        return v.isEmpty ? 0 : firstStamp(k, v)
+    }
+
+    /// The stamp of a value that was here before it travelled: old (1), so it fills in what's missing elsewhere but
+    /// never replaces a change made on another device; older still (0.5) for one of `lateDefaults` that's as the
+    /// setting comes, which gives way to any device's own choice.
+    private func firstStamp(_ k: String, _ v: String) -> Double { Self.lateDefaults[k] == v ? 0.5 : 1 }
 
     /// A sign-in being tried here right now. Dreo and the Deco keep a new password while they try it and take it
     /// away again if it doesn't work: what they hold meanwhile isn't the family's, so it neither goes out nor
@@ -475,7 +490,7 @@ final class SettingsSync {
                 }
                 changed = true
             } else if !v.isEmpty && stamps[k] == nil {
-                stamps[k] = 1   // a key that just started travelling (a newly added TV) counts as old
+                stamps[k] = firstStamp(k, v)   // a key that just started travelling (a newly added TV) counts as old
                 stamped = true
             }
         }
