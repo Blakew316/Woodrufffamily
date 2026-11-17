@@ -21,6 +21,39 @@ final class LiveActivitySync {
     /// have found it).
     private var askedPicture: (title: String, at: Date)?
 
+    /// The Live Activity this app started and hasn't ended itself, with its TV and title. One that's gone though it
+    /// wasn't ended here was swiped off the Lock Screen (or ended by the system). Both kept on this device (they don't
+    /// travel with the family's settings): iOS often closes the app in the background.
+    private struct Shown: Codable, Equatable {
+        var id: String
+        var tvID: String
+        var title: String
+    }
+    /// A title swiped off the Lock Screen, on its TV, and when.
+    private struct Swiped: Codable, Equatable {
+        var tvID: String
+        var title: String
+        var at: Date
+    }
+    private var shown: Shown? = LiveActivitySync.load("liveActivity.shown") {
+        didSet { if shown != oldValue { LiveActivitySync.keep(shown, "liveActivity.shown") } }
+    }
+    /// Not put back for that title: only once something else plays on that TV, or a film's length on.
+    private var swiped: Swiped? = LiveActivitySync.load("liveActivity.swiped") {
+        didSet { if swiped != oldValue { LiveActivitySync.keep(swiped, "liveActivity.swiped") } }
+    }
+    private static let swipeLasts: TimeInterval = 3 * 3600
+
+    nonisolated private static func load<T: Decodable>(_ key: String) -> T? {
+        UserDefaults.standard.data(forKey: key).flatMap { try? JSONDecoder().decode(T.self, from: $0) }
+    }
+
+    nonisolated private static func keep<T: Encodable>(_ value: T?, _ key: String) {
+        if let value, let data = try? JSONEncoder().encode(value) { UserDefaults.standard.set(data, forKey: key) }
+        else { UserDefaults.standard.removeObject(forKey: key) }
+    }
+
+    /// Made as the app starts (`WoodruffApp.init`), also when a button starts it in the background with no window.
     private init() {
         // Lock Screen buttons (shared with the widgets extension) bring the Live Activity up to date through this.
         TVIntentActions.updateActivity = { fleet in await LiveActivitySync.shared.syncAndWait(fleet) }
@@ -47,7 +80,8 @@ final class LiveActivitySync {
             end()
             return
         }
-        // One the system ended or the family swiped away can't be updated: a new one is started instead.
+        // One the system ended or the family swiped away can't be updated: a new one is started instead (not for the
+        // title that was swiped away, below).
         let current = Activity<NowPlayingAttributes>.activities.first { $0.activityState == .active || $0.activityState == .stale }
         guard let p = tv.nowPlaying else {
             // Nothing to show: it ends in a moment (at once when told to, or when the activity is another TV's).
@@ -64,11 +98,23 @@ final class LiveActivitySync {
                 last = state
                 pending = Task { await current.update(ActivityContent(state: state, staleDate: state.staleDate)) }
             }
+            shown = Shown(id: current.id, tvID: tv.id, title: state.title)
         } else {
+            // The one started for this title is gone, though it wasn't ended here: the family swiped it off the Lock
+            // Screen. It isn't put back for the same title (it came back the next time Woodruff was opened).
+            if let s = shown, s.tvID == tv.id, s.title == state.title,
+               !Activity<NowPlayingAttributes>.activities.contains(where: { $0.id == s.id && ($0.activityState == .active || $0.activityState == .stale) }) {
+                swiped = Swiped(tvID: tv.id, title: state.title, at: Date())
+                shown = nil
+            }
+            if let w = swiped, w.tvID == tv.id, w.title == state.title, Date().timeIntervalSince(w.at) < Self.swipeLasts { return }
+            swiped = nil
             end()
-            last = state
-            _ = try? Activity.request(attributes: NowPlayingAttributes(tvID: tv.id),
-                                      content: ActivityContent(state: state, staleDate: state.staleDate))
+            if let started = try? Activity.request(attributes: NowPlayingAttributes(tvID: tv.id),
+                                                   content: ActivityContent(state: state, staleDate: state.staleDate)) {
+                last = state
+                shown = Shown(id: started.id, tvID: tv.id, title: state.title)
+            }
         }
         if state.art == nil { addPicture(fleet, p, tvID: tv.id, title: state.title) }
     }
@@ -96,6 +142,8 @@ final class LiveActivitySync {
         ending = nil
         last = nil
         askedPicture = nil
+        // Ended here: its going isn't a swipe.
+        shown = nil
         let all = Activity<NowPlayingAttributes>.activities
         guard !all.isEmpty else { return }
         // Kept as the last change, so a Lock Screen button's `syncAndWait` waits for it before the app sleeps again.
@@ -138,7 +186,10 @@ final class LiveActivitySync {
     private func needsUpdate(_ s: NowPlayingAttributes.ContentState) -> Bool {
         guard let l = last else { return true }
         if l.title != s.title || l.isPlaying != s.isPlaying || l.tvName != s.tvName || l.detail != s.detail || l.canSkip != s.canSkip { return true }
-        if let a = l.startedAt, let b = s.startedAt, abs(a.timeIntervalSince(b)) > 5 { return true }
+        // When it started counts only while it plays: paused, it's worked out as now less where it stopped, so it
+        // moves on with the clock, and a paused title was sent again every five seconds for nothing (a seek while
+        // paused shows in how far through it is, below).
+        if s.isPlaying, let a = l.startedAt, let b = s.startedAt, abs(a.timeIntervalSince(b)) > 5 { return true }
         if (l.startedAt == nil) != (s.startedAt == nil) { return true }
         if !s.isPlaying && abs(l.fraction - s.fraction) > 0.01 { return true }
         return false

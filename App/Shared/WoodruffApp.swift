@@ -118,6 +118,14 @@ struct WoodruffApp: App {
         SceneHook.run = { id in _ = await SceneRunner.run(id: id) }
         ControlHook.lights = { on in await ControlActions.lights(on) }
         ControlHook.sonosVolume = { up in await ControlActions.sonosVolume(up: up) }
+        // The Lock Screen's and the widgets' play and pause bring the Lock Screen player and the widgets up to date
+        // through this (`TVIntentActions.updateActivity`). A button can start the app in the background, with no
+        // window, where the window's start below never runs: set now, or that TV paused while both still showed it
+        // playing.
+        _ = LiveActivitySync.shared
+        // The doorbell's Live Activity, seen out to its minute however the app was started (the ring's alert wakes
+        // it in the background, with no window): it stayed on the Lock Screen for hours.
+        DoorbellActivitySync.shared.watch()
         // A fresh start never opens on Search with nothing typed: on Watch, whose library it searches.
         if UserDefaults.standard.string(forKey: "section") == AppSection.search.rawValue {
             UserDefaults.standard.set(AppSection.watch.rawValue, forKey: "section")

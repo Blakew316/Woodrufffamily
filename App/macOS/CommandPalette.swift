@@ -27,16 +27,22 @@ struct CommandPalette: View {
         }
         // Only what would do something right now: no Pause All with nothing playing, no Mute All with every TV off.
         let on = fleet.tvs.filter { $0.online && !$0.isUnpaired }
-        let playing = on.filter { $0.playing?.isPlaying == true }
+        // What's really playing (`nowPlaying`): not a TV that only shows an HDMI input, which Android reports as
+        // playing for as long as it's on, and whose play/pause would go to the box behind it.
+        let playing = on.filter { $0.nowPlaying?.isPlaying == true }
         if !playing.isEmpty {
             all.append(Item(id: "a-pause", title: "Pause All", detail: "Every TV that’s playing") {
                 MacActions.send("playpause", to: playing, fleet: fleet)
             })
         }
-        if !on.isEmpty {
-            all.append(Item(id: "a-mute", title: "Mute All", detail: "Every TV that’s on") {
-                MacActions.send("mute", to: on, fleet: fleet)
+        // Mute All mutes, never unmutes: only the TVs that can be muted for sure (`RemoteKeys.canMute`).
+        let mutable = on.filter { RemoteKeys.canMute($0, fleet: fleet) }
+        if !mutable.isEmpty {
+            all.append(Item(id: "a-mute", title: "Mute All", detail: mutable.count == on.count ? "Every TV that’s on" : "LG TVs that are on") {
+                MacActions.muteAll(mutable, fleet: fleet)
             })
+        }
+        if !on.isEmpty {
             all.append(Item(id: "a-home", title: "Woodruff Home on All", detail: "Every TV that’s on") {
                 MacActions.send("home", to: on, fleet: fleet, woodruffHome: true)
             })

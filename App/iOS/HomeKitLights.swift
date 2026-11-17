@@ -32,6 +32,9 @@ final class HomeKitLights: NSObject, HMHomeManagerDelegate, HMHomeDelegate, HMAc
     private(set) var ready = false
     private var homesRead = false
     var isStarted: Bool { manager != nil }
+    /// What's in Apple Home has been handed on at least once since the start (the Mac's helper waits for it before it
+    /// answers, rather than say there's nothing).
+    private(set) var published = false
 
     func start() {
         guard manager == nil, !Demo.isOn else { return }
@@ -141,17 +144,27 @@ final class HomeKitLights: NSObject, HMHomeManagerDelegate, HMHomeDelegate, HMAc
     private func noteAccess(_ m: HMHomeManager) {
         let s = m.authorizationStatus
         let problem: String?
+        // The Mac's own words in Woodruff Home Helper (an iPad-style app there): the Mac's Woodruff shows them as they
+        // are, and its button opens the helper.
         if s.contains(.restricted) {
             #if os(tvOS)
             problem = "Apple Home is restricted on this Apple TV. Allow it in Settings and the ecobee shows up here."
+            #elseif targetEnvironment(macCatalyst)
+            problem = "Apple Home is restricted on this Mac (System Settings → Screen Time → Content & Privacy). Allow it and the ecobee shows up in Woodruff."
             #else
             problem = "Apple Home is restricted on this iPhone (Screen Time → Content & Privacy Restrictions). Allow it and the ecobee shows up here."
             #endif
         } else if s.contains(.determined) && !s.contains(.authorized) {
+            #if targetEnvironment(macCatalyst)
+            problem = "Woodruff Home Helper isn’t allowed to use Apple Home. Open it and click Allow when the Mac asks, or turn it on in System Settings → Privacy & Security → HomeKit."
+            #else
             problem = "Woodruff isn’t allowed to use Apple Home. Open Settings and allow it (also under Privacy & Security → HomeKit), and the ecobee shows up here."
+            #endif
         } else if s.contains(.authorized) && m.homes.isEmpty {
             #if os(tvOS)
             problem = "This Apple TV isn’t in a home yet. Add it to your home in Settings → AirPlay and HomeKit, and the ecobee shows up here."
+            #elseif targetEnvironment(macCatalyst)
+            problem = "There’s no home in the Home app on this Mac yet. Set one up there and add the ecobee to it."
             #else
             problem = "There’s no home in the Home app on this iPhone yet. Set one up there and add the ecobee to it."
             #endif
@@ -245,7 +258,8 @@ final class HomeKitLights: NSObject, HMHomeManagerDelegate, HMHomeDelegate, HMAc
         // In a steady order (by id), and only when something changed: HomeKit reports often, and mostly nothing new.
         let devices = others.values.compactMap { self.device($0) }.sorted { $0.id < $1.id }
         if AccessoryStore.shared.fromHome != devices { AccessoryStore.shared.fromHome = devices }
-        if homesRead { ready = true }
+        // (Handed on for the Mac's helper only once the homes are read: an empty list before then isn't Apple Home's.)
+        if homesRead { ready = true; published = true }
     }
 
     // MARK: Other accessories

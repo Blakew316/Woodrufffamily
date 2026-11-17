@@ -254,6 +254,7 @@ enum WidgetSync {
     /// Called for every change to the TVs, the remote's TV, the speakers and the lights: saved a second after the first
     /// of a burst (as things are then), and only when something the widgets use changed.
     static func update(_ fleet: Fleet) {
+        watchLights(fleet)
         guard pending == nil else { return }
         pending = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 1_000_000_000)
@@ -310,6 +311,39 @@ enum WidgetSync {
             lastKey = key
             WidgetCenter.shared.reloadAllTimelines()
         }
+    }
+
+    /// Looks every 20 seconds at the lamps the widgets were handed.
+    private static var lightsLook: Task<Void, Never>?
+
+    /// The Speakers & Lights widget switches a lamp with a message over the Wi‑Fi that nothing confirms, and writes it
+    /// as switched straight away. The app hears from each lamp every five to fifteen seconds: when what the widgets
+    /// were handed still differs from what it hears at the next look, twenty seconds on, the switch never got there,
+    /// and the widget is put right. (The app saved only when its own lamps changed, so a lamp that didn't switch
+    /// showed lit in the widget for hours.)
+    private static func watchLights(_ fleet: Fleet) {
+        guard lightsLook == nil else { return }
+        lightsLook = Task { @MainActor in
+            var differed = false
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 20_000_000_000)
+                let home = SmartHome.shared
+                guard let handed = SharedStore.load()?.lights else { differed = false; continue }
+                let differs = switches(handed) != switches(home.lights)
+                if differs && differed {
+                    save(fleet, home)
+                    WidgetCenter.shared.reloadTimelines(ofKind: "com.woodruff.family.widget.home")
+                    differed = false
+                } else {
+                    differed = differs
+                }
+            }
+        }
+    }
+
+    /// Each lamp, on or off, by its id.
+    private static func switches(_ lights: [GoveeLight]) -> [String: Bool] {
+        Dictionary(lights.map { ($0.id, $0.on) }, uniquingKeysWith: { a, _ in a })
     }
 
     private static func save(_ fleet: Fleet, _ home: SmartHome) {

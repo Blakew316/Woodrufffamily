@@ -1280,11 +1280,17 @@ struct EveryTVSection: View {
     var body: some View {
         Section {
             row("Pause All", "Everything that’s playing") { await keyAll("playpause", onlyPlaying: true) }
-            row("Mute All", "Every TV that’s on") { await keyAll("mute") }
+            row("Mute All", muteReach) { await keyAll("mute") }
             row("Woodruff Home on All", "Every TV that’s on") { await keyAll("home") }
         } header: {
             Text("All TVs")
         }
+    }
+
+    /// Which TVs Mute All reaches: every TV that's on, unless some can't be muted for sure (`RemoteKeys.canMute`).
+    private var muteReach: String {
+        let on = fleet.tvs.filter { $0.online && !$0.isUnpaired }
+        return on.allSatisfy { RemoteKeys.canMute($0, fleet: fleet) } ? "Every TV that’s on" : "LG TVs that are on"
     }
 
     private func row(_ title: String, _ detail: String, _ run: @escaping () async -> Void) -> some View {
@@ -1313,8 +1319,12 @@ struct EveryTVSection: View {
         // every couple of seconds while the app is open, so this only waits after the app has been asleep.
         let fresh = fleet.refreshedAt.map { Date().timeIntervalSince($0) < 3 } ?? false
         if !fresh { await fleet.refresh() }
-        let targets = fleet.tvs.filter { $0.online && !$0.isUnpaired && (!onlyPlaying || $0.playing?.isPlaying == true) }
+        // What's really playing (`nowPlaying`, not a TV that only shows an HDMI input); for Mute All, only the TVs
+        // that can be muted for sure (`RemoteKeys.canMute`: the mute key flips, and unmuted a TV that was muted).
+        let on = fleet.tvs.filter { $0.online && !$0.isUnpaired }
+        let targets = on.filter { (!onlyPlaying || $0.nowPlaying?.isPlaying == true) && (key != "mute" || RemoteKeys.canMute($0, fleet: fleet)) }
         guard !targets.isEmpty else {
+            if key == "mute" && !on.isEmpty { fleet.say("No LG TV Is On", "Only LG TVs can be muted from here for now."); return }
             fleet.say(onlyPlaying ? "Nothing Is Playing" : "No TV Is On", onlyPlaying ? "No TV is playing anything right now." : "Every TV is off or out of reach.")
             return
         }
@@ -1331,7 +1341,9 @@ struct EveryTVSection: View {
     /// Presses [key] on [tv]: nil when it went through, else what went wrong.
     @MainActor private static func press(_ key: String, on tv: FleetTV, fleet: Fleet) async -> String? {
         do {
-            // As the remote sends it; Woodruff Home stays Woodruff's (not an Android TV's own home screen).
+            // As the remote sends it; Woodruff Home stays Woodruff's (not an Android TV's own home screen). Mute All
+            // mutes, never flips.
+            if key == "mute" { try await RemoteKeys.mute(tv, fleet: fleet); return nil }
             try await RemoteKeys.press(key, on: tv, fleet: fleet, android: key != "home")
             return nil
         } catch let e as RemoteKeys.Failure {

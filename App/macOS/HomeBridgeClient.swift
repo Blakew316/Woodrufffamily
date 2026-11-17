@@ -127,8 +127,14 @@ final class HomeBridgeClient {
         do {
             let (data, response) = try await session.data(for: req)
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            // It answered: running, so never started again for this, whatever it said.
             misses = 0
             if code == 204 { return }
+            // Still reading Apple Home (it has only just started): what's shown stays as it is until it has.
+            if code == 503 {
+                if status == .notAnswering { status = .starting }
+                return
+            }
             // Turned away (a helper started again has a new secret): its file is read again next time.
             if code != 200 { bridgeInfo = nil }
             guard code == 200, let state = try? JSONDecoder().decode(HomeBridge.State.self, from: data) else { return }
@@ -177,6 +183,15 @@ final class HomeBridgeClient {
     }
 
     // MARK: Changes
+
+    /// Has the helper ask Apple Home again, as the iPhone app asks it itself: one accessory ([device]: its page or
+    /// controls just opened, or pulled down), every accessory from the start ([reload]: Devices pulled down, Look
+    /// Again), else every value. (The Mac never asked: a value Apple Home didn't send the helper by itself stayed
+    /// wrong until the next change.) What comes of it arrives with the next look, every couple of seconds.
+    func refresh(device: String? = nil, reload: Bool = false) {
+        guard loop != nil else { return }
+        Task { _ = await post("/refresh", HomeBridge.RefreshRequest(id: device, reload: reload ? true : nil)) }
+    }
 
     func send(device id: String, _ command: DeviceCommand) {
         Task {
@@ -255,7 +270,8 @@ struct HomeBridgeStatusView: View {
         case .notInstalled:
             return "Apple Home reaches Woodruff on the Mac through \(HomeBridge.helperName), which isn’t installed on this Mac yet."
         case .needsAccess(let problem):
-            return problem + " Open \(HomeBridge.helperName) and click Allow when the Mac asks."
+            // The helper's own words, which say what to do on the Mac (they said "click Allow" for every problem).
+            return problem
         case .connected(let n):
             return "Apple Home is connected through \(HomeBridge.helperName) (\(n) accessories)."
         case .notAnswering:
