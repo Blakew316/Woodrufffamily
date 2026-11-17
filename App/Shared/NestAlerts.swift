@@ -45,6 +45,12 @@ final class NestAlerts {
     private var own: String?
     /// When a listen last worked (the Mac's watchdog checks this).
     private(set) var lastHeard: Date?
+    /// When Google last answered anything asked here about the alerts. A listen that times out counts as one that worked
+    /// (a long listen without news ends that way), and so does one down a connection that died: only this tells the two
+    /// apart (the Mac's watchdog checks it too).
+    private(set) var lastAnswer: Date?
+    /// Whether Google has answered in the last [seconds].
+    func answered(within seconds: TimeInterval) -> Bool { lastAnswer.map { Date().timeIntervalSince($0) < seconds } ?? false }
     private var seen: [String: Date] = [:]
     /// The alert that went out for each event session: the newer cameras send the event's clip a few seconds later,
     /// in a second message for the same session, and it's added to that alert then.
@@ -166,7 +172,17 @@ final class NestAlerts {
         } catch let e as URLError where e.code == .timedOut || e.code == .networkConnectionLost {
             // A long listen that ended without news (or a phone's connection changing): normal, and listened again.
             beat(received: 0)
+            #if os(macOS)
+            // One down a connection that died ends the same way (a network change can leave one stalled, every listen
+            // then timing out with "On" said and nothing heard). So while no listen brings an answer, Google is asked
+            // for this device's subscription every few minutes: a quick look, answered at once when Google is there
+            // (`lastAnswer`, which the watchdog checks).
+            if !answered(within: 240), let own { _ = try? await call("GET", own) }
+            if Task.isCancelled { return false }
+            status = answered(within: 600) ? "On" : "No answer from Google"
+            #else
             status = "On"
+            #endif
             lastHeard = Date()
             return true
         } catch {
@@ -270,6 +286,8 @@ final class NestAlerts {
             r.httpBody = try JSONSerialization.data(withJSONObject: body)
         }
         let (d, resp) = try await URLSession.shared.data(for: r)
+        // Google answered (whatever it said: the way to it works).
+        lastAnswer = Date()
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         if let said = (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Date"), let at = Self.httpDate.date(from: said) {
             googleClock = (at, Date())
