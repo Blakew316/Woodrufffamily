@@ -969,6 +969,64 @@ final class DriveLibrary: WatchSource {
     /// look a minute later.
     private(set) var syncedChanges = 0
 
+    /// The other devices' files as last merged here since the app opened (their id → Drive's modifiedTime), as the TVs
+    /// keep theirs: one that hasn't changed since isn't downloaded again. (Every device's whole file was, every few
+    /// minutes, on every device.)
+    @ObservationIgnored private var seen: [String: String] = [:]
+    /// The ✓s and ✓s taken off in each of those files, by its id: what another device still holds (`trimMarks`).
+    @ObservationIgnored private var othersMarks: [String: Set<String>] = [:]
+
+    /// Another device's file not changed in this long is left out (an old install, a TV long gone), as the TVs leave it
+    /// out, so every device goes by the same files. Its old places came back into Continue Watching once their removals
+    /// were no longer among the newest kept.
+    private static let staleAfter: TimeInterval = 60 * 86_400
+    /// The ✓s kept, newest first, as the TVs keep theirs: 4000, and 2000 taken off (`trimMarks`).
+    private static let keptMarks = 4000
+    private static let keptUnmarks = 2000
+
+    /// Drive's modifiedTime ("2026-11-17T02:18:04.123Z") as a date; nil when it can't be read.
+    private static func driveTime(_ s: String) -> Date? {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = f.date(from: s) { return d }
+        f.formatOptions = [.withInternetDateTime]
+        return f.date(from: s)
+    }
+
+    /// The ✓s and ✓s taken off in a device's file (Drive videos' only, as they're merged).
+    private static func markKeys(_ file: [String: Any]) -> Set<String> {
+        var out = Set<String>()
+        for part in ["watched", "unwatched"] {
+            for k in (file[part] as? [String: Any] ?? [:]).keys where k.hasPrefix("drive:") { out.insert(k) }
+        }
+        return out
+    }
+
+    /// Why a device's file couldn't be read. (Google's daily limit is worded for a film.)
+    private static func unreadWhy(_ error: Error) -> String {
+        let m = error.localizedDescription
+        return m == GoogleDrive.thisFilmRefused ? "Google Drive won’t send them right now (its daily limit)." : m
+    }
+
+    /// The ✓s kept to as many as the TVs keep (the newest `keptMarks`, and `keptUnmarks` taken off), so the files stop
+    /// growing: only when that drops no mark another device's file still holds ([held]; nil while not every one has been
+    /// read since the app opened). One another device holds is still needed there, and came back with its next file.
+    /// Otherwise they're all left as they are. True when some were dropped.
+    private func trimMarks(heldElsewhere held: Set<String>?) -> Bool {
+        func overflow(_ marks: [String: Double], _ keep: Int) -> [String] {
+            guard marks.count > keep else { return [] }
+            return marks.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }.dropFirst(keep).map(\.key)
+        }
+        let marks = overflow(saved.watched, Self.keptMarks)
+        let unmarks = overflow(saved.unwatched, Self.keptUnmarks)
+        guard !marks.isEmpty || !unmarks.isEmpty, let held,
+              !marks.contains(where: held.contains), !unmarks.contains(where: held.contains) else { return false }
+        for k in marks { saved.watched[k] = nil }
+        for k in unmarks { saved.unwatched[k] = nil }
+        unsynced = true
+        return true
+    }
+
     /// Reads every TV's progress file, merges them in (per title the newest wins; a removal at least as new as the
     /// progress takes it away), then writes this device's file for the TVs to read. One at a time: asked while one is
     /// under way (Watch opening as the app came back on screen and started one), that one is waited for, as what the
@@ -995,34 +1053,77 @@ final class DriveLibrary: WatchSource {
         do {
             // Every device's file, newest first, page after page: only the first hundred, in no set order, were read,
             // and a device whose file wasn't among them was never heard from.
-            var files: [(id: String, name: String)] = []
+            var files: [(id: String, name: String, modified: String)] = []
             var pageToken: String?
             for _ in 0..<10 {
                 let list = try await GoogleDrive.get(appDataList(pageToken))
-                files += (list["files"] as? [[String: Any]] ?? []).compactMap { f -> (id: String, name: String)? in
+                files += (list["files"] as? [[String: Any]] ?? []).compactMap { f -> (id: String, name: String, modified: String)? in
                     guard let id = f["id"] as? String, let name = f["name"] as? String else { return nil }
-                    return (id, name)
+                    return (id, name, f["modifiedTime"] as? String ?? "")
                 }
                 pageToken = list["nextPageToken"] as? String
                 if pageToken == nil { break }
             }
             let mine = "woodruff-app-\(deviceID).json"
             if saved.syncFile == nil { saved.syncFile = files.first { $0.name == mine }?.id }
+            // The library here started afresh (or signed in again): nothing of the others' is here, so every file is read.
+            let first = saved.synced == nil
+            if first { seen = [:]; othersMarks = [:] }
             var others: [[String: Any]] = []
-            // This device's own file too, the first time after the library here was started afresh (on Apple TV it's
-            // kept where tvOS may clear it): its places and watched marks were otherwise lost, and its copy in Drive
-            // written over with only the others'.
-            for f in files where (f.name != mine || saved.synced == nil) && f.name.hasPrefix("woodruff-") && f.name.hasSuffix(".json") {
-                if let j = try? await download(f.id) { others.append(j) }
+            // Files that couldn't be read (Google refusing them, a timeout): counted, said, and read again with the next
+            // share. Each was skipped without a word, and the rows quietly stopped matching that device's.
+            var unread = 0
+            var why: String?
+            var ownUnread = false
+            // The other devices' files that count: changed in the last 60 days.
+            var live: Set<String> = []
+            let staleBefore = Date().addingTimeInterval(-Self.staleAfter)
+            for f in files where f.name.hasPrefix("woodruff-") && f.name.hasSuffix(".json") {
+                let own = f.name == mine
+                if own {
+                    // This device's own file too, the first time after the library here was started afresh (on Apple TV
+                    // it's kept where tvOS may clear it): its places and watched marks were otherwise lost, and its copy
+                    // in Drive written over with only the others'.
+                    guard first else { continue }
+                } else {
+                    if let at = Self.driveTime(f.modified), at < staleBefore { continue }
+                    live.insert(f.id)
+                    // Not changed since it was last merged: nothing new in it.
+                    if !f.modified.isEmpty, seen[f.id] == f.modified { continue }
+                }
+                do {
+                    let j = try await download(f.id)
+                    others.append(j)
+                    if !own {
+                        seen[f.id] = f.modified
+                        othersMarks[f.id] = Self.markKeys(j)
+                    }
+                } catch {
+                    unread += 1
+                    if why == nil { why = Self.unreadWhy(error) }
+                    if own { ownUnread = true }
+                }
             }
+            // Files no longer there, or left out now: forgotten.
+            seen = seen.filter { live.contains($0.key) }
+            othersMarks = othersMarks.filter { live.contains($0.key) }
             // Something new from the others: Watch shows it now, not after this device's own file has gone up.
-            if merge(others) { syncedChanges += 1 }
-            // Uploaded only when something here changed (or there's no file yet).
-            if unsynced || saved.syncFile == nil {
+            var news = merge(others)
+            // What the other devices' files hold, once every one of them has been read since the app opened.
+            var held: Set<String>?
+            if live.allSatisfy({ othersMarks[$0] != nil }) {
+                held = othersMarks.values.reduce(into: Set<String>()) { $0.formUnion($1) }
+            }
+            if trimMarks(heldElsewhere: held) { news = true }
+            if news { syncedChanges += 1 }
+            // Uploaded only when something here changed (or there's no file yet). Never over this device's own file when
+            // it couldn't be read on this first look: its places and ✓s would go with it.
+            if (unsynced || saved.syncFile == nil) && !ownUnread {
                 unsynced = false
                 do { saved.syncFile = try await upload(mine) } catch { unsynced = true; throw error }
             }
-            saved.synced = nowMS
+            // Shared only once every file was read: otherwise it goes again with Watch's next look, not minutes later.
+            if unread == 0 { saved.synced = nowMS }
             if !copiesLookedAt {
                 copiesLookedAt = true
                 Task {
@@ -1036,13 +1137,20 @@ final class DriveLibrary: WatchSource {
             let matched = await resolveContexts()
             let lost = await dropLost()
             if matched || lost { syncedChanges += 1 }
-            // What was taken out goes to the TVs at once: this device's file is written again.
-            if lost {
+            // What was taken out goes to the TVs at once: this device's file is written again (not over one unread).
+            if lost && !ownUnread {
                 unsynced = false
                 do { saved.syncFile = try await upload(mine) } catch { unsynced = true; throw error }
                 store()
             }
-            if syncProblem != nil { syncProblem = nil }
+            if unread > 0, let why {
+                // Said in Settings → Watch ("Continue Watching isn't syncing: …") and in the log.
+                let problem = "Couldn’t read \(unread == 1 ? "one device’s" : "\(unread) devices’") progress. " + why
+                if syncProblem != problem { syncProblem = problem }
+                Self.syncLog.error("Continue Watching sync: \(problem, privacy: .public)")
+            } else if syncProblem != nil {
+                syncProblem = nil
+            }
         } catch {
             // Tried again next time Watch opens or something stops playing; said in Settings → Watch, and in the log
             // (it failed without a word, and Continue Watching just stopped matching the other devices').
