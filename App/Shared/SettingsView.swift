@@ -1292,10 +1292,9 @@ struct EveryTVSection: View {
         }
     }
 
-    /// Which TVs Mute All reaches: every TV that's on, unless some can't be muted for sure (`RemoteKeys.canMute`).
+    /// Which TVs Mute All reaches: every TV that's on, unless some can't be muted for sure (`RemoteKeys.muteReach`).
     private var muteReach: String {
-        let on = fleet.tvs.filter { $0.online && !$0.isUnpaired }
-        return on.allSatisfy { RemoteKeys.canMute($0, fleet: fleet) } ? "Every TV that’s on" : "LG TVs that are on"
+        RemoteKeys.muteReach(fleet.tvs.filter { $0.online && !$0.isUnpaired }, fleet: fleet)
     }
 
     private func row(_ title: String, _ detail: String, _ run: @escaping () async -> Void) -> some View {
@@ -1329,7 +1328,11 @@ struct EveryTVSection: View {
         let on = fleet.tvs.filter { $0.online && !$0.isUnpaired }
         let targets = on.filter { (!onlyPlaying || $0.nowPlaying?.isPlaying == true) && (key != "mute" || RemoteKeys.canMute($0, fleet: fleet)) }
         guard !targets.isEmpty else {
-            if key == "mute" && !on.isEmpty { fleet.say("No LG TV Is On", "Only LG TVs can be muted from here for now."); return }
+            if key == "mute" && !on.isEmpty {
+                // Every TV that's on needs a newer Woodruff before it can be muted for sure (`RemoteKeys.takesMuteOn`).
+                fleet.say("No TV Can Be Muted", RemoteKeys.names(on.map(\.name)) + " can’t be muted from here yet.")
+                return
+            }
             fleet.say(onlyPlaying ? "Nothing Is Playing" : "No TV Is On", onlyPlaying ? "No TV is playing anything right now." : "Every TV is off or out of reach.")
             return
         }

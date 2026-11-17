@@ -774,17 +774,68 @@ enum RemoteKeys {
     }
 
     /// Whether [tv] can be muted for sure, staying muted if it already is (Mute All): an LG connected directly, whose
-    /// mute is set, not flipped. Every other way to a TV's mute (an Android TV's remote, its key 164, or Woodruff on
-    /// the TV) only flips it, and none says whether the TV is muted: Mute All leaves those TVs as they are rather than
-    /// unmute one.
+    /// mute is set, not flipped, or a TV whose Woodruff takes "muteon" (`takesMuteOn`). The other ways to a TV's mute
+    /// (an Android TV's remote, its key 164, or Woodruff's "mute" key) only flip it, and none says whether the TV is
+    /// muted: Mute All leaves a TV it can't mute for sure as it is rather than unmute one.
     static func canMute(_ tv: FleetTV, fleet: Fleet) -> Bool {
-        !(fleet.extras[tv.id]?.lgHost ?? "").isEmpty
+        !(fleet.extras[tv.id]?.lgHost ?? "").isEmpty || takesMuteOn(tv, fleet: fleet)
     }
 
-    /// Mutes [tv] for Mute All: never a flip, so one that's already muted stays muted (see `canMute`).
+    /// The first builds whose Woodruff takes "muteon": Google TVs (2.0.N, N its build) and LG TVs (webos-N) count apart.
+    private static let googleMuteOn = WoodruffVersion("2.0.192")!
+    private static let lgMuteOn = WoodruffVersion("2.0.44")!
+
+    /// Whether Woodruff on [tv] mutes it for sure ("muteon": muted, never flipped, and one muted already left alone), by
+    /// its version: Google TVs from 2.0.192, LG TVs from 2.0.44. A TV whose kind isn't known yet goes by the Google TVs'
+    /// number, which the LG's builds are far behind. Older builds turn the key down and change nothing.
+    static func takesMuteOn(_ tv: FleetTV, fleet: Fleet) -> Bool {
+        guard let v = WoodruffVersion(tv.version) else { return false }
+        return v >= (fleet.platform(of: tv) == .webOS ? lgMuteOn : googleMuteOn)
+    }
+
+    /// Mutes [tv] for Mute All: never a flip, so one that's already muted stays muted (see `canMute`). LG direct control
+    /// where it's connected; otherwise, or when that doesn't answer, Woodruff on the TV ("muteon").
     static func mute(_ tv: FleetTV, fleet: Fleet) async throws {
-        guard let lg = fleet.lg(for: tv) else { throw Failure.cantMute(tv.name) }
-        try await lg.setMute(true)
+        if let lg = fleet.lg(for: tv) {
+            do {
+                try await lg.setMute(true)
+                return
+            } catch {
+                guard takesMuteOn(tv, fleet: fleet), fleet.client(for: tv) != nil else { throw error }
+            }
+        }
+        guard takesMuteOn(tv, fleet: fleet) else { throw Failure.cantMute(tv.name) }
+        guard let c = fleet.client(for: tv) else { throw Failure.unreachable(tv.name) }
+        do {
+            try await c.key("muteon")
+        } catch let e as TVError where e.status == 400 && turnedDownAsUnknown(e) {
+            // A build without "muteon" after all (one re-released under a newer number): it changed nothing.
+            throw Failure.cantMute(tv.name)
+        }
+    }
+
+    /// How a Woodruff without "muteon" answers it, or a hub passes that on: an LG says "Unknown key"; a Google TV takes
+    /// it for a key press, "Woodruff Family isn't on the TV screen". A build that has it never says either for it.
+    private static func turnedDownAsUnknown(_ e: TVError) -> Bool {
+        let words = e.localizedDescription
+        return words.contains("Unknown key") || words.contains("on the TV screen")
+    }
+
+    /// What Mute All reaches of [on] (the TVs that are on), in a few words: every one; the LG TVs, while no other TV's
+    /// Woodruff can mute it yet (as it always said); or every one except those it can't mute for sure, by name.
+    static func muteReach(_ on: [FleetTV], fleet: Fleet) -> String {
+        let left = on.filter { !canMute($0, fleet: fleet) }
+        if left.isEmpty { return "Every TV that’s on" }
+        let isLG = { (t: FleetTV) in fleet.platform(of: t) == .webOS || !(fleet.extras[t.id]?.lgHost ?? "").isEmpty }
+        if !left.contains(where: isLG) && !on.contains(where: { canMute($0, fleet: fleet) && !isLG($0) }) { return "LG TVs that are on" }
+        if left.count == on.count { return names(left.map(\.name)) + " can’t be muted from here yet" }
+        return "Every TV that’s on except " + names(left.map(\.name))
+    }
+
+    /// "Den", "Den and Kitchen", "Den, Kitchen and Office".
+    static func names(_ list: [String]) -> String {
+        guard list.count > 1 else { return list.first ?? "" }
+        return list.dropLast().joined(separator: ", ") + " and " + list[list.count - 1]
     }
 
     /// Keys that don't change what's on, so the TV isn't asked again after them.
