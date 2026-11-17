@@ -17,6 +17,11 @@ final class Diagnostics: NSObject {
     private static let keptPerDevice = 12
     /// The camera alerts' lines are kept apart, as many again: a busy camera's alerts don't push a crash out.
     private static let alertsKept = 12
+    /// So are the problems Apple reports (crashes, freezes, CPU, disk writes, slow launches), as many again: the lines on
+    /// how films played, timings and stutters (one with every film any TV starts) pushed them out within a day or two.
+    private static let problemsKept = 12
+    /// The lines that aren't problems (Settings' "Crashes and Freezes" counts the rest: `SpeedRows`).
+    private static let notes: Set<String> = ["Stall", "Timing", "Playback", "Alert"]
 
     struct Report: Codable, Equatable {
         var at: Double
@@ -139,9 +144,10 @@ final class Diagnostics: NSObject {
         let before = list
         for r in new where !list.contains(r) { list.append(r) }
         list.sort { $0.at > $1.at }
+        let problems = list.filter { !Self.notes.contains($0.kind) }.prefix(Self.problemsKept)
         let alerts = list.filter { $0.kind == "Alert" }.prefix(Self.alertsKept)
-        let rest = list.filter { $0.kind != "Alert" }.prefix(Self.keptPerDevice)
-        list = (Array(rest) + Array(alerts)).sorted { $0.at > $1.at }
+        let rest = list.filter { Self.notes.contains($0.kind) && $0.kind != "Alert" }.prefix(Self.keptPerDevice)
+        list = (Array(problems) + Array(rest) + Array(alerts)).sorted { $0.at > $1.at }
         // Nothing new (Apple's past reports, kept already): nothing is saved or sent on again.
         guard list != before else { return }
         var family = Saved.load(Self.key, as: [String: String].self) ?? [:]
