@@ -1,4 +1,5 @@
 import Foundation
+import os
 import SwiftUI
 import WoodruffKit
 
@@ -173,6 +174,8 @@ final class DriveLibrary: WatchSource {
     private var saved: Saved
     private(set) var busy = false
     private(set) var error: String?
+    /// Why the last sharing of progress with the family's other devices failed (`sync`); nil once it works.
+    private(set) var syncProblem: String?
     @ObservationIgnored private var refreshing: Task<Void, Never>?
     @ObservationIgnored private var storing: Task<Void, Never>?
     @ObservationIgnored private var filling = false
@@ -964,10 +967,18 @@ final class DriveLibrary: WatchSource {
         syncing = true
         defer { syncing = false }
         do {
-            let list = try await GoogleDrive.get(appDataList())
-            let files = (list["files"] as? [[String: Any]] ?? []).compactMap { f -> (id: String, name: String)? in
-                guard let id = f["id"] as? String, let name = f["name"] as? String else { return nil }
-                return (id, name)
+            // Every device's file, newest first, page after page: only the first hundred, in no set order, were read,
+            // and a device whose file wasn't among them was never heard from.
+            var files: [(id: String, name: String)] = []
+            var pageToken: String?
+            for _ in 0..<10 {
+                let list = try await GoogleDrive.get(appDataList(pageToken))
+                files += (list["files"] as? [[String: Any]] ?? []).compactMap { f -> (id: String, name: String)? in
+                    guard let id = f["id"] as? String, let name = f["name"] as? String else { return nil }
+                    return (id, name)
+                }
+                pageToken = list["nextPageToken"] as? String
+                if pageToken == nil { break }
             }
             let mine = "woodruff-app-\(deviceID).json"
             if saved.syncFile == nil { saved.syncFile = files.first { $0.name == mine }?.id }
@@ -1000,10 +1011,17 @@ final class DriveLibrary: WatchSource {
                 do { saved.syncFile = try await upload(mine) } catch { unsynced = true; throw error }
                 store()
             }
+            if syncProblem != nil { syncProblem = nil }
         } catch {
-            // Tried again next time Watch opens or something stops playing.
+            // Tried again next time Watch opens or something stops playing; said in Settings → Watch, and in the log
+            // (it failed without a word, and Continue Watching just stopped matching the other devices').
+            let why = error.localizedDescription
+            if syncProblem != why { syncProblem = why }
+            Self.syncLog.error("Continue Watching sync failed: \(why, privacy: .public)")
         }
     }
+
+    nonisolated private static let syncLog = Logger(subsystem: "com.woodruff.family", category: "watch")
 
     private var deviceID: String {
         if let d = UserDefaults.standard.string(forKey: "watch.deviceID") { return d }
@@ -1012,10 +1030,12 @@ final class DriveLibrary: WatchSource {
         return d
     }
 
-    private func appDataList() -> URL {
+    private func appDataList(_ pageToken: String? = nil) -> URL {
         var c = URLComponents(string: GoogleDrive.filesBase)!
         c.queryItems = [.init(name: "spaces", value: "appDataFolder"), .init(name: "pageSize", value: "100"),
-                        .init(name: "fields", value: "files(id,name,modifiedTime)")]
+                        .init(name: "orderBy", value: "modifiedTime desc"),
+                        .init(name: "fields", value: "nextPageToken,files(id,name,modifiedTime)")]
+        if let pageToken { c.queryItems?.append(.init(name: "pageToken", value: pageToken)) }
         return c.url!
     }
 

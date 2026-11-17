@@ -17,6 +17,13 @@ public struct TVClient: Sendable {
         self.routeID = routeID
     }
 
+    /// Tells this TV that the Apple TV plugged into it has Woodruff on its screen, for the next [seconds] ([on] false:
+    /// not any more). The TV's own Woodruff then leaves the cameras' alerts to the Apple TV's pill instead of drawing
+    /// its own card over it. A TV from before this answers 404, which changes nothing.
+    public func appleTvOnScreen(_ on: Bool, for seconds: Int = 25) async throws {
+        _ = try await t.post("/api/appletv", on ? ["on": true, "for": seconds] : ["on": false], timeout: 4)
+    }
+
     /// Tells the app's running `Fleet` that this TV was just asked to change what it plays (or whether it's on),
     /// so it asks the TV again right away, and a moment later, instead of on its next round: what's playing,
     /// play/pause and position show the change at once on every screen. [target] says which TV when it isn't

@@ -85,9 +85,42 @@ final class TVAlerts {
         loop = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.poll()
+                if let self { self.tellScreen(!self.held) }
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
         }
+    }
+
+    // MARK: The TV this Apple TV is plugged into
+
+    /// The TV last told that Woodruff is on its screen here (Settings → Watch → This Apple TV's Screen), and when.
+    /// Told every few seconds while it is: the TV's own Woodruff then leaves the cameras' alerts to this pill. Both
+    /// showed, the TV's card over the Apple TV's pill.
+    @ObservationIgnored private var toldScreenID: String?
+    @ObservationIgnored private var toldScreenAt = Date.distantPast
+    private static let tellEvery: TimeInterval = 10
+    /// How long the TV takes it for (it's told again well before).
+    private static let tellFor = 25
+
+    /// Tells the TV Woodruff is on its screen here ([on]), at most every few seconds; or, once, that it isn't any more
+    /// (the app put away, the screen saver over it).
+    private func tellScreen(_ on: Bool) {
+        guard !Demo.isOn else { return }
+        let id = on ? (UserDefaults.standard.string(forKey: TVHandOff.screenKey) ?? "") : (toldScreenID ?? "")
+        guard !id.isEmpty else { return }
+        if on, id == toldScreenID, Date().timeIntervalSince(toldScreenAt) < Self.tellEvery { return }
+        // The TV itself, never a hub that reaches it: it's that TV's own alerts that wait.
+        guard let hub = Fleet.shared.hubs.first(where: { $0.id == id }) else { return }
+        if on {
+            toldScreenID = id
+            toldScreenAt = Date()
+        } else {
+            toldScreenID = nil
+            toldScreenAt = .distantPast
+        }
+        let client = TVClient(hub: hub, routeID: "this")
+        let seconds = Self.tellFor
+        Task.detached(priority: .utility) { try? await client.appleTvOnScreen(on, for: seconds) }
     }
 
     /// The alerts' pictures from over an hour ago, deleted.
@@ -104,6 +137,7 @@ final class TVAlerts {
 
     /// In the background: no asking, and nothing left on screen to come back to.
     func pause() {
+        tellScreen(false)
         loop?.cancel(); loop = nil
         timer?.cancel(); timer = nil
         queue.removeAll()
@@ -347,6 +381,8 @@ final class TVAlerts {
     func onScreen(_ on: Bool) {
         guard held == on else { return }
         held = !on
+        // The TV it's plugged into: told at once (its own alerts show again under the screen saver).
+        if loop != nil { tellScreen(on) }
         guard on, loop != nil, current == nil, timer == nil else { return }
         queue.removeAll { $0.at.timeIntervalSinceNow < -Self.missedFor }
         if !queue.isEmpty { show(queue.removeFirst()) }

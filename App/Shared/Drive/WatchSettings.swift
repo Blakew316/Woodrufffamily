@@ -188,6 +188,11 @@ struct WatchSettingsView: View {
                     }
                 }
                 if let e = library.error, signedIn { Text(driveEnded ? "Google ended the sign-in." : e).foregroundStyle(Palette.attention) }
+                // Continue Watching's sharing with the family's other devices, when it last failed (it failed without a
+                // word, and the rows just stopped matching).
+                if let p = library.syncProblem, signedIn, library.error == nil {
+                    Text("Continue Watching isn’t syncing: \(p)").foregroundStyle(Palette.attention)
+                }
                 if let m = message { Text(m).foregroundStyle(Palette.attention) }
             } header: { Text("Google Drive") } footer: {
                 #if os(tvOS)
