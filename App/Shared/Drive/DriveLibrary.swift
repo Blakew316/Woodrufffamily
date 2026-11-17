@@ -624,9 +624,10 @@ final class DriveLibrary: WatchSource {
         return t
     }
 
-    /// The newest spot in [show] to go on with.
+    /// The newest spot in [show] to go on with: by the same rule as Continue Watching's (`resumable`). Its own rule
+    /// (2% to 97% of a known length) left the page's Play at the first episode while Continue Watching said Resume.
     private func showResume(_ show: String) -> (key: String, spot: Spot)? {
-        saved.spots.filter { $0.value.titleId == show && ($0.value.next || ($0.value.dur > 0 && $0.value.pos / $0.value.dur >= 0.02 && $0.value.pos / $0.value.dur < 0.97)) }
+        saved.spots.filter { $0.value.titleId == show && ($0.value.next || resumable($0.value.pos, $0.value.dur)) }
             .max { $0.value.at < $1.value.at }.map { ($0.key, $0.value) }
     }
 
