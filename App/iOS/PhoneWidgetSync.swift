@@ -1,6 +1,7 @@
 import Foundation
 import UIKit
 import WidgetKit
+import ActivityKit
 import BackgroundTasks
 import ImageIO
 import UniformTypeIdentifiers
@@ -280,6 +281,10 @@ enum PhoneWidgetSync {
         // Nothing the widgets show has changed since the last write: nothing is read or written (the widgets' file keeps
         // its time, and they read it again by themselves, as when it was compared there).
         if let last = lastWritten, last.snapshot == s, Date().timeIntervalSince(last.at) < 600 { return [:] }
+        // The Lock Screen's player shows its title's picture from the same place, by the name it was given then: never
+        // taken from under it. (A write after a wake, made before the TVs had answered, saw nothing playing and took
+        // it away, and the player went without its picture until the title changed.)
+        let showing = Set(Activity<NowPlayingAttributes>.activities.compactMap { $0.content.state.art })
         let planned = s, wanted = arts
         let done = await Task.detached(priority: .utility) { () -> (changed: Set<String>, timesOnly: Set<String>, pictures: Bool) in
             var s = planned
@@ -296,7 +301,8 @@ enum PhoneWidgetSync {
             }
             // Only the pictures something shows now are kept.
             if let dir = PhoneWidgetShare.container {
-                for old in (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? [] where old.hasPrefix("art-") && !made.contains(old) {
+                for old in (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+                where old.hasPrefix("art-") && !made.contains(old) && !showing.contains(old) {
                     try? FileManager.default.removeItem(at: dir.appendingPathComponent(old))
                 }
             }
