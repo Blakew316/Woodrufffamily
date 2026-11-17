@@ -366,12 +366,14 @@ enum GoogleDrive {
                 if let f = try await files(q, orderBy: nil, fields: "files(id,name,mimeType)", limit: 1).first { return f.id }
             }
         }
-        // In a shared drive, or named a little differently ("movies", "My Movies").
+        // In a shared drive, or named a little differently ("movies", "My Movies"). A search that fails fails the
+        // library's read, which then keeps the library as it was: taken as "not there", one that failed (a dropped
+        // connection) emptied TV Shows or Movies, and their rows in Continue Watching, until the next read.
         for n in names {
-            if let f = try? await files("\(folder) and name = \(quoted(n))", orderBy: nil, fields: "files(id)", limit: 1, allDrives: true).first { return f.id }
+            if let f = try await files("\(folder) and name = \(quoted(n))", orderBy: nil, fields: "files(id)", limit: 1, allDrives: true).first { return f.id }
         }
         for n in names {
-            let found = (try? await files("\(folder) and name contains \(quoted(n))", orderBy: nil, fields: "files(id,name,mimeType)", limit: 20, allDrives: true)) ?? []
+            let found = try await files("\(folder) and name contains \(quoted(n))", orderBy: nil, fields: "files(id,name,mimeType)", limit: 20, allDrives: true)
             if let f = found.first(where: { $0.name.lowercased() == n.lowercased() }) ?? found.first { return f.id }
         }
         return nil
