@@ -677,8 +677,13 @@ final class DriveLibrary: WatchSource {
         } else {
             Task { await refresh() }
         }
-        // The TVs' progress (and this device's to them), every couple of minutes while Watch is open.
-        if nowMS - (saved.synced ?? 0) > 120_000 { Task { await sync() } }
+        // The TVs' progress (and this device's to them), every couple of minutes while Watch is open: waited for a
+        // moment (it's usually done in a second or two), so the row shows what the other devices have now. A slow Drive
+        // is left to finish behind it, for the next read.
+        if nowMS - (saved.synced ?? 0) > 120_000 {
+            let sharing = Task { await sync(); return true }
+            _ = await FirstOf<Bool>(1).run([{ await sharing.value }], deadline: Date().addingTimeInterval(3))
+        }
         if saved.movies.isEmpty && saved.shows.isEmpty {
             if let e = error { throw GoogleDrive.Failure(e) }
             return try await decode(["state": busy ? "loading" : "empty"])
@@ -1022,6 +1027,27 @@ final class DriveLibrary: WatchSource {
     }
 
     nonisolated private static let syncLog = Logger(subsystem: "com.woodruff.family", category: "watch")
+
+    @ObservationIgnored private var keeping: Task<Void, Never>?
+
+    /// Continue Watching kept current with the family's other devices for as long as the app runs: at once, then every
+    /// few minutes (more often while the app is in use). It was shared only while Watch's page was read or as a film
+    /// ended, so a device whose Watch wasn't opened (the Mac Studio, an Apple TV left on Home) went days without it,
+    /// and opening Watch showed the old row until the next read a minute on. Called again (coming back on screen),
+    /// it shares now if it's been a minute.
+    func keepSynced() {
+        guard !Demo.isOn else { return }
+        if keeping != nil {
+            if nowMS - (saved.synced ?? 0) > 60_000 { Task { await sync() } }
+            return
+        }
+        keeping = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.sync()
+                await Fleet.pause(inUse: 180, idle: 600)
+            }
+        }
+    }
 
     private var deviceID: String {
         if let d = UserDefaults.standard.string(forKey: "watch.deviceID") { return d }

@@ -217,6 +217,8 @@ struct WoodruffApp: App {
                     SettingsSync.shared.start(fleet)
                     NestAlerts.shared.start(fleet)
                     GoogleGrants.start(fleet)
+                    // Continue Watching kept current with the family's devices, whether or not Watch is opened.
+                    DriveLibrary.shared.keepSynced()
                     #if os(macOS)
                     VehicleWatch.shared.start()
                     // The cameras' pictures for the family's Apple TVs (the Mac Studio only).
@@ -288,6 +290,8 @@ struct WoodruffApp: App {
             #if os(iOS) || os(tvOS)
             if phase == .active { fleet.setActive(true) } else if phase == .background { fleet.setActive(false) }
             #endif
+            // Back in front: what the other devices played meanwhile, now (Continue Watching).
+            if phase == .active { DriveLibrary.shared.keepSynced() }
             #if os(iOS)
             // Cync keeps one connection for the whole account: this device holds it while the app is in front (opened
             // at once, so the lights answer straight away) and gives it up for the family's other devices when it isn't.

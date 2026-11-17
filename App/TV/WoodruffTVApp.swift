@@ -72,6 +72,8 @@ struct WoodruffTVApp: App {
                     NestAlerts.shared.start(fleet)
                     // The cameras' alerts, from the Mac Studio, as the pill at the top right.
                     TVAlerts.shared.start()
+                    // Continue Watching kept current with the family's devices, whichever page is open.
+                    DriveLibrary.shared.keepSynced()
                     DecoWifi.shared.start()
                     Task.detached(priority: .background) { await ImageStore.shared.trim() }
                 }
@@ -110,6 +112,8 @@ struct WoodruffTVApp: App {
                 // Asking the Mac Studio for alerts again (only once the launch has started everything else).
                 if AppWake.wentAway { TVAlerts.shared.start() }
                 TVAlerts.shared.onScreen(true)
+                // Back on screen: what the other devices played meanwhile, now.
+                DriveLibrary.shared.keepSynced()
                 let woke = AppWake.wentAway
                 if woke {
                     AppWake.wentAway = false
