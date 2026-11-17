@@ -15,6 +15,9 @@ struct RemoteView: View {
     @State private var nowPlaying = false
     @State private var showPlaying = false
     @State private var lastFieldKey: String?
+    /// The remote's TV needs linking or pairing again: its Link Again alert, or its Pair Again page in a sheet.
+    @State private var relinking = false
+    @State private var pairingAgain: FleetTV?
 
     private var tv: FleetTV? { fleet.selected }
     private var all: Bool { fleet.remoteAll }
@@ -185,6 +188,15 @@ struct RemoteView: View {
         }
         .task(id: "\(fleet.selectedID ?? "")-\(all)-\(fleet.isActive)") { await fieldLoop() }
         .sheet(isPresented: $nowPlaying) { NowPlayingSheet().sheetBanner().macResizable(width: 560, height: 780) }
+        // Pair Again, as from its page: the key from its Phone screen.
+        .sheet(item: $pairingAgain) { tv in
+            NavigationStack {
+                PairFoundTVView(tv: tv)
+                    .toolbar { ToolbarItem(placement: .cancellationAction) { Button(role: .close) { pairingAgain = nil } } }
+            }
+            .sheetBanner()
+            .macResizable(width: 480, height: 460)
+        }
         // Handoff: the Mac offers to open the remote on the same TV.
         .userActivity("com.woodruff.family.remote") { a in
             a.title = "Woodruff Remote"
@@ -238,7 +250,17 @@ struct RemoteView: View {
                 Text(tv.link == "refused" ? "\(tv.name) needs linking again"
                      : tv.pairingRefused == true ? "\(tv.name) needs pairing again" : "\(tv.name) is off")
                     .font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
-                if fleet.extras[tv.id]?.mac != nil, tv.link != "refused", tv.pairingRefused != true {
+                    .lineLimit(1)
+                // The fix right here, as on its page (it said what was wrong, with no way to put it right from here).
+                if tv.link == "refused" {
+                    Text("·").foregroundStyle(.tertiary)
+                    Button("Link Again") { relinking = true }
+                        .font(.subheadline.weight(.semibold)).fixedSize()
+                } else if tv.pairingRefused == true {
+                    Text("·").foregroundStyle(.tertiary)
+                    Button("Pair Again") { pairingAgain = tv }
+                        .font(.subheadline.weight(.semibold)).fixedSize()
+                } else if fleet.extras[tv.id]?.mac != nil {
                     Text("·").foregroundStyle(.tertiary)
                     // Wakes it and watches closely, so the remote comes alive the moment the TV answers.
                     Button("Turn On") { fleet.wake(tv) }
@@ -246,6 +268,7 @@ struct RemoteView: View {
                 }
             }
             .frame(maxWidth: .infinity)
+            .modifier(RelinkAlert(tv: tv, isPresented: $relinking))
         } else if let tv, let p = tv.playing {
             // Now Playing opens from the remote itself (its sheet, above), so it stays open as it moves the title to
             // another TV or another TV is picked in it, with nothing playing there yet.
@@ -439,6 +462,9 @@ struct Clickpad: View {
     @State private var touch: CGPoint?
     @State private var swiped = false
     @State private var bumps = 0
+    /// A fling's last few steps, still going: stopped by the next touch (OK too) and when the pad goes, so they never
+    /// land after it.
+    @State private var momentum: Task<Void, Never>?
     /// A finger is on the pad. Back to false by itself when the system takes the touch away (a sheet, a call), which
     /// never ends the gesture: the hold then stops, and the next touch starts clean.
     @GestureState private var touching = false
@@ -482,6 +508,8 @@ struct Clickpad: View {
                     withAnimation(.interactiveSpring(response: 0.18)) { touch = v.location }
                     if !began {
                         began = true
+                        momentum?.cancel()
+                        momentum = nil
                         let zone = zoneAt(v.startLocation)
                         pressed = zone
                         startHold(zone)
@@ -504,9 +532,11 @@ struct Clickpad: View {
                         let fling = abs(dx) > abs(dy) ? abs(v.predictedEndTranslation.width - dx) : abs(v.predictedEndTranslation.height - dy)
                         let extra = fling.isFinite ? min(5, Int(fling / 90)) : 0
                         if extra > 0 {
-                            Task {
+                            momentum?.cancel()
+                            momentum = Task {
                                 for i in 1...extra {
                                     try? await Task.sleep(nanoseconds: UInt64(70_000_000 + i * 35_000_000))
+                                    guard !Task.isCancelled else { return }
                                     onRepeat(dir, i)
                                 }
                             }
@@ -526,7 +556,7 @@ struct Clickpad: View {
                 pressed = nil; began = false; held = false; swiped = false
             }
         }
-        .onDisappear { hold?.cancel(); pressed = nil; began = false; held = false; swiped = false; touch = nil }
+        .onDisappear { hold?.cancel(); momentum?.cancel(); momentum = nil; pressed = nil; began = false; held = false; swiped = false; touch = nil }
         .accessibilityElement()
         .accessibilityLabel("Clickpad")
         .accessibilityAction(named: "OK") { onKey("ok") }
@@ -750,7 +780,8 @@ enum RemoteKeys {
         let canWake = !tv.online && fleet.extras[tv.id]?.mac != nil
         let atvHost = android && AndroidTVRemote.handles(key) ? fleet.androidRemoteHost(for: tv) : nil
         // An Android TV that answers at an address with no pairing: one made at its old address is looked for there
-        // (`adoptMoved`), so the next keys go the remote's way again. This key goes the way it would have.
+        // (`adoptMoved`), so the next keys go the remote's way again. This key goes the way it would have. (A pairing
+        // the TV turns down as another TV's is looked for by the remote itself, as the key fails: `adoptSwapped`.)
         if android, atvHost == nil, AndroidTVRemote.handles(key), let h = fleet.androidAddress(for: tv) {
             let inUse = fleet.androidAddressesInUse(except: tv)
             Task { await AndroidTVRemote.shared.adoptMoved(host: h, inUse: inUse) }
@@ -770,6 +801,9 @@ enum RemoteKeys {
                 guard key != "power", fleet.client(for: tv) != nil else { throw error }
             }
         }
+        // The TV turned its remote pairing down (`refused`, `identityChanged`): said when Woodruff on the TV can't take
+        // the key either, rather than Woodruff's own reason ("Press Home first"), which hid that pairing again fixes it.
+        var refusal: ATVError?
         if let atvHost {
             // The Android TV remote reaches every app; when it can't, Woodruff on the TV still takes the key.
             do {
@@ -781,12 +815,17 @@ enum RemoteKeys {
                     if canWake { fleet.wake(tv); return }
                     throw error
                 }
+                if let e = error as? ATVError, e == .refused || e == .identityChanged { refusal = e }
             }
         }
         // Not paired yet: only its remote (or an LG's own connection) can turn a TV off.
         if key == "power" { throw Failure.powerNeedsPairing(tv.name) }
-        guard let c = fleet.client(for: tv) else { throw Failure.unreachable(tv.name) }
-        try await c.key(key, repeat: n)
+        guard let c = fleet.client(for: tv) else { throw refusal ?? Failure.unreachable(tv.name) }
+        do {
+            try await c.key(key, repeat: n)
+        } catch {
+            throw refusal ?? error
+        }
     }
 }
 

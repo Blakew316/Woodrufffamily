@@ -156,8 +156,14 @@ extension Fleet {
     /// where it's paired here, where it last answered, and where the search of the home network found it).
     private func waysIn(to tv: FleetTV) -> [WebOSSSH] {
         let known = extras[tv.id]
-        let found = lanFound.first(where: { $0.id == tv.id }) ?? lanFound.first(where: { $0.name == tv.name })
-        let hosts: [String?] = [known?.ssh?.host, known?.lgHost, hub(tv.id)?.connection.base.host, known?.lastHost, tv.foundAt?.host, found?.host]
+        // The search names each TV by its manifest: the name set on the TV itself, or the app's own ("Woodruff Family")
+        // while it has none and calls itself "LG TV". It was matched with the name shown here (Elliot's Room), which an
+        // LG with no name of its own never has there. (The search has no ids: each is "lan-" and its address.)
+        let own = hub(tv.id)?.name ?? tv.name
+        var names = [own, tv.name]
+        if hub(tv.id) == nil || own.caseInsensitiveCompare("LG TV") == .orderedSame { names.append("Woodruff Family") }
+        let found: [String?] = lanFound.filter { f in names.contains { $0.caseInsensitiveCompare(f.name) == .orderedSame } }.map(\.host)
+        let hosts: [String?] = [known?.ssh?.host, known?.lgHost, hub(tv.id)?.connection.base.host, known?.lastHost, tv.foundAt?.host] + found
         return WebOSAutoUpdate.ways(saved: known?.ssh, hosts: hosts)
     }
 }

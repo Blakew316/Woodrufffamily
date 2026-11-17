@@ -36,9 +36,18 @@ final class AndroidTVRemote {
     /// Pairings under way: the TV is showing its code on this connection.
     @ObservationIgnored private var pairings: [String: ATVLink] = [:]
     @ObservationIgnored private var observer: NSObjectProtocol?
-    /// Addresses a moved pairing is being looked for at (`adoptMoved`), and when one was last looked for in vain.
+    /// Addresses a moved pairing is being looked for at (`adoptMoved`, `adoptSwapped`), and when one was last looked for
+    /// in vain (by address and the pairing saved there then).
     @ObservationIgnored private var adopting: Set<String> = []
     @ObservationIgnored private var adoptTried: [String: Date] = [:]
+    /// Pairings the TV turned down when last used, by address (`refusal`): the TV's page says Pair Again for them, not
+    /// On. Only for the pairing turned down: one paired again or moved there is asked afresh.
+    private var refusals: [String: Refusal] = [:]
+
+    struct Refusal: Equatable {
+        var pin: String
+        var why: ATVError
+    }
 
     private init() {
         pairedData = UserDefaults.standard.data(forKey: Self.pairedKey)
@@ -55,6 +64,14 @@ final class AndroidTVRemote {
 
     /// Whether a pairing with [host] is waiting for its code.
     func isPairing(host: String) -> Bool { pairings[host]?.isOpen == true }
+
+    /// Why the TV at [host] turned its pairing down when it was last used: `refused` (it no longer takes this family's
+    /// remote) or `identityChanged` (another TV, or a reset one, answers there). Nil while it takes it, or when it
+    /// hasn't been asked since it was paired.
+    func refusal(host: String) -> ATVError? {
+        guard let r = refusals[host], r.pin == paired[host] else { return nil }
+        return r.why
+    }
 
     // MARK: Pairing
 
@@ -141,14 +158,34 @@ final class AndroidTVRemote {
     /// Nothing moves otherwise. [inUse]: where the family's other TVs answer now (their pairings stay put).
     @discardableResult
     func adoptMoved(host: String, inUse: Set<String>) async -> Bool {
-        guard paired[host] == nil, Self.isLocal(host), !adopting.contains(host), let me = ATVClientIdentity.shared else { return false }
+        guard paired[host] == nil else { return false }
+        return await adopt(at: host, trying: paired.filter { $0.key != host && !inUse.contains($0.key) })
+    }
+
+    /// The TV at [host] turned the pairing saved there down as another TV's (`identityChanged`), as when two TVs swap
+    /// addresses: there the live address was paired, but with the other TV's certificate, and both stayed stuck until
+    /// they were paired again. Each other pairing is tried at [host]; the one the TV there takes moves to [host], and
+    /// the one [host] had goes where that came from (most likely where the other TV went; if not, it's found from there
+    /// as any moved pairing is). Nothing moves otherwise: a TV that was reset is paired again.
+    @discardableResult
+    func adoptSwapped(host: String) async -> Bool {
+        guard let mine = paired[host] else { return false }
+        return await adopt(at: host, trying: paired.filter { $0.key != host && $0.value != mine })
+    }
+
+    /// Tries each of [candidates] (address: pin) at [host], where a TV answers now, and moves the first it takes there,
+    /// as the TV's certificate and this family's both check out. The pairing [host] had (if any) goes to where the moved
+    /// one came from.
+    private func adopt(at host: String, trying candidates: [String: String]) async -> Bool {
+        guard !candidates.isEmpty, Self.isLocal(host), !adopting.contains(host), let me = ATVClientIdentity.shared else { return false }
+        let had = paired[host]
+        let attempt = "\(host)|\(had ?? "")"
         // Tried a moment ago and nothing found: not again for a minute (every key press asks).
-        if let at = adoptTried[host], Date().timeIntervalSince(at) < 60 { return false }
-        let moved = paired.filter { $0.key != host && !inUse.contains($0.key) }
-        guard !moved.isEmpty else { return false }
+        if let at = adoptTried[attempt], Date().timeIntervalSince(at) < 60 { return false }
         adopting.insert(host)
         defer { adopting.remove(host) }
-        for (old, pin) in moved.sorted(by: { $0.key < $1.key }) {
+        var tried: Set<String> = []
+        for (old, pin) in candidates.sorted(by: { $0.key < $1.key }) where tried.insert(pin).inserted {
             let s = ATVSession(host: host, pin: pin, identity: me.identity)
             do {
                 try await s.connectNow()
@@ -157,22 +194,25 @@ final class AndroidTVRemote {
                 continue
             }
             // Paired by hand meanwhile: that one stands.
-            guard paired[host] == nil else { s.close(); return true }
+            guard paired[host] == had else { s.close(); return true }
             var all = Self.loadPaired()
             all[host] = pin
-            all[old] = nil
+            // (Unless it was paired again there meanwhile.)
+            if all[old] == pin { all[old] = had }
             sessions[host]?.close()
             sessions[host] = s
+            refusals[host] = nil
             save(all)
             return true
         }
-        adoptTried[host] = Date()
+        adoptTried[attempt] = Date()
         return false
     }
 
     func forget(host: String) {
         sessions[host]?.close()
         sessions[host] = nil
+        refusals[host] = nil
         var all = Self.loadPaired()
         all[host] = nil
         save(all)
@@ -193,13 +233,47 @@ final class AndroidTVRemote {
     /// One key on the TV at [host] (Woodruff's names: "up", "ok", "volup", "power"…).
     func press(host: String, key: String) async throws {
         guard let code = Self.keyCodes[key] else { throw ATVError.unknownKey }
-        try await session(for: host).press(code)
+        try await use(host) { try await $0.press(code) }
     }
 
     /// Types [text] into the TV's selected text box (only while the TV has one open).
     func type(host: String, text: String) async throws {
         guard !text.isEmpty else { return }
-        try await session(for: host).type(text)
+        try await use(host) { try await $0.type(text) }
+    }
+
+    /// Connects to the TV at [host] unless it's connected already (its page, as it opens), so a pairing the TV turns
+    /// down shows as such there before any key is pressed.
+    func check(host: String) async {
+        guard paired[host] != nil else { return }
+        try? await use(host) { try await $0.open() }
+    }
+
+    /// Runs [op] on [host]'s connection and keeps how the TV took its pairing (`refusal`). Turned down as another TV's
+    /// (`identityChanged`), the pairing that fits is looked for there (`adoptSwapped`), so the next keys go this way.
+    private func use(_ host: String, _ op: (ATVSession) async throws -> Void) async throws {
+        let s = try session(for: host)
+        let pin = s.pin
+        do {
+            try await op(s)
+            keep(nil, host: host, pin: pin)
+        } catch {
+            keep(error, host: host, pin: pin)
+            if (error as? ATVError) == .identityChanged { Task { await self.adoptSwapped(host: host) } }
+            throw error
+        }
+    }
+
+    /// Notes how the TV at [host] took the pairing [pin]: turned down (`refused`, `identityChanged`) or taken. Anything
+    /// else (no answer, a dropped connection) says nothing about the pairing.
+    private func keep(_ error: Error?, host: String, pin: String?) {
+        guard let pin else { return }
+        if let e = error as? ATVError, e == .refused || e == .identityChanged {
+            let r = Refusal(pin: pin, why: e)
+            if refusals[host] != r { refusals[host] = r }
+        } else if error == nil, refusals[host] != nil {
+            refusals[host] = nil
+        }
     }
 
     private func session(for host: String) throws -> ATVSession {
@@ -258,16 +332,21 @@ final class AndroidTVRemote {
 }
 
 extension Fleet {
-    /// Where an Android TV answers on the Wi‑Fi (nil for LG and other TVs, or when no address is known), preferring
-    /// an address that's paired with the Android TV remote.
+    /// Where an Android TV answers on the Wi‑Fi (nil for LG and other TVs, or when no address on this network is
+    /// known): its own connection, else its announcement on the Wi‑Fi (a TV another TV passes on is found that way,
+    /// with nothing typed), else where it was found, else the address typed for it. The first of those, paired or not:
+    /// a pairing saved under an address the TV had before moves to it (`AndroidTVRemote.adoptMoved`). An address that
+    /// was paired used to win, and once the router gave the TV a new one the remote kept dialling the old one (its
+    /// announcement as remembered, or the address typed), which nothing ever moved on.
+    ///
+    /// Never where another of the family's TVs answers now, by its own connection: an address remembered for a TV that
+    /// was off while the router moved them can be the one another TV has now, and once that TV's pairing is there (see
+    /// `adoptSwapped`) this TV's keys, its Power too, would have reached it.
     func androidAddress(for tv: FleetTV) -> String? {
         guard platform(of: tv) == .android else { return nil }
-        var seen: [String] = []
-        // Its own announcement on the Wi‑Fi last: a TV another TV passes on is found that way, with nothing typed.
-        for h in [hub(tv.id)?.connection.base.host, extras[tv.id]?.lastHost, tv.foundAt?.host, heardHost(of: tv)] {
-            if let h, !h.isEmpty, !seen.contains(h) { seen.append(h) }
-        }
-        return seen.first { AndroidTVRemote.shared.isPaired(host: $0) } ?? seen.first { AndroidTVRemote.isLocal($0) }
+        let taken = Set(hubs.filter { $0.id != tv.id && isAnswering($0.id) }.compactMap { $0.connection.base.host })
+        let hosts = [hub(tv.id)?.connection.base.host, heardHost(of: tv), tv.foundAt?.host, extras[tv.id]?.lastHost]
+        return hosts.compactMap { $0 }.first { !$0.isEmpty && AndroidTVRemote.isLocal($0) && !taken.contains($0) }
     }
 
     /// Where the family's Android TVs other than [tv] answer now (for `AndroidTVRemote.adoptMoved`): each one's own
@@ -466,6 +545,10 @@ final class ATVLink {
         let sec = tls.securityProtocolOptions
         if let me = sec_identity_create(identity) { sec_protocol_options_set_local_identity(sec, me) }
         sec_protocol_options_set_min_tls_protocol_version(sec, .TLSv12)
+        // A full handshake every time, as the first connection to a TV has: a resumed session can skip the check below,
+        // so the TV's certificate went unread (pairing a second time in one run had none to work the secret from) and
+        // unchecked against its pin. These connections are few and long-lived; a full handshake costs milliseconds.
+        sec_protocol_options_set_tls_resumption_enabled(sec, false)
         sec_protocol_options_set_verify_block(sec, { _, trust, complete in
             complete(peer.check(sec_trust_copy_ref(trust).takeRetainedValue()))
         }, DispatchQueue.global(qos: .userInitiated))
@@ -626,6 +709,11 @@ final class ATVSession {
     private var features: UInt64 = ATVMessages.wantedFeatures
     private var imeCounter = 0
     private var fieldCounter = 0
+    /// A key is on its way: the keys after it wait their turn ([turns], in the order pressed), so they reach the TV in
+    /// that order. While a connection was being made each key waited for it on its own, and the newest often went
+    /// first: two swipes right and OK, pressed as the phone woke, reached the TV as OK and then the swipes.
+    private var sending = false
+    private var turns: [CheckedContinuation<Void, Never>] = []
     /// The TV is on (RemoteStart).
     private(set) var isOn = false
     private(set) var seenFingerprint: String?
@@ -642,6 +730,11 @@ final class ATVSession {
         _ = try await readyLink()
     }
 
+    /// Connects unless it's connected (or connecting) already.
+    func open() async throws {
+        _ = try await readyLink()
+    }
+
     func press(_ code: Int) async throws {
         try await sendKeyed(ATVMessages.key(code))
     }
@@ -650,8 +743,17 @@ final class ATVSession {
         try await sendKeyed(ATVMessages.text(text, imeCounter: imeCounter, fieldCounter: fieldCounter))
     }
 
-    /// Sends on the open connection; once more on a new one if the old one had quietly died.
+    /// One key at a time, in the order pressed (`sending`).
     private func sendKeyed(_ message: [UInt8]) async throws {
+        if sending { await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in turns.append(c) } }
+        sending = true
+        // Sent or failed: the next key's turn (`sending` stays set for it, so no new key goes ahead of it).
+        defer { if turns.isEmpty { sending = false } else { turns.removeFirst().resume() } }
+        try await sendNow(message)
+    }
+
+    /// Sends on the open connection; once more on a new one if the old one had quietly died.
+    private func sendNow(_ message: [UInt8]) async throws {
         if let until = failedUntil, Date() < until { throw lastError ?? ATVError.noAnswer }
         // The TV pings every 5 seconds: silent for longer (this device was asleep, the TV dropped off the Wi‑Fi), the
         // connection is likely dead, and a key sent on it would vanish without an error. A fresh one first.

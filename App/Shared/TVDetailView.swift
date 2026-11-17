@@ -8,7 +8,6 @@ struct TVDetailView: View {
     var tvID: String
     @State private var showScreen = false
     @State private var askRelink = false
-    @State private var relinkCode = ""
     @State private var signIn: String?
     @State private var renaming = false
     @State private var newName = ""
@@ -76,13 +75,7 @@ struct TVDetailView: View {
             } message: {
                 Text("This is the name you’ll see on every iPhone and Mac in the family. Leave it empty for the TV’s own name.")
             }
-            .alert("Link \(tv.name) Again", isPresented: $askRelink) {
-                TextField("6-digit code", text: $relinkCode)
-                Button("Link") { relink(tv) }.disabled(relinkCode.filter(\.isNumber).isEmpty)
-                Button("Cancel", role: .cancel) { relinkCode = "" }
-            } message: {
-                Text("On \(tv.name): Settings → TVs & phones → Other TVs → Link this TV to another. Type the code it shows.")
-            }
+            .modifier(RelinkAlert(tv: tv, isPresented: $askRelink))
         } else {
             EmptyState(symbol: "tv.slash", title: "TV Not Found", message: "It isn’t linked any more.")
         }
@@ -175,8 +168,13 @@ struct TVDetailView: View {
     @ViewBuilder private func fix(_ tv: FleetTV, _ a: AttentionItem) -> some View {
         switch a.fix {
         case "signin":
+            #if os(tvOS)
+            // Apple TV has no browser to sign in with (the sign-in sheet waited ten minutes for one).
+            Text("Sign in on \(tv.name): its screen shows a code to scan.")
+            #else
             if fleet.hub(tv.id) != nil, let g = a.grant { Button("Sign In from Here") { signIn = g } }
             else { Text("Sign in on \(tv.name): its screen shows a code to scan.") }
+            #endif
         case "update": Button("Update Now") { run { try await fleet.pushUpdate(tv, now: true); fleet.say("Updating", "\(tv.name) is updating now. It restarts into the new version in a minute or two (after the film, if one is playing).") } }
         case "install":
             Button("Open Woodruff on \(tv.name)") {
@@ -193,7 +191,13 @@ struct TVDetailView: View {
                     fleet.say("Opening Woodruff", "Press Install on \(tv.name).")
                 }
             }
-        case "crash": if let rep = report?.lastCrash?.report { Button("Copy Crash Report") { copyToClipboard(rep) } }
+        case "crash":
+            // (Apple TV has no clipboard: Copy did nothing there.)
+            #if os(tvOS)
+            EmptyView()
+            #else
+            if let rep = report?.lastCrash?.report { Button("Copy Crash Report") { copyToClipboard(rep) } }
+            #endif
         default: EmptyView()
         }
     }
@@ -227,7 +231,9 @@ struct TVDetailView: View {
             if let f = r.freeSpace?.text { LabeledContent("Free Space", value: f) }
             if let k = r.keys?.text { LabeledContent("Keys", value: k) }
             if let up = r.uptime { LabeledContent("Running For", value: Duration.seconds(up / 1000).formatted(.units(allowed: [.days, .hours, .minutes], width: .abbreviated, maximumUnitCount: 2))) }
+            #if !os(tvOS)
             Button("Copy Health Report") { copyToClipboard(r.asText) }
+            #endif
         }
     }
 
@@ -293,18 +299,6 @@ struct TVDetailView: View {
         }
     }
 
-    private func relink(_ tv: FleetTV) {
-        let code = relinkCode.filter(\.isNumber)
-        relinkCode = ""
-        guard !code.isEmpty else { return }
-        run {
-            guard let c = fleet.client(for: tv) else { throw TVError.offline("\(tv.name) can’t be reached from here.") }
-            let r = try await c.relink(code: code)
-            fleet.say("Linked Again", "\(r.name) is linked.")
-            await fleet.refresh()
-        }
-    }
-
     /// After Wake-on-LAN: waits for the TV to answer, and says so if it never does.
     private func watchWake() async {
         guard waking else { return }
@@ -355,6 +349,41 @@ struct TVDetailView: View {
 }
 
 struct SignInGrant: Identifiable { var grant: String; var id: String { grant } }
+
+/// Link Again: the code [tv] shows for linking, sent to it through the TV that reaches it. On its page, and in the
+/// remote's line about it.
+struct RelinkAlert: ViewModifier {
+    @Environment(Fleet.self) private var fleet
+    var tv: FleetTV
+    @Binding var isPresented: Bool
+    @State private var code = ""
+
+    func body(content: Content) -> some View {
+        content
+            .alert("Link \(tv.name) Again", isPresented: $isPresented) {
+                TextField("6-digit code", text: $code)
+                Button("Link") { relink() }.disabled(code.filter(\.isNumber).isEmpty)
+                Button("Cancel", role: .cancel) { code = "" }
+            } message: {
+                Text("On \(tv.name): Settings → TVs & phones → Other TVs → Link this TV to another. Type the code it shows.")
+            }
+    }
+
+    private func relink() {
+        let digits = code.filter(\.isNumber)
+        code = ""
+        guard !digits.isEmpty else { return }
+        let tv = tv
+        Task {
+            do {
+                guard let c = fleet.client(for: tv) else { throw TVError.offline("\(tv.name) can’t be reached from here.") }
+                let r = try await c.relink(code: digits)
+                fleet.say("Linked Again", "\(r.name) is linked.")
+                await fleet.refresh()
+            } catch { fleet.show(error) }
+        }
+    }
+}
 
 /// A TV's screen as last captured, on its page while it's on and nothing plays: a fresh capture every 3 seconds (not
 /// while the big screen is open over the page, which captures its own). A view of its own: each capture redraws only
@@ -470,9 +499,11 @@ struct DiagnosticsView: View {
             }
         }
         .disabled(left > 0)
+        #if !os(tvOS)
         Button { copyToClipboard(text) } label: { Image(systemName: "doc.on.doc") }
             .disabled(text.isEmpty)
             .accessibilityLabel("Copy Report")
+        #endif
     }
 
     var body: some View {
@@ -654,10 +685,8 @@ struct AndroidRemoteSection: View {
             let known = fleet.androidAddress(for: tv)
             let host = known ?? typedHost.trimmingCharacters(in: .whitespacesAndNewlines)
             Section {
-                if remote.isPaired(host: host) {
-                    LabeledContent("Remote for Every App", value: "On")
-                    Button("Forget", role: .destructive) { remote.forget(host: host) }
-                } else if askingCode {
+                // The code first: pairing again (below) asks for it while the old pairing is still saved.
+                if askingCode {
                     TextField("Enter the code on the TV", text: $code)
                         .autocorrectionDisabled()
                         #if os(iOS) || os(tvOS)
@@ -667,6 +696,17 @@ struct AndroidRemoteSection: View {
                     Button(busy ? "Checking…" : "Done") { finish(host) }
                         .disabled(busy || code.filter(\.isHexDigit).count != 6)
                     Button("Cancel") { cancel(host) }
+                } else if let refused = remote.refusal(host: host) {
+                    // Saved, but the TV turned it down when last used: Pair Again, not On.
+                    LabeledContent("Remote for Every App") {
+                        Button(busy ? "Pairing…" : "Pair Again") { start(host) }.disabled(busy)
+                    }
+                    Text(refused == .identityChanged ? "It was reset, or another TV has its address." : "\(tv.name) turned the remote down.")
+                        .font(.footnote).foregroundStyle(Palette.attention)
+                    Button("Forget", role: .destructive) { remote.forget(host: host) }
+                } else if remote.isPaired(host: host) {
+                    LabeledContent("Remote for Every App", value: "On")
+                    Button("Forget", role: .destructive) { remote.forget(host: host) }
                 } else {
                     if known == nil {
                         TextField("TV’s address, e.g. 192.168.1.40", text: $typedHost).autocorrectionDisabled()
@@ -678,9 +718,13 @@ struct AndroidRemoteSection: View {
             } footer: {
                 Text("Lets the remote work in every app and turn \(tv.name) on and off.")
             }
-            // A TV at a new address keeps its pairing: it's looked for there before Pair is the only way.
+            // A TV at a new address keeps its pairing: it's looked for there before Pair is the only way. One saved there
+            // is tried as the page opens, so it says On only while the TV takes it.
             .task(id: known) {
-                if let known, !remote.isPaired(host: known) {
+                guard let known else { return }
+                if remote.isPaired(host: known) {
+                    await remote.check(host: known)
+                } else {
                     await remote.adoptMoved(host: known, inUse: fleet.androidAddressesInUse(except: tv))
                 }
             }
@@ -795,7 +839,8 @@ struct PairFoundTVView: View {
                 .padding(.vertical, 4)
             }
             Section {
-                #if os(iOS) || os(tvOS)
+                // Only where there's a camera to scan it with (Apple TV's scanner only said it needed one).
+                #if os(iOS)
                 Button("Scan Its QR Code") { scanning = true }
                 #endif
                 TextField("Pairing key", text: $key).autocorrectionDisabled()
@@ -806,13 +851,17 @@ struct PairFoundTVView: View {
                 Button(busy ? "Pairing…" : "Pair") { pair(key) }.disabled(key.trimmingCharacters(in: .whitespaces).isEmpty || busy)
                 if let note { Text(note).font(.footnote).foregroundStyle(Palette.attention) }
             } footer: {
+                #if os(iOS)
                 Text("On \(tv.name), open Woodruff → Settings → Phone connection. Scan the QR code, or type the key after “k=” in the link it shows.")
+                #else
+                Text("On \(tv.name), open Woodruff → Settings → Phone connection. Type the key after “k=” in the link it shows.")
+                #endif
             }
         }
         .familyFormStyle()
         .navigationTitle(tv.name)
         .inlineTitle()
-        #if os(iOS) || os(tvOS)
+        #if os(iOS)
         .sheet(isPresented: $scanning) {
             let scanner = QRScannerView { code in
                 scanning = false
@@ -820,14 +869,10 @@ struct PairFoundTVView: View {
                 else { note = "That QR code isn’t a TV’s pairing code. Scan the one on \(tv.name)’s Phone screen." }
             }
             .ignoresSafeArea()
-            #if os(iOS)
-            // iPhone and iPad: a bar over the camera with a close button (as Pair a TV's scanner has).
+            // A bar over the camera with a close button (as Pair a TV's scanner has).
             NavigationStack {
                 scanner.toolbar { ToolbarItem(placement: .cancellationAction) { Button(role: .close) { scanning = false } } }
             }
-            #else
-            scanner
-            #endif
         }
         #endif
     }

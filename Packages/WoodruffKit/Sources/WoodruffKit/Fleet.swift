@@ -243,17 +243,24 @@ public final class Fleet {
         lanScannedAt = Date()
         lanFound = await LANScan.find()
         await refresh()
-        // A paired TV that has stopped answering, found by this search under its own name at another address on the
-        // home network: asked there, and talked to there from now on if it answers as that TV, with its key
-        // (`adoptAddress`). Otherwise only its announcement on the Wi‑Fi (`moveIfNeeded`), or another device that
-        // already had its new address, moved one, and an LG's announcement doesn't reach this device: one the router
-        // gave a new address stayed off everywhere (not offered to pair again either, its name being the paired TV's)
-        // until it was paired again by hand.
+        // A paired TV that has stopped answering, found by this search at another address on the home network: asked
+        // there, and talked to there from now on if it answers as that TV, with its key (`adoptAddress`). Otherwise
+        // only its announcement on the Wi‑Fi (`moveIfNeeded`), or another device that already had its new address,
+        // moved one, and an LG's announcement doesn't reach this device: one the router gave a new address stayed off
+        // everywhere until it was paired again by hand.
+        // Every TV the search found is asked, whatever it's called (but not at an address where a paired TV answers
+        // now: that's that TV). The search knows a TV only by its manifest's name, and a TV with no name of its own
+        // gives the app's there ("Woodruff Family"), never what it calls itself (an LG's "LG TV"): matched by name,
+        // Elliot's Room was never asked, and it showed as off for good, with a "Woodruff Family" offered for pairing.
+        var moved = false
         for hub in hubs where !isAnswering(hub.id) {
-            for f in lanFound where f.name.caseInsensitiveCompare(hub.name) == .orderedSame && f.host != hub.connection.base.host {
-                if let base = f.base, await adoptAddress(base, forHub: hub.id) { break }
+            let taken = Set(hubs.filter { isAnswering($0.id) }.compactMap { $0.connection.base.host })
+            for f in lanFound where f.host != hub.connection.base.host && !taken.contains(f.host) {
+                if let base = f.base, await adoptAddress(base, forHub: hub.id) { moved = true; break }
             }
         }
+        // Shown where it is now straight away (not as a TV found on the Wi‑Fi, to pair).
+        if moved { await refresh() }
         #endif
     }
     private var notifiedAlerts: [String: String] = Saved.load("notifiedAlerts", as: [String: String].self) ?? [:]
@@ -630,12 +637,14 @@ public final class Fleet {
     }
 
     /// Pairs with the TV at [connection]: asks who it is, keeps it, says hello as this phone. With [replacing] false
-    /// (a link opened from elsewhere), a TV already paired here with another key or address is left as it is, and
-    /// `AlreadyPaired` is thrown.
+    /// (a link opened from elsewhere), a TV already paired here with another key or address is left as it is while
+    /// that pairing works, and `AlreadyPaired` is thrown. One the TV now turns down (it was reset, or has a new key),
+    /// or that no longer answers (it moved), is replaced: the link has just answered as that TV, with its key. (Its QR
+    /// code scanned with the Camera said "Not Paired", and only Forget, or the app's own scanner, got past it.)
     @discardableResult
     public func pair(_ connection: TVConnection, replacing: Bool = true) async throws -> Hub {
         let status: TVStatus = try await TVTransport(connection).get("/api/status")
-        if !replacing, let have = hub(status.id), have.connection != connection {
+        if !replacing, let have = hub(status.id), have.connection != connection, isAnswering(have.id), answers[have.id] != .refused {
             throw AlreadyPaired(name: tv(have.id)?.name ?? have.name)
         }
         let oldHost = self.hub(status.id)?.connection.base.host
@@ -1568,7 +1577,12 @@ public final class Fleet {
             var cur = cursors[hub.id] ?? InboxCursor()
             if box.epoch != cur.epoch { cur.after = 0; cur.epoch = box.epoch }
             let first = cursors[hub.id] == nil
-            for m in box.messages where m.seq > (cur.after ?? 0) && !seen.contains(m.id) {
+            for var m in box.messages where m.seq > (cur.after ?? 0) {
+                // One sent from a phone has no id of its own, and its number counts within this TV's inbox only (from
+                // 1 again once the inbox starts over): taken for itself, another TV's message 1 or an earlier one here
+                // with the same number counted as seen, and was never listed or shown. It's this TV's, in this inbox.
+                if m.msgID == nil { m.msgID = "\(hub.id):\(box.epoch ?? ""):\(m.seq)" }
+                guard !seen.contains(m.id) else { continue }
                 seen.insert(m.id)
                 seenOrder.append(m.id)
                 messages.insert(m, at: 0)

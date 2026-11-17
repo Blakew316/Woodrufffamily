@@ -191,6 +191,8 @@ struct HomeView: View {
                         ForEach(layout.visibleSections.filter { $0 != "status" && $0 != "rooms" }, id: \.self) { key in
                             section(key, c)
                         }
+                        // Each tile's menu has Rooms & Sections (`ArrangeHomeButton`).
+                        .environment(\.inHomeSections, true)
                     }
                 }
             }
@@ -541,8 +543,9 @@ struct HomeView: View {
         #if os(macOS)
         MacFeedback.snap()
         #else
-        // Straight into the player; only a TV that still needs pairing opens its setup page.
-        if let tv = fleet.tv(id), !tv.isUnpaired { playerTV = id; return }
+        // Straight into the player; a TV that still needs pairing opens its setup page, and one that needs pairing or
+        // linking again its own page, with Pair Again or Link Again (its player could only show black, with no way on).
+        if let tv = fleet.tv(id), !tv.isUnpaired, tv.pairingRefused != true, tv.link != "refused" { playerTV = id; return }
         #endif
         withAnimation(.spring(response: 0.5, dampingFraction: 0.86)) { openTV = id }
     }

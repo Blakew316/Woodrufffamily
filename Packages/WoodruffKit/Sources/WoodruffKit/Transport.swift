@@ -49,6 +49,9 @@ public struct TVConnection: Codable, Hashable, Sendable {
         var items = query.compactMap { k, v in v.map { URLQueryItem(name: k, value: $0) } }.sorted { $0.name < $1.name }
         if withKey { items.append(URLQueryItem(name: "k", value: key)) }
         c.queryItems = items.isEmpty ? nil : items
+        // A "+" as itself: left as it is, both TVs' servers read it as a space ("Disney+" searched for "Disney ", and a
+        // folder or file with one in its name wasn't found). Spaces are written as %20, so every "+" here is a plus.
+        c.percentEncodedQuery = c.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
         return c.url!
     }
 }
@@ -180,6 +183,16 @@ public extension URLSession {
         c.waitsForConnectivity = false
         c.httpMaximumConnectionsPerHost = 6
         if Demo.isOn { c.protocolClasses = [DemoURLProtocol.self] + (c.protocolClasses ?? []) }
+        return URLSession(configuration: c)
+    }()
+
+    /// `woodruff` for uploads to a TV, with no ten-minute limit on the whole transfer: a long video from the phone, over
+    /// a TV's slower Wi‑Fi, stopped there with "The request timed out". Still given up on once nothing has moved for as
+    /// long as its request allows.
+    static let woodruffUploads: URLSession = {
+        // (A copy: changing it leaves `woodruff` as it is.)
+        let c = URLSession.woodruff.configuration
+        c.timeoutIntervalForResource = 24 * 3600
         return URLSession(configuration: c)
     }()
 

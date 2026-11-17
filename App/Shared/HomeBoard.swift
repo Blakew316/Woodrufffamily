@@ -228,6 +228,7 @@ struct HomeScrollSpot: Equatable {
 
 private struct HomeArrangingKey: EnvironmentKey { static let defaultValue = false }
 private struct InHomeBoardKey: EnvironmentKey { static let defaultValue = false }
+private struct InHomeSectionsKey: EnvironmentKey { static let defaultValue = false }
 extension EnvironmentValues {
     /// Home's tiles are being arranged: a tile's own hover lift rests.
     var homeArranging: Bool {
@@ -239,6 +240,12 @@ extension EnvironmentValues {
         get { self[InHomeBoardKey.self] }
         set { self[InHomeBoardKey.self] = newValue }
     }
+    /// The tile is in one of Home's sections by kind (Cameras, TVs, Speakers…, with Group by Room off), which can't
+    /// be arranged: its menu offers Rooms & Sections, not Edit Home.
+    var inHomeSections: Bool {
+        get { self[InHomeSectionsKey.self] }
+        set { self[InHomeSectionsKey.self] = newValue }
+    }
 }
 
 /// Edit Home in a tile's menu (touch and hold on iPhone, right-click on the Mac), like the Home Screen's, and Rooms &
@@ -246,14 +253,18 @@ extension EnvironmentValues {
 /// answering a click (and the scenes gone) until Done was found at the top of the screen.
 struct ArrangeHomeButton: View {
     @Environment(\.inHomeBoard) private var inBoard
+    @Environment(\.inHomeSections) private var inSections
     var body: some View {
         #if os(tvOS)
         EmptyView()
         #else
         if inBoard {
             Button("Edit Home") { HomeLayout.shared.startArranging() }
-            // Here too, not only under the room bar's More (or the Mac's rooms pill): with Rooms turned off there's
-            // no room bar, and Rooms & Sections, where it's turned back on, couldn't be reached at all.
+        }
+        // Here too, not only under the room bar's More (or the Mac's rooms pill): with Rooms turned off there's
+        // no room bar, and Rooms & Sections, where it's turned back on, couldn't be reached at all. (Nor in the
+        // sections by kind, with Group by Room off and no Favorites: no tile there offered it.)
+        if inBoard || inSections {
             Button("Rooms & Sections…") { HomeLayout.shared.editing = true }
         }
         #endif

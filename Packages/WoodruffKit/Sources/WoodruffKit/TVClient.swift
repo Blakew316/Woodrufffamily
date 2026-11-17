@@ -175,7 +175,7 @@ public struct TVClient: Sendable {
     func uploadFile(_ file: URL, _ route: String, _ query: [String: String?]) async throws -> (Data, HTTPURLResponse) {
         var r = t.request("POST", route, query: query, body: nil, contentType: nil, timeout: 600)
         r.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-        let (d, resp) = try await URLSession.woodruff.upload(for: r, fromFile: file)
+        let (d, resp) = try await URLSession.woodruffUploads.upload(for: r, fromFile: file)
         guard let http = resp as? HTTPURLResponse else { throw TVError.badAnswer("No answer") }
         guard (200..<300).contains(http.statusCode) else { throw TVError.from(status: http.statusCode, data: d) }
         return (d, http)
@@ -225,9 +225,11 @@ public struct TVClient: Sendable {
             return URL(string: s)
         }
         guard var c = URLComponents(string: s) else { return nil }
-        var items = c.queryItems ?? []
-        items.append(URLQueryItem(name: "k", value: hub.connection.key))
-        c.queryItems = items
+        // The key added to the TV's own query as the TV wrote it. Read and written again, a plus it wrote as %2B went
+        // back as "+", which it reads as a space (a poster from a "Disney+" folder never came); its "+" for a space
+        // stays as it was.
+        let key = hub.connection.key.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed.subtracting(CharacterSet(charactersIn: "&=+"))) ?? hub.connection.key
+        c.percentEncodedQuery = [c.percentEncodedQuery, "k=" + key].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "&")
         return c.url(relativeTo: hub.connection.base)?.absoluteURL
     }
 
