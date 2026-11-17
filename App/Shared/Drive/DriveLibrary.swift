@@ -677,13 +677,10 @@ final class DriveLibrary: WatchSource {
         } else {
             Task { await refresh() }
         }
-        // The TVs' progress (and this device's to them), every couple of minutes while Watch is open: waited for a
-        // moment (it's usually done in a second or two), so the row shows what the other devices have now. A slow Drive
-        // is left to finish behind it, for the next read.
-        if nowMS - (saved.synced ?? 0) > 120_000 {
-            let sharing = Task { await sync(); return true }
-            _ = await FirstOf<Bool>(1).run([{ await sharing.value }], deadline: Date().addingTimeInterval(3))
-        }
+        // The TVs' progress (and this device's to them), every couple of minutes while Watch is open, shared behind this
+        // answer: Watch reads Continue Watching again as soon as what the other devices have comes in (`syncedChanges`).
+        // (It was waited for, up to three seconds, with nothing on the page meanwhile.)
+        if nowMS - (saved.synced ?? 0) > 120_000 { Task { await sync() } }
         if saved.movies.isEmpty && saved.shows.isEmpty {
             if let e = error { throw GoogleDrive.Failure(e) }
             return try await decode(["state": busy ? "loading" : "empty"])
@@ -963,14 +960,38 @@ final class DriveLibrary: WatchSource {
 
     // MARK: Sharing progress with the TVs (their FamilySync files in Drive's hidden app folder)
 
-    @ObservationIgnored private var syncing = false
+    /// The share under way, if one is.
+    @ObservationIgnored private var sharing: Task<Void, Never>?
+
+    /// Shares with the family's other devices that brought something new here (a place, something taken off Continue
+    /// Watching, a ✓ put on or taken off), counted: Watch reads Continue Watching again as each one lands. The share as
+    /// the app comes back on screen runs behind Watch, and nothing told it, so the row stayed as it was until its next
+    /// look a minute later.
+    private(set) var syncedChanges = 0
 
     /// Reads every TV's progress file, merges them in (per title the newest wins; a removal at least as new as the
-    /// progress takes it away), then writes this device's file for the TVs to read.
+    /// progress takes it away), then writes this device's file for the TVs to read. One at a time: asked while one is
+    /// under way (Watch opening as the app came back on screen and started one), that one is waited for, as what the
+    /// others have comes with it. (It was given up on at once, and Watch showed the old row.) Then once more only when
+    /// something changed here meanwhile that it didn't send (a film's place as it stopped).
     func sync() async {
-        guard GoogleDrive.signedIn, !syncing else { return }
-        syncing = true
-        defer { syncing = false }
+        guard GoogleDrive.signedIn else { return }
+        if let running = sharing {
+            await running.value
+            guard unsynced else { return }
+            // Another caller waiting with this one has started that already.
+            if let next = sharing { await next.value; return }
+        }
+        // Let go of at its own end, before anyone waiting for it goes on (so one of them can start the next).
+        let t = Task { [weak self] in
+            await self?.share()
+            self?.sharing = nil
+        }
+        sharing = t
+        await t.value
+    }
+
+    private func share() async {
         do {
             // Every device's file, newest first, page after page: only the first hundred, in no set order, were read,
             // and a device whose file wasn't among them was never heard from.
@@ -994,7 +1015,8 @@ final class DriveLibrary: WatchSource {
             for f in files where (f.name != mine || saved.synced == nil) && f.name.hasPrefix("woodruff-") && f.name.hasSuffix(".json") {
                 if let j = try? await download(f.id) { others.append(j) }
             }
-            merge(others)
+            // Something new from the others: Watch shows it now, not after this device's own file has gone up.
+            if merge(others) { syncedChanges += 1 }
             // Uploaded only when something here changed (or there's no file yet).
             if unsynced || saved.syncFile == nil {
                 unsynced = false
@@ -1009,9 +1031,13 @@ final class DriveLibrary: WatchSource {
                 }
             }
             store()
-            await resolveContexts()
+            // A TV's place matched to its film or show (an episode shows in Continue Watching only then), or places
+            // taken out: Watch shows them too.
+            let matched = await resolveContexts()
+            let lost = await dropLost()
+            if matched || lost { syncedChanges += 1 }
             // What was taken out goes to the TVs at once: this device's file is written again.
-            if await dropLost() {
+            if lost {
                 unsynced = false
                 do { saved.syncFile = try await upload(mine) } catch { unsynced = true; throw error }
                 store()
@@ -1071,7 +1097,8 @@ final class DriveLibrary: WatchSource {
         return try await GoogleDrive.get(c.url!)
     }
 
-    private func merge(_ others: [[String: Any]]) {
+    /// True when it changed anything here (a place, something taken off, a ✓).
+    private func merge(_ others: [[String: Any]]) -> Bool {
         func num(_ v: Any?) -> Double { (v as? NSNumber)?.doubleValue ?? 0 }
         func times(_ v: Any?) -> [String: Double] {
             var out: [String: Double] = [:]
@@ -1106,7 +1133,9 @@ final class DriveLibrary: WatchSource {
         }
         saved.watched = marks.filter { $0.value > (unmarks[$0.key] ?? -1) }
         saved.unwatched = unmarks.filter { saved.watched[$0.key] == nil }
-        if before != (saved.spots, saved.gone, saved.watched, saved.unwatched) { unsynced = true }
+        let changed = before != (saved.spots, saved.gone, saved.watched, saved.unwatched)
+        if changed { unsynced = true }
+        return changed
     }
 
     /// This device's file, in the TVs' format.
@@ -1154,10 +1183,10 @@ final class DriveLibrary: WatchSource {
     }
 
     /// Progress from a TV names only the file: which film or show it belongs to, from the library (a film's video)
-    /// or its folders in Drive (an episode's season and show).
-    private func resolveContexts() async {
+    /// or its folders in Drive (an episode's season and show). True when one was found.
+    private func resolveContexts() async -> Bool {
         // Not before the library has been read: nothing would be found.
-        guard !saved.movies.isEmpty || !saved.shows.isEmpty else { return }
+        guard !saved.movies.isEmpty || !saved.shows.isEmpty else { return false }
         var changed = false
         for (key, s) in saved.spots where s.titleId == nil && !unresolved.contains(key) {
             let file = String(key.dropFirst(6))
@@ -1191,6 +1220,7 @@ final class DriveLibrary: WatchSource {
             if !found && reached { unresolved.insert(key) }
         }
         if changed { store() }
+        return changed
     }
 
     // MARK: Settings

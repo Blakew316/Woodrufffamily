@@ -13,6 +13,9 @@ struct WatchView: View {
     @State private var home: WatchHome?
     /// When each library was last read by this page. Kept outside the page, which the Mac builds again at each visit.
     private static var lastRead: [String: Date] = [:]
+    /// An answer with nothing in it, for the rows kept from last time to be drawn under (banner and all) until the
+    /// library's own comes: never placeholders while it's read.
+    private static let keptRowsOnly: WatchHome? = try? JSONDecoder().decode(WatchHome.self, from: Data(#"{"state":"ready"}"#.utf8))
     /// The screenshot run's title has been opened (once).
     @State private var routedTitle = false
     @State private var error: String?
@@ -88,13 +91,8 @@ struct WatchView: View {
         // Worked out once for the page: the tiles are handed their pictures' addresses, so none of them looks at the
         // fleet (which would redraw every one whenever the TVs change).
         let client = self.client
-        // Until this page's own answer arrives, the library the app already has (it keeps one for the pictures of
-        // what's playing): Watch opens with its shelves instead of placeholders. Only when it came from this page's
-        // TV: another TV's library may hold titles this one doesn't.
-        let kept = client.flatMap { c in fleet.libraryFrom == c.sourceID ? fleet.library : nil }
-        // Never the last TV's answer once the remote has moved to another (its Continue Watching isn't this one's).
-        let mine = homeFrom == client?.sourceID ? home : nil
-        let shown = mine ?? (error == nil ? kept : nil)
+        // This page's answer, or what stands in for it until it arrives (`shownHome`).
+        let shown = shownHome(client)
         ScrollView {
             #if os(tvOS)
             // Apple TV: the banner first, always there (never unloaded); the rows under it load as they come up.
@@ -189,15 +187,23 @@ struct WatchView: View {
         })
         .refreshable { await load() }
         // A film or episode played on this device stopped: Continue Watching (and each Resume) shows where it was left
-        // off at once, not a minute later. Heard by a view of its own: heard here, the whole page was drawn again for it
-        // as it came back from the film, before anything on it had changed.
+        // off at once, not a minute later. The same when the family's other devices' places come in to the Drive
+        // library (the share as the app comes back on screen runs behind the page). Heard by a view of its own: heard
+        // here, the whole page was drawn again for it as it came back from the film, before anything on it had changed.
         .background {
-            StoppedWatcher {
+            StoppedWatcher(stopped: {
                 Task {
                     await load()
                     if client?.sourceID == "drive" { await loadSection(force: true) }
                 }
-            }
+            }, synced: {
+                // (The TV's library has its own Continue Watching.)
+                guard client?.sourceID == "drive" else { return }
+                Task {
+                    await load()
+                    await loadSection(force: true)
+                }
+            })
         }
         #if !os(tvOS)
         // Movies | TV Shows (on the Mac, switched in the window's top bar). (Not on Apple TV, where each has a page
@@ -232,10 +238,12 @@ struct WatchView: View {
             }
         }
         // The screenshot run (-route title) opens a title's page: the sample show, or the first title a real library
-        // shows (a Mac reads its own library even with sample TVs).
+        // shows (a Mac reads its own library even with sample TVs): its banner's, else its rows' (the Drive library's
+        // answer, and the rows kept from last time before it, have no banner of their own).
         .onChange(of: shown == nil, initial: true) { _, _ in
             guard !routedTitle, UserDefaults.standard.string(forKey: "route") == "title", let h = shown else { return }
-            guard let id = Demo.isOn ? "t_backyard_science" : ((h.featured ?? []) + (h.recent ?? [])).first?.id else { return }
+            let first: String? = ((h.featured ?? []) + (h.recent ?? [])).first?.id ?? sectionTitles[place]?.first?.id
+            guard let id = Demo.isOn ? "t_backyard_science" : first else { return }
             routedTitle = true
             openTitle = id
         }
@@ -393,13 +401,22 @@ struct WatchView: View {
         Set((h?.continue ?? []).filter { ($0.kind == "show") == (place == "shows") }.compactMap(\.titleId))
     }
 
-    /// The library the page shows, as `body` works it out: its own answer, else the one the app kept from its TV.
-    private var showing: WatchHome? {
-        let client = self.client
-        let kept = client.flatMap { c in fleet.libraryFrom == c.sourceID ? fleet.library : nil }
-        let mine = homeFrom == client?.sourceID ? home : nil
-        return mine ?? (error == nil ? kept : nil)
+    /// What the page shows for [client]'s library: its own answer, never the last TV's once the remote has moved to
+    /// another (its Continue Watching isn't this one's). Until that arrives, so that Watch opens with its banner and
+    /// shelves instead of placeholders: the library the app keeps for the pictures of what's playing, only when it came
+    /// from this page's TV (another TV's library may hold titles this one doesn't); else the rows kept from last time,
+    /// with nothing over them (the Drive library, which Apple TV always uses: the app keeps no copy of it).
+    private func shownHome(_ client: (any WatchSource)?) -> WatchHome? {
+        guard let id = client?.sourceID else { return nil }
+        if homeFrom == id, let home { return home }
+        guard error == nil else { return nil }
+        if fleet.libraryFrom == id, let kept = fleet.library { return kept }
+        if loadedHub == id, !(sectionTitles[place] ?? []).isEmpty { return Self.keptRowsOnly }
+        return nil
     }
+
+    /// The library the page shows, as `body` works it out.
+    private var showing: WatchHome? { shownHome(client) }
 
     /// Every title of the section shown (a page at a time from the library), for its banner and rows.
     private func loadSection(force: Bool = false) async {
@@ -591,16 +608,19 @@ private struct PlayingWatcher: View {
     }
 }
 
-/// Notices a film or episode played on this device stopping (`DriveLibrary.stoppedHere`) and says so. A view of its own
-/// behind Watch, as `PlayingWatcher` is: only it is drawn again for it.
+/// Notices a film or episode played on this device stopping (`DriveLibrary.stoppedHere`), and the family's other
+/// devices' places coming in to the Drive library (`DriveLibrary.syncedChanges`), and says which. A view of its own
+/// behind Watch, as `PlayingWatcher` is: only it is drawn again for them.
 private struct StoppedWatcher: View {
     var stopped: () -> Void
+    var synced: () -> Void
 
     var body: some View {
         Color.clear
             .allowsHitTesting(false)
             .accessibilityHidden(true)
             .onChange(of: DriveLibrary.shared.stoppedHere) { _, _ in stopped() }
+            .onChange(of: DriveLibrary.shared.syncedChanges) { _, _ in synced() }
     }
 }
 

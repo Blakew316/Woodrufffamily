@@ -701,8 +701,11 @@ struct NowPlayingSheet: View {
     }
     #endif
 
+    /// The TVs it can be moved to: the other paired ones that are on and take their link (as Play On… allows). One
+    /// that's off was listed: the film paused here and nothing played there (its hub gives a TV a moment to answer, and
+    /// one waking takes longer), and the remote went over to it.
     private func otherTVs(than tv: FleetTV) -> [FleetTV] {
-        fleet.tvs.filter { $0.id != tv.id && !$0.isUnpaired }
+        fleet.tvs.filter { $0.id != tv.id && !$0.isUnpaired && $0.online && $0.link != "refused" }
     }
 
     /// Whether what [tv] is playing can carry on in another room: one of the family's own titles, with another TV to
@@ -742,7 +745,6 @@ struct NowPlayingSheet: View {
         #endif
         let action = PlayAction(key: key, title: now.title, position: now.estimatedPosition(at: Date()), label: nil,
                                 duration: now.duration, resume: nil, latest: nil)
-        if !other.online { fleet.wake(other) }
         guard PlayRouter.start(action, fleet: fleet, on: other) else { return }
         if now.isPlaying, let c = fleet.client(for: tv) { Task { try? await c.key("playpause") } }
         // The sheet (when it follows the remote's TV) and the remote move with it.
