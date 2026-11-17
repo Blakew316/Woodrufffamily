@@ -674,21 +674,32 @@ final class SettingsSync {
         var renew: [Hub] = []
         for (id, f) in list where !f.key.isEmpty {
             if let have = fleet.hub(id) {
-                // At the address this device already uses (it may reach the TV another way).
-                if have.connection.key != f.key { renew.append(Hub(id: id, name: have.name, connection: TVConnection(base: have.connection.base, key: f.key))) }
+                // At the address this device already uses (it may reach the TV another way), and otherwise as it was
+                // (when it was paired, which keeps its place among the TVs).
+                if have.connection.key != f.key {
+                    var h = have
+                    h.connection.key = f.key
+                    renew.append(h)
+                }
             } else if let base = URL(string: f.base) {
                 add.append(Hub(id: id, name: f.name, connection: TVConnection(base: base, key: f.key)))
             }
         }
         let gone = fleet.hubs.map(\.id).filter { list[$0] == nil }
-        let selected = fleet.selectedID
         // Never down to no TVs from here: the family's settings are read through them.
-        if !gone.isEmpty && gone.count < fleet.hubs.count + add.count {
-            for id in gone { fleet.unpair(id) }
-        }
+        let forget = !gone.isEmpty && gone.count < fleet.hubs.count + add.count ? gone : []
+        // The remote's TV, and whether it goes with a TV forgotten here (it's that TV, or reached through it).
+        let selected = fleet.selectedID
+        let goesWith = selected.map { s in forget.contains(s) || fleet.tv(s).map { forget.contains($0.hubID) } == true } ?? false
+        for id in forget { fleet.unpair(id) }
+        // A new key: the TV is taken out and put back with it (Fleet has no other way to change one).
         for h in renew { fleet.unpair(h.id) }
         if !add.isEmpty || !renew.isEmpty { fleet.restorePairings(add + renew) }
-        if let selected, fleet.selectedID != selected, fleet.hub(selected) != nil || fleet.tv(selected) != nil { fleet.selectedID = selected }
+        // The remote stays on its TV unless that TV went with one forgotten. One reached through a TV just put back with
+        // its new key is listed again with that TV's first answer, and Fleet keeps it chosen until then. (Taken out with
+        // that TV, it wasn't listed for a moment, and the remote, Now Playing on the Lock Screen with it, moved to
+        // another TV on every device but the one where the TV was linked again.)
+        if let selected, fleet.selectedID != selected, !goesWith || fleet.tv(selected) != nil { fleet.selectedID = selected }
         hubsSeen = Dictionary(fleet.hubs.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         // The new TVs learn this phone or Mac (for announcements to it).
         if !add.isEmpty || !renew.isEmpty { Task { await fleet.sayHelloEverywhere() } }
