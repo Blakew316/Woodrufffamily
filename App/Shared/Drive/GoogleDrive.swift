@@ -389,20 +389,28 @@ enum GoogleDrive {
     /// Said when Google refuses one film with its daily limit.
     nonisolated static let thisFilmRefused = "Google Drive won’t send this film right now (its daily limit). It usually clears within a day."
 
-    /// Whether Google sends [id] right now, asked for its first 8 MB: false when it refuses with its daily limit, true
+    /// Whether Google sends [id] right now, asked for its first 4 MB: false when it refuses with its daily limit, true
     /// when it sends it, nil when that couldn't be found out (no connection, some other answer). Nothing but the
     /// answer's first lines is read. (Asked for a byte or two, Google answers even a file it is refusing: only a
-    /// real part of the film shows whether it sends it.)
+    /// real part of the film shows whether it sends it. 4 MB is the first piece a film is asked for in, which Google
+    /// refuses with the film; 8 MB was asked before.) Its answer is kept for an hour: each film Google refused asked
+    /// the same few others again, and one Google still sent began sending them each time.
     static func sends(_ id: String) async -> Bool? {
+        let now = Date()
+        sendsSaid = sendsSaid.filter { now.timeIntervalSince($0.value.at) < 3600 }
+        if let said = sendsSaid[id] { return said.sends }
         guard let signIn = try? await token() else { return nil }
         var r = URLRequest(url: mediaURL(id))
         r.setValue("Bearer \(signIn)", forHTTPHeaderField: "Authorization")
-        r.setValue("bytes=0-8388607", forHTTPHeaderField: "Range")
+        r.setValue("bytes=0-4194303", forHTTPHeaderField: "Range")
         r.timeoutInterval = 15
         guard let (bytes, resp) = try? await URLSession.shared.bytes(for: r) else { return nil }
         defer { bytes.task.cancel() }
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        if code == 200 || code == 206 { return true }
+        if code == 200 || code == 206 {
+            sendsSaid[id] = (sends: true, at: Date())
+            return true
+        }
         guard code == 403 else { return nil }
         var body = Data()
         do {
@@ -411,8 +419,12 @@ enum GoogleDrive {
                 if body.count >= 16_384 { break }
             }
         } catch { return nil }
-        return reason(body) == "downloadQuotaExceeded" ? false : nil
+        guard reason(body) == "downloadQuotaExceeded" else { return nil }
+        sendsSaid[id] = (sends: false, at: Date())
+        return false
     }
+    /// What `sends` found for each film lately, and when.
+    private static var sendsSaid: [String: (sends: Bool, at: Date)] = [:]
 
     /// Whose file [id] is: whether it's the signed-in account's own, and its owner's address when Google gives one (a
     /// file in a shared drive has none). Nil when that couldn't be found out.
