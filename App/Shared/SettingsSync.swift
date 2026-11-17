@@ -181,6 +181,8 @@ final class SettingsSync {
     @ObservationIgnored private var browser: NWBrowser?
     @ObservationIgnored private var browseTry = 0
     @ObservationIgnored private var peers: [String: NWEndpoint] = [:]
+    /// When this device last answered each of the others (by its id): `handle`.
+    @ObservationIgnored private var answered: [String: Date] = [:]
     #if os(iOS) || os(tvOS)
     @ObservationIgnored private var backgroundTasks: [UIBackgroundTaskIdentifier] = []
     #endif
@@ -694,7 +696,11 @@ final class SettingsSync {
 
     // MARK: Taking newer settings in
 
-    /// Takes whatever is newer in [items]; returns whether ours has anything newer than theirs.
+    /// Takes whatever is newer in [items]; returns whether ours has anything newer than theirs, of what both keep (the
+    /// answer is for the device that sent them: `handle`). A setting here that theirs leaves out is no reason to answer:
+    /// a build that doesn't keep a setting never sends it, and two devices on builds that each kept one the other
+    /// didn't answered each other for ever. One theirs keeps and has never had reaches it through the TVs' copies,
+    /// which carry everything (`syncTVsOnce`).
     /// [checked]: `check` has just run (a TV round looks once, not once per TV).
     @discardableResult
     private func apply(_ items: [String: [String: Any]], checked: Bool = false) -> Bool {
@@ -750,7 +756,6 @@ final class SettingsSync {
                 oursNewer = true
             }
         }
-        for (k, v) in last where items[k] == nil && !v.isEmpty { oursNewer = true }
         saveStamps()
         if !written.isEmpty { reload(written, was: before) }
         return oursNewer
@@ -1386,7 +1391,10 @@ final class SettingsSync {
         }
     }
 
-    /// Settings from another device, taken only when they're sealed with this device's family code.
+    /// Settings from another device, taken only when they're sealed with this device's family code. When this device
+    /// has something newer than they had, everything from here goes back to that device: to it alone, and at most
+    /// once in ten seconds (`answered`), so no two devices can go on answering each other, whatever their builds
+    /// disagree on. (Answered to every device, each answer was answered by every other, twice as many each round.)
     private func handle(_ data: Data) {
         guard let fam = currentFamily().family,
               let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -1394,8 +1402,13 @@ final class SettingsSync {
               let raw = (o["box"] as? String).flatMap({ Data(base64Encoded: $0) }),
               let plain = Self.open(raw, fam.peerKey),
               let p = try? JSONSerialization.jsonObject(with: plain) as? [String: Any],
-              (p["from"] as? String) != me, let items = p["items"] as? [String: [String: Any]] else { return }
-        if apply(items) { broadcast() }
+              let from = p["from"] as? String, from != me, let items = p["items"] as? [String: [String: Any]] else { return }
+        guard apply(items) else { return }
+        let now = Date()
+        if let at = answered[from], now.timeIntervalSince(at) < 10 { return }
+        answered[from] = now
+        // (Each device is listed by the name it announces itself under, its id: `listen`.)
+        if let ep = peers[from], let data = payload() { send(data, to: ep) }
     }
 
     private func browse() {
