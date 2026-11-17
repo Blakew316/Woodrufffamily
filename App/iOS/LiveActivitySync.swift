@@ -139,7 +139,10 @@ final class LiveActivitySync {
     private func needsUpdate(_ s: NowPlayingAttributes.ContentState) -> Bool {
         guard let l = last else { return true }
         if l.title != s.title || l.isPlaying != s.isPlaying || l.tvName != s.tvName || l.detail != s.detail || l.canSkip != s.canSkip { return true }
-        if let a = l.startedAt, let b = s.startedAt, abs(a.timeIntervalSince(b)) > 5 { return true }
+        // When it started counts only while it plays: paused, it's worked out as now less where it stopped, so it
+        // moves on with the clock, and a paused title was sent again every five seconds for nothing (a seek while
+        // paused shows in how far through it is, below).
+        if s.isPlaying, let a = l.startedAt, let b = s.startedAt, abs(a.timeIntervalSince(b)) > 5 { return true }
         if (l.startedAt == nil) != (s.startedAt == nil) { return true }
         if !s.isPlaying && abs(l.fraction - s.fraction) > 0.01 { return true }
         return false
