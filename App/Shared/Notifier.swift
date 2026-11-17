@@ -62,16 +62,19 @@ enum Notifier {
     }
 
     /// Shows an alert here and, on the Mac that sends for the family, pushes the same alert (same ID) to every
-    /// iPhone, so it arrives even when Woodruff is closed there.
-    static func deliver(_ c: UNMutableNotificationContent, id: String, relay: Bool = true) {
+    /// iPhone, so it arrives even when Woodruff is closed there. Returns that push, done once it has gone (its retries
+    /// included), nil when none goes.
+    @discardableResult
+    static func deliver(_ c: UNMutableNotificationContent, id: String, relay: Bool = true) -> Task<Void, Never>? {
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: c, trigger: nil))
         #if os(macOS)
         if relay {
             let info = c.userInfo.reduce(into: [String: String]()) { out, kv in if let k = kv.key as? String, let v = kv.value as? String { out[k] = v } }
-            PushRelay.shared.relay(id: id, title: c.title, body: c.body, category: c.categoryIdentifier.isEmpty ? nil : c.categoryIdentifier, userInfo: info, sound: c.sound != nil,
-                                   passive: c.interruptionLevel == .passive)
+            return PushRelay.shared.relay(id: id, title: c.title, body: c.body, category: c.categoryIdentifier.isEmpty ? nil : c.categoryIdentifier, userInfo: info, sound: c.sound != nil,
+                                          passive: c.interruptionLevel == .passive)
         }
         #endif
+        return nil
     }
 }
 

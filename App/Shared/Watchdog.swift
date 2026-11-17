@@ -3,9 +3,9 @@ import UserNotifications
 import WoodruffKit
 
 #if os(macOS)
-/// The Mac keeps listening for camera alerts: every 15 minutes it checks that a listen has worked lately, and when
-/// none has for ten minutes it starts listening again from scratch. If that doesn't bring it back within half an
-/// hour, Settings' Needs Attention says so. It also sends the weekly health note.
+/// The Mac keeps listening for camera alerts: every 15 minutes it checks that a listen has worked, and Google has
+/// answered, lately, and when not for ten minutes it starts listening again from scratch. If that doesn't bring it back
+/// within half an hour, Settings' Needs Attention says so. It also sends the weekly health note.
 @Observable @MainActor
 final class AlertWatchdog {
     static let shared = AlertWatchdog()
@@ -40,8 +40,14 @@ final class AlertWatchdog {
     private func check() {
         let nest = NestCameras.shared
         guard nest.connected, nest.canAlert else { problem = nil; firstMiss = nil; return }
-        let heard = NestAlerts.shared.lastHeard
-        if let heard, Date().timeIntervalSince(heard) < 600 {
+        let alerts = NestAlerts.shared
+        let heard = alerts.lastHeard
+        // A listen that timed out counts as heard (a long listen without news ends that way), and so does every listen
+        // down a connection that died: listening works only while Google has answered lately too (the listener asks it
+        // every few minutes when nothing else does). With the listens alone, a Mac left on a stalled connection after a
+        // network change would hear nothing and say "On", and this wouldn't notice.
+        let answered = alerts.answered(within: 600)
+        if let heard, Date().timeIntervalSince(heard) < 600, answered {
             if firstMiss != nil { PushRelay.log.notice("camera listener: watchdog: listening again") }
             problem = nil
             firstMiss = nil
@@ -49,12 +55,13 @@ final class AlertWatchdog {
         }
         let since = firstMiss ?? Date()
         firstMiss = since
-        PushRelay.log.notice("camera listener: watchdog: no listen for 10 minutes or more, starting again")
-        NestAlerts.shared.restartListening()
+        PushRelay.log.notice("camera listener: watchdog: \(answered ? "no listen" : "no answer from Google", privacy: .public) for 10 minutes or more, starting again")
+        alerts.restartListening()
         if Date().timeIntervalSince(since) >= 30 * 60 {
-            let when = (heard ?? since).formatted(date: .omitted, time: .shortened)
+            let last = min(heard ?? since, alerts.lastAnswer ?? since)
+            let when = last.formatted(date: .omitted, time: .shortened)
             problem = "This Mac hasn’t been able to listen for camera alerts since \(when). It keeps trying by itself. "
-                + "Last answer: \(NestAlerts.shared.status)"
+                + "Status: \(alerts.status)"
         }
     }
 }

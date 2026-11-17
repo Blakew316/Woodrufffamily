@@ -499,26 +499,31 @@ final class CameraStreams {
     /// Whether a tile or the big view shows [id] now.
     private func isShown(_ id: String) -> Bool { (shownCount[id] ?? 0) > 0 }
 
-    private static let stillsFolder: URL = {
+    nonisolated private static let stillsFolder: URL = {
         let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("CameraStills", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }()
 
-    private static func stillFile(_ id: String) -> URL {
+    /// Where [id]'s still is kept: the id as a file name, its last 120 characters only (a Google id is longer).
+    nonisolated private static func stillFile(_ id: String) -> URL {
         let safe = id.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "camera"
         return stillsFolder.appendingPathComponent(String(safe.suffix(120)) + ".jpg")
     }
 
     private init() {
-        // Read in the background as the app opens, so the tiles have them by the time Home draws them.
+        // Read in the background as the app opens, so the tiles have them by the time Home draws them: each camera's own
+        // file (`stillFile`), for the cameras kept from last time. The files' names were read back into cameras instead,
+        // and a name cut to its last 120 characters is no camera's id: none was ever found again, and every launch and
+        // update started the tiles black.
         Task.detached(priority: .utility) {
             var found: [String: (Data, Date)] = [:]
-            let files = (try? FileManager.default.contentsOfDirectory(at: Self.stillsFolder, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
-            for f in files where f.pathExtension == "jpg" {
-                let id = f.deletingPathExtension().lastPathComponent.removingPercentEncoding ?? ""
+            let kept = Saved.load(nestCamerasKey, as: [NestCameras.Camera].self) ?? []
+            for id in Set(kept.map(\.id)) {
+                let f = Self.stillFile(id)
+                guard let d = try? Data(contentsOf: f) else { continue }
                 let at = (try? f.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date()
-                if !id.isEmpty, let d = try? Data(contentsOf: f) { found[id] = (d, at) }
+                found[id] = (d, at)
             }
             #if os(iOS) || os(tvOS)
             // Decoded here as well. Made from their bytes on the main thread, each camera's picture was decoded
@@ -665,11 +670,12 @@ final class CameraStreams {
         // The Mac's TVs & Cameras widget shows two cameras: the doorbell and the driveway, or the first two it knows
         // when the house has neither. Only a picture the widget shows is kept for it. (Every camera's picture, every
         // two minutes, was a file written on the main thread and two kinds of widget reloaded, each a look at
-        // every TV.)
+        // every TV.) The widgets aren't reloaded for it: they read it the next time they look (every five or ten
+        // minutes). Reloaded for each one, every two minutes for each camera kept live (all day on the Mac Studio), they
+        // could use up the reloads macOS allows them in a day early on, and an alert's reload of them was then put off
+        // (the widget showing the alert minutes late). An alert still reloads them at once.
         let shown = Self.isImportant(cam) || NestCameras.shared.cameras.filter(Self.isImportant).count < 2
-        if shown, MacCameraShare.save(id: id, name: cam.name, doorbell: cam.doorbell, jpeg: jpeg) {
-            WidgetCenter.shared.reloadTimelines(ofKind: MacCameraShare.kind); WidgetCenter.shared.reloadTimelines(ofKind: "com.woodruff.family.widget.tvs")
-        }
+        if shown { MacCameraShare.save(id: id, name: cam.name, doorbell: cam.doorbell, jpeg: jpeg) }
         #endif
         stillAt[id] = Date()
         stills[id] = img
@@ -685,9 +691,9 @@ final class CameraStreams {
         return d
     }
 
-    /// The same, only when it was taken in the last [within] seconds (by this run of the app): an alert's picture
-    /// stands for the moment it alerts for, and one from hours before (the afternoon, for an alert at night) only
-    /// misleads.
+    /// The same, only when it was taken in the last [within] seconds (dated when it was taken, also one kept from before
+    /// the app started again): an alert's picture stands for the moment it alerts for, and one from hours before (the
+    /// afternoon, for an alert at night) only misleads.
     func recentStill(_ id: String, within: TimeInterval) -> Data? {
         guard let at = stillAt[id], Date().timeIntervalSince(at) < within else { return nil }
         return latestStill(id)
@@ -767,6 +773,27 @@ final class CameraStreams {
         for k in back { if let p = players[k], p.camera.online, isShown(k) || pinned.contains(k) { p.start() } }
     }
 
+    /// The network came back, or the Mac woke ([after] seconds ago): a stream that dropped and is waiting to try again
+    /// tries now. (Nothing started one sooner: after a Wi‑Fi drop its tile said "Reconnecting…" for up to another minute,
+    /// the wait it was on.) Not on Apple TV, whose pictures come from the Mac Studio and are asked for again within seconds.
+    func networkBack(after seconds: Double = 0) {
+        #if !os(tvOS)
+        Task { [weak self] in
+            if seconds > 0 { try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)) }
+            guard let self else { return }
+            for (k, p) in self.players where p.isRetrying && !self.behindOpenCamera(k) { p.start() }
+        }
+        #endif
+    }
+
+    /// iPhone: [id] is behind a camera that's open (or being opened from an alert), which has the network to itself.
+    private func behindOpenCamera(_ id: String) -> Bool {
+        #if os(iOS)
+        if let f = expanded ?? opening { return f != id }
+        #endif
+        return false
+    }
+
     #if os(macOS)
     /// Far off screen: a camera's picture plays here while no window shows it (a web view in no window plays no video).
     @ObservationIgnored private lazy var grabWindow: NSWindow = {
@@ -811,7 +838,9 @@ final class CameraStreams {
             grabbing.remove(cam.id)
             if borrowed, p.surface.superview === grabWindow.contentView { p.surface.removeFromSuperview() }
             if grabWindow.contentView?.subviews.isEmpty ?? true { grabWindow.orderOut(nil) }
-            if !pinned.contains(cam.id), letGo || (started && expanded != cam.id && full != cam.id && watching == 0) { p.pause() }
+            // Started for this picture: let go again unless something shows this camera. (Any tile on screen kept it, one
+            // of another camera too: it streamed, renewing with Google every 3½ minutes, until Home was left.)
+            if !pinned.contains(cam.id), letGo || (started && expanded != cam.id && full != cam.id && !isShown(cam.id)) { p.pause() }
         }
         let end = Date().addingTimeInterval(timeout)
         // Already playing (on screen, or Vehicle Alerts keeping it): its picture now, no settling needed.
@@ -858,12 +887,12 @@ final class CameraStreams {
         return p
     }
 
-    /// No longer kept playing (its switch went off): let go unless it's on screen.
+    /// No longer kept playing (its switch went off): let go unless it's on screen (this camera, not just any tile).
     func stopKeeping(_ id: String) {
         guard pinned.remove(id) != nil, let p = players[id] else { return }
         if p.surface.superview === grabWindow.contentView { p.surface.removeFromSuperview() }
         if grabWindow.contentView?.subviews.isEmpty ?? true { grabWindow.orderOut(nil) }
-        if letGo || (expanded != id && full != id && watching == 0) { p.pause() }
+        if letGo || (expanded != id && full != id && !isShown(id)) { p.pause() }
     }
     #endif
 
@@ -1563,10 +1592,18 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
         return n
     }()
     private var usingNative = false
-    /// The native player didn't work for this camera: the web page from now on (until the app restarts).
-    private var nativeOff = false
+    /// The native player didn't work for this camera: the web page plays it until then (`fallBack`), and the native one
+    /// is tried again after. It was the web page until the app restarted, which has none of the native player's checks
+    /// (that its picture is still coming, how old its frame is) nor its last few seconds for an alert: a first connect
+    /// that failed in a moment's network trouble left the camera without them for the rest of the run.
+    private var webUntil: Date?
+    /// How long the next fall back to the web page lasts: ten minutes, twice that each time the native player fails again
+    /// before it has played (an hour at most).
+    private var webFor: TimeInterval = 600
+    /// On the web page for now.
+    private var nativeOff: Bool { webUntil.map { Date() < $0 } ?? false }
     /// The native player has played this camera live: a failure after that is the network's (the router restarting),
-    /// so it starts again natively, not on the web page for good (which has no check that its picture is still coming).
+    /// so it starts again natively, not on the web page (which has no check that its picture is still coming).
     private var nativeWorked = false
     /// Sound was asked for (the web page needs telling again when it takes over).
     private var soundOn = false
@@ -1651,7 +1688,15 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
         marks = [:]
         stage("start")
         onStatus?(offline ? "Offline" : "Starting…")
-        if Self.nativeEnabled && !nativeOff { startNative(); return }
+        // A connection of the other player's goes first: one that dropped is left open for the next start to close
+        // (`reconnect`), and only the same player's start closes it. (Left open, the page's would also have spoken for
+        // the native player: its "failed" taken for the native one's.)
+        if Self.nativeEnabled && !nativeOff {
+            if !usingNative { madeWeb?.evaluateJavaScript("stop()") }
+            startNative()
+            return
+        }
+        if usingNative { native.sound = false; native.stop() }
         usingNative = false
         show(native: false)
         // The page stays loaded between streams: starting again is a fresh connection in it, not a new page (quicker).
@@ -1689,11 +1734,12 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
         }
     }
 
-    /// The native player gave up on this camera: the web page plays it from now on.
+    /// The native player gave up on this camera: the web page plays it for a while (`webUntil`).
     private func fallBack(_ why: String) {
         guard usingNative else { return }
-        Self.log.notice("\(self.camera.name, privacy: .public): native player off (\(why, privacy: .public)), using the web player")
-        nativeOff = true
+        Self.log.notice("\(self.camera.name, privacy: .public): native player off for \(Int(self.webFor / 60), privacy: .public) min (\(why, privacy: .public)), using the web player")
+        webUntil = Date().addingTimeInterval(webFor)
+        webFor = min(3600, webFor * 2)
         usingNative = false
         nativeWatch?.cancel()
         native.sound = false   // the web page plays it from here (told again once it's live)
@@ -1728,13 +1774,23 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
 
     /// Lets the stream go without a command to Google (it ends by itself within five minutes).
     func pause() {
+        // Dropped and waiting to try again: `reconnect` leaves its connection for the next start to close, and none comes
+        // now. Closed here too, or it stayed open (still gathering, and one only "disconnected" could even come back and
+        // play into a view nobody sees) until the camera next started.
+        let waiting = !running && retry != nil
         retry?.cancel(); retry = nil
         watchdog?.cancel(); watchdog = nil
+        if waiting { closeConnection() }
         guard running else { return }
         running = false
         live = false
         work?.cancel(); renew?.cancel(); nativeWatch?.cancel(); stills?.cancel(); frameWatch?.cancel()
         session = nil
+        closeConnection()
+    }
+
+    /// Closes the connection of the player in use (either close does nothing to one that's closed already).
+    private func closeConnection() {
         if usingNative { native.stop() } else { madeWeb?.evaluateJavaScript("stop()") }
     }
 
@@ -1883,7 +1939,7 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
             if body == "Live" {
                 stage(usingNative ? "live (native)" : "live")
                 reportBreakdown()
-                if usingNative { nativeWorked = true }
+                if usingNative { nativeWorked = true; webFor = 600 }
                 live = true; failures = 0; offline = false; watchdog?.cancel(); nativeWatch?.cancel(); keepStills(); watchFrames()
                 if !usingNative && soundOn { web.evaluateJavaScript("setMuted(false)") }
             }
@@ -1982,6 +2038,15 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 210_000_000_000)   // 3½ minutes, inside Google's five
                 guard let self, self.running, let s = self.session, !Task.isCancelled else { return }
+                // On the web page past its while (`fallBack`): started over on the native player, in place of this
+                // renewal. (A stream that keeps playing never starts over by itself: a camera kept live, as the Mac
+                // Studio keeps them all, would stay on the web page.) Not while it's open large: it's renewed then, and
+                // looked at again next time.
+                if !self.usingNative, Self.nativeEnabled, let until = self.webUntil, Date() >= until, !self.openLarge {
+                    Self.log.notice("\(self.camera.name, privacy: .public): the native player again, after the web player's while")
+                    self.restart()
+                    return
+                }
                 let next = await NestCameras.shared.extend(self.camera, session: s)
                 // Let go meanwhile (a pause, or a restart that has begun a new start): not a failure to start again for.
                 guard !Task.isCancelled else { return }
@@ -1989,6 +2054,9 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
             }
         }
     }
+
+    /// Open in the big view, or filling the Mac's window: someone is watching it.
+    private var openLarge: Bool { CameraStreams.shared.expanded == camera.id || CameraStreams.shared.full == camera.id }
 
     static let page = """
     <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
