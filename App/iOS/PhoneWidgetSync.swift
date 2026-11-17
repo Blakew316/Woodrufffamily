@@ -359,17 +359,24 @@ enum CameraStillPull {
         running = true
         defer { running = false }
         // The first camera finds the address that answers (home, or Tailscale away from home); the rest go at once.
+        // Any answer from the Mac Studio counts, also one saying it has no picture of that camera right now (its
+        // stream is down, or the app there has just started): taken for the Mac being out of reach, it left every
+        // other camera on its old picture.
         let order = (good.map { [$0] } ?? []) + hosts.filter { $0 != good }
         var got: [String: (jpeg: Data, age: Double)] = [:]
         var host: String?
         for h in order {
-            if let d = await fetch(h, first.id, token) { host = h; got[first.id] = d; break }
+            let a = await fetch(h, first.id, token)
+            guard a.answered else { continue }
+            host = h
+            if let d = a.shot { got[first.id] = d }
+            break
         }
         guard let host else { return [] }
         good = host
         let rest = cams.dropFirst().map(\.id)
         await withTaskGroup(of: (String, (jpeg: Data, age: Double)?).self) { g in
-            for id in rest { g.addTask { (id, await CameraStillPull.fetch(host, id, token)) } }
+            for id in rest { g.addTask { (id, await CameraStillPull.fetch(host, id, token).shot) } }
             for await pair in g { if let d = pair.1 { got[pair.0] = d } }
         }
         var shots: [(cam: NestCameras.Camera, jpeg: Data, takenAt: Date?)] = []
@@ -401,18 +408,19 @@ enum CameraStillPull {
     private static let oldest: Double = 15 * 60
 
     /// [id]'s picture now from the Mac Studio at [host], made at most 480 pixels across (as the iPhone's own are), with
-    /// how old it is: the Mac says so for a picture it kept from before its stream stopped (none: just now).
-    nonisolated private static func fetch(_ host: String, _ id: String, _ token: String) async -> (jpeg: Data, age: Double)? {
+    /// how old it is: the Mac says so for a picture it kept from before its stream stopped (none: just now). And
+    /// whether the Mac answered at all, picture or not.
+    nonisolated private static func fetch(_ host: String, _ id: String, _ token: String) async -> (answered: Bool, shot: (jpeg: Data, age: Double)?) {
         var c = URLComponents()
         c.scheme = "http"; c.host = host; c.port = Int(CameraShareKey.port); c.path = "/still"
         c.queryItems = [URLQueryItem(name: "id", value: id), URLQueryItem(name: "k", value: token)]
-        guard let url = c.url else { return nil }
+        guard let url = c.url else { return (false, nil) }
         var r = URLRequest(url: url)
         r.timeoutInterval = 3
-        guard let (d, resp) = try? await URLSession.shared.data(for: r), let http = resp as? HTTPURLResponse,
-              http.statusCode == 200, d.count > 500, let small = shrink(d, maxSide: 480) else { return nil }
+        guard let (d, resp) = try? await URLSession.shared.data(for: r), let http = resp as? HTTPURLResponse else { return (false, nil) }
+        guard http.statusCode == 200, d.count > 500, let small = shrink(d, maxSide: 480) else { return (true, nil) }
         let age = (http.value(forHTTPHeaderField: "X-Frame-Age")).flatMap { Double($0) } ?? 0
-        return (small, age)
+        return (true, (small, age))
     }
 
     nonisolated private static func shrink(_ data: Data, maxSide: Int) -> Data? {
