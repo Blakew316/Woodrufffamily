@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import WoodruffKit
 
 /// Woodruff Family on Apple TV: the iPhone app itself (its Home, Remote, Watch and Settings, App/Shared), laid out for
@@ -62,7 +63,9 @@ struct WoodruffTVApp: App {
                     // it from an Apple TV).
                     PlayCrumb.reportLast()
                     // Woodruff is on screen: noted for the Mac Studio's updater, which opens it again after an update.
-                    OpenCrumb.set(true)
+                    // Unless it was put away in the second since it opened: the note, written after that, read as fresh
+                    // for a minute, and an update then opened Woodruff again over what the family had gone to.
+                    if UIApplication.shared.applicationState != .background { OpenCrumb.set(true) }
                     // The Top Shelf's album, its newest photos ready for the slideshow.
                     Task { await TopShelfAlbum.shared.refresh() }
                     // The weather from where this Apple TV is (asked once), whether or not its TVs are paired yet.
