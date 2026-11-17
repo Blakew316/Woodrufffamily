@@ -271,11 +271,19 @@ struct TVsProvider: TimelineProvider {
 actor TVsLoads {
     static let shared = TVsLoads()
     private var running: Task<TVsEntry, Never>?
+    /// When that look began.
+    private var began = Date.distantPast
+    /// How recently a look still under way must have begun for a widget asking now to share it: the three reload
+    /// within a moment of each other. One begun earlier asked the TVs before whatever this reload is for (the app's,
+    /// a second after a TV started a film, joined the camera pictures' reload from just before, and Now Playing said
+    /// Nothing Playing for ten minutes).
+    private static let sharedFor: TimeInterval = 1
 
     func entry() async -> TVsEntry {
-        if let running { return await running.value }
+        if let running, Date().timeIntervalSince(began) < Self.sharedFor { return await running.value }
         let task = Task { await TVsProvider().load() }
         running = task
+        began = Date()
         let e = await task.value
         if running == task { running = nil }
         return e
