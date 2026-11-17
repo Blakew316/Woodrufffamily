@@ -1213,6 +1213,9 @@ final class MacPlayer: NSObject, NSWindowDelegate {
     private var pointerAt = Date()
     private var current: PhonePlay?
     private var watch: Task<Void, Never>?
+    /// The film has played (its first frame moved): only then is where it got to kept. One that never started (it
+    /// failed to open) would only stamp its old place as the newest, over a TV's newer one.
+    private var begun = false
 
     /// A film is open in its window (Space is its own there, not the TV's: see `SpaceKey`).
     var isOpen: Bool { player != nil }
@@ -1278,9 +1281,11 @@ final class MacPlayer: NSObject, NSWindowDelegate {
         }
         watch = Task { [weak self] in
             // Playing as soon as the file is open; a file Apple's player can't open, the source out of reach, or no
-            // start in time: said over the player.
-            var begun = false
-            for _ in 0..<(PhonePlayback.startLimit * 20) {
+            // start in time: said over the player. Watched for as long as the film is open: one that fails part-way
+            // (Google's daily limit reached, the connection gone) says why too, where it froze without a word.
+            var opened = false
+            var looks = 0
+            while true {
                 guard let self, self.player === p else { return }
                 // What the stream heard from Google or the connection, when it did (the player passes on a number).
                 if item.status == .failed {
@@ -1294,16 +1299,25 @@ final class MacPlayer: NSObject, NSWindowDelegate {
                     self.failed(words)
                     return
                 }
-                if !begun, item.status == .readyToPlay {
-                    begun = true
+                if !opened, item.status == .readyToPlay {
+                    opened = true
                     PhonePlayback.noteFormats(of: item, title: play.title)
                     await PhonePlayback.begin(p, play)
                 }
-                if begun, p.timeControlStatus == .playing { PhonePlayback.playing(item); return }
-                try? await Task.sleep(nanoseconds: 50_000_000)
+                if !self.begun {
+                    if opened, p.timeControlStatus == .playing {
+                        self.begun = true
+                        PhonePlayback.playing(item)
+                    } else {
+                        looks += 1
+                        if looks >= PhonePlayback.startLimit * 20 {
+                            self.failed(PhonePlayback.slowerThanFilm(self.stream, item) ?? PhonePlayback.tooSlow)
+                            return
+                        }
+                    }
+                }
+                try? await Task.sleep(nanoseconds: self.begun ? 500_000_000 : 50_000_000)
             }
-            guard let self, self.player === p else { return }
-            self.failed(PhonePlayback.slowerThanFilm(self.stream, item) ?? PhonePlayback.tooSlow)
         }
     }
 
@@ -1350,7 +1364,7 @@ final class MacPlayer: NSObject, NSWindowDelegate {
     }
 
     private func report() {
-        guard let play = current, let p = player else { return }
+        guard begun, let play = current, let p = player else { return }
         let pos = p.currentTime().seconds, dur = p.currentItem?.duration.seconds ?? 0
         guard pos.isFinite, pos > 0 else { return }
         DriveLibrary.shared.played(play.key, title: play.title, pos: pos * 1000, dur: dur.isFinite ? dur * 1000 : 0)
@@ -1418,6 +1432,7 @@ final class MacPlayer: NSObject, NSWindowDelegate {
         player = nil
         stream = nil
         current = nil
+        begun = false
         // Its place is kept already (written each time the window moved): the name is free for the next film's window.
         _ = window?.setFrameAutosaveName("")
         window?.delegate = nil
