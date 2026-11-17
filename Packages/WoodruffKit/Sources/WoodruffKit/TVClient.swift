@@ -35,12 +35,14 @@ public struct TVClient: Sendable {
     }
 
     /// Keys that change nothing worth asking the TV about again.
-    static let quietKeys: Set<String> = ["volup", "voldown", "mute"]
+    static let quietKeys: Set<String> = ["volup", "voldown", "mute", "muteon"]
 
     // MARK: Remote
 
     /// Key names: up down left right ok back home menu playpause volup voldown mute netflix youtube
-    /// (webOS also play pause next prev ff rew info amazon disney).
+    /// (webOS also play pause next prev ff rew info amazon disney). "mute" flips the TV's mute; "muteon" (Mute All)
+    /// mutes it and leaves one muted already as it is, on Google TVs from 2.0.192 and LG TVs from 2.0.44
+    /// (`RemoteKeys.takesMuteOn`; older builds turn it down and change nothing).
     public func key(_ key: String, repeat n: Int = 0) async throws {
         if isDirect { try await t.post("/api/key", ["key": key, "repeat": n > 0 ? n : nil], timeout: 6) }
         else { try await t.post("/api/tvs/key", ["id": routeID, "key": key, "repeat": n > 0 ? n : nil], timeout: 8) }

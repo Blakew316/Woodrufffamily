@@ -257,8 +257,9 @@ enum MacActions {
     }
 
     /// Mute All (the Command Palette): each of [targets] that can be muted for sure is muted, and one already muted
-    /// stays so (`RemoteKeys.canMute`; it was the mute key, which flips, so a muted TV started playing sound). The
-    /// others are left as they are. Any that didn't go through say why (in one message).
+    /// stays so (`RemoteKeys.canMute`: LG direct control, or Woodruff's "muteon" on a TV new enough for it; it was the
+    /// mute key, which flips, so a muted TV started playing sound). The others are left as they are. Any that didn't
+    /// go through say why (in one message).
     static func muteAll(_ targets: [FleetTV], fleet: Fleet) {
         let mutable = targets.filter { RemoteKeys.canMute($0, fleet: fleet) }
         guard !mutable.isEmpty else { return }

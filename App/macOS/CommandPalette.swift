@@ -35,10 +35,11 @@ struct CommandPalette: View {
                 MacActions.send("playpause", to: playing, fleet: fleet)
             })
         }
-        // Mute All mutes, never unmutes: only the TVs that can be muted for sure (`RemoteKeys.canMute`).
+        // Mute All mutes, never unmutes: only the TVs that can be muted for sure (`RemoteKeys.canMute`), and it says
+        // which (`RemoteKeys.muteReach`).
         let mutable = on.filter { RemoteKeys.canMute($0, fleet: fleet) }
         if !mutable.isEmpty {
-            all.append(Item(id: "a-mute", title: "Mute All", detail: mutable.count == on.count ? "Every TV that’s on" : "LG TVs that are on") {
+            all.append(Item(id: "a-mute", title: "Mute All", detail: RemoteKeys.muteReach(on, fleet: fleet)) {
                 MacActions.muteAll(mutable, fleet: fleet)
             })
         }
