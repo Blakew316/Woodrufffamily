@@ -348,10 +348,11 @@ final class PushRelay {
         if let category { aps["category"] = category }
         // A camera's alert: the iPhone's notification extension fetches its clip or snapshot before it shows, and the
         // app itself is woken for a few seconds (when iOS allows) to keep the event's full picture and its clip for
-        // the camera's page (`PushAppDelegate`).
+        // the camera's page (`PushAppDelegate`). Not again for its quiet update (a better picture): the alert's own
+        // wake has done that, and every iPhone's app was woken a second time for it.
         if userInfo["camera"] != nil {
             aps["mutable-content"] = 1
-            aps["content-available"] = 1
+            if !passive { aps["content-available"] = 1 }
         }
         var payload: [String: Any] = ["aps": aps]
         for (k, v) in userInfo { payload[k] = v }
