@@ -198,7 +198,7 @@ struct TVsBackground: View {
 struct HomeWidget: Widget {
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: PhoneWidgetShare.homeKind, provider: ShareProvider()) { entry in
-            HomeWidgetView(s: entry.s)
+            HomeWidgetView(s: entry.s, stale: entry.s?.tvsStale(at: entry.date) ?? false)
                 .environment(\.colorScheme, .dark)   // light text on its dark blue
                 .foregroundStyle(WidgetPalette.frost)
                 .tint(WidgetPalette.cyan)
@@ -213,16 +213,22 @@ struct HomeWidget: Widget {
 struct HomeWidgetView: View {
     @Environment(\.widgetFamily) private var family
     let s: PhoneWidgetShare.Snapshot?
+    /// The app hasn't checked for a while (the same saved time as the TVs' widgets go by, `tvsStale`): the weather and
+    /// the inside temperature from then aren't shown as now. (Last night's showed the next morning as current.)
+    var stale = false
+
+    private var temp: String { (stale ? nil : s?.weatherTemp) ?? "--" }
+    private var symbol: String { (stale ? nil : s?.weatherSymbol) ?? "cloud" }
 
     var body: some View {
         switch family {
         case .accessoryInline:
-            Label(s?.weatherTemp ?? "--", systemImage: s?.weatherSymbol ?? "cloud")
+            Label(temp, systemImage: symbol)
                 .containerBackground(for: .widget) { Color.clear }
         case .accessoryCircular:
             VStack(spacing: 0) {
-                Image(systemName: s?.weatherSymbol ?? "cloud").font(.body)
-                Text(s?.weatherTemp ?? "--").font(.headline)
+                Image(systemName: symbol).font(.body)
+                Text(temp).font(.headline)
             }
             .containerBackground(for: .widget) { AccessoryWidgetBackground() }
         case .systemMedium:
@@ -254,19 +260,19 @@ struct HomeWidgetView: View {
     private var weather: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 6) {
-                Image(systemName: s?.weatherSymbol ?? "cloud").symbolRenderingMode(.multicolor).font(.title3)
-                Text(s?.weatherTemp ?? "--").font(.system(size: 30, weight: .semibold, design: .rounded))
+                Image(systemName: symbol).symbolRenderingMode(.multicolor).font(.title3)
+                Text(temp).font(.system(size: 30, weight: .semibold, design: .rounded))
             }
-            Text(s?.weatherWords ?? (s == nil ? PhoneWidgetShare.emptyText : "Weather")).font(.caption.weight(.medium)).lineLimit(1)
-            if let hl = s?.highLow { Text(hl).font(.caption2).foregroundStyle(.secondary).lineLimit(1) }
+            Text((stale ? nil : s?.weatherWords) ?? (s == nil ? PhoneWidgetShare.emptyText : "Weather")).font(.caption.weight(.medium)).lineLimit(1)
+            if !stale, let hl = s?.highLow { Text(hl).font(.caption2).foregroundStyle(.secondary).lineLimit(1) }
         }
     }
 
     @ViewBuilder private var thermostat: some View {
         if let t = s?.thermostatTemp {
             VStack(alignment: .leading, spacing: 1) {
-                Text("Inside \(t)").font(.subheadline.weight(.semibold)).lineLimit(1)
-                Text(thermostatLine).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                Text("Inside \(stale ? "--" : t)").font(.subheadline.weight(.semibold)).lineLimit(1)
+                if !stale { Text(thermostatLine).font(.caption2).foregroundStyle(.secondary).lineLimit(1) }
             }
         }
     }

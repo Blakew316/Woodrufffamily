@@ -180,10 +180,18 @@ final class OwnPlayer {
             await self?.open(play, id: id, stream: stream, screen: screen)
         }
         watchdog = Task { @MainActor [weak self] in
-            // Until it's playing, or said why not.
-            try? await Task.sleep(nanoseconds: UInt64(PhonePlayback.startLimit) * 1_000_000_000)
-            guard let self, !Task.isCancelled, self.current?.id == play.id, !self.started, !self.said else { return }
-            self.failed(self.slowerThanFilm() ?? PhonePlayback.tooSlow)
+            // Until it's playing, or said why not. Seconds it spends stopped don't count: a film paused while it was
+            // still coming was closed half a minute in, saying it hadn't started and to check the connection.
+            var waited = 0
+            while true {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard let self, !Task.isCancelled, self.current?.id == play.id, !self.started, !self.said else { return }
+                if self.player?.state != .paused { waited += 1 }
+                if waited >= PhonePlayback.startLimit {
+                    self.failed(self.slowerThanFilm() ?? PhonePlayback.tooSlow)
+                    return
+                }
+            }
         }
     }
 
@@ -665,6 +673,9 @@ final class OwnPlayer {
             Diagnostics.shared.notePlayback("\(play.title), the app’s own player: out of room, so it’s let go of and opened again from \(Int(again.start)) s in")
             report()
             closeForAnother(keepDisplay: true)
+            // Still a film on screen for the Mac Studio's updater (`PlayCrumb`), through the moment until it's open
+            // again: closing it took the note away, and an update could come in between.
+            PlayCrumb.note(again.title, "opening", detail: PlayCrumb.memoryLeft)
             ImageStore.shared.memory.empty()
             BlurStore.empty()
             Task { @MainActor in

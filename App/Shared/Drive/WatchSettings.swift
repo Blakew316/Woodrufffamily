@@ -67,21 +67,29 @@ struct WatchSettingsView: View {
                          : "Films play in Apple’s player. One that stutters there plays in Woodruff’s own from then on."))
                      + (TVFilmSound.ready ? " Woodruff’s player decodes DTS and Dolby TrueHD sound itself, with their overhead sounds when that’s on. It uses FFmpeg and AetherEngine (LGPL) and LibTrueHD." : ""))
             }
-            // The TV this Apple TV is plugged into: a film neither player here can play is played by that TV's own
-            // player (`TVHandOff`). Each Apple TV keeps its own choice.
+            // The TV this Apple TV is plugged into: told while Woodruff is on screen here, it keeps its own alerts off
+            // Woodruff's (`TVAlerts.tellScreen`), and a film neither player here can play is played by that TV's own
+            // player (`TVHandOff`). Each Apple TV keeps its own choice. Chosen here (Not Chosen too), the question asked
+            // once about it (`TVScreenQuestion`) isn't asked.
             Section {
-                Button { screenTV = "" } label: {
+                Button {
+                    screenTV = ""
+                    UserDefaults.standard.set(true, forKey: TVScreenQuestion.askedKey)
+                } label: {
                     HStack { Text("Not Chosen"); Spacer(); if screenTV.isEmpty { Image(systemName: "checkmark") } }
                 }
                 ForEach(fleet.tvs.filter { !$0.isUnpaired }) { tv in
-                    Button { screenTV = tv.id } label: {
+                    Button {
+                        screenTV = tv.id
+                        UserDefaults.standard.set(true, forKey: TVScreenQuestion.askedKey)
+                    } label: {
                         HStack { Text(tv.name); Spacer(); if screenTV == tv.id { Image(systemName: "checkmark") } }
                     }
                 }
             } header: {
                 Text("This Apple TV’s Screen")
             } footer: {
-                Text("The TV this Apple TV is plugged into. A film that neither player here can play goes to that TV’s own player.")
+                Text("The TV this Apple TV is plugged into. That TV’s own alerts stay off Woodruff’s screen, and a film that neither player here can play goes to that TV’s own player.")
             }
             .onAppear { handedOff = TVHandOff.count }
             #endif
