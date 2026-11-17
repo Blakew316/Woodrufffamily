@@ -21,6 +21,7 @@ final class LiveActivitySync {
     /// have found it).
     private var askedPicture: (title: String, at: Date)?
 
+    /// Made as the app starts (`WoodruffApp.init`), also when a button starts it in the background with no window.
     private init() {
         // Lock Screen buttons (shared with the widgets extension) bring the Live Activity up to date through this.
         TVIntentActions.updateActivity = { fleet in await LiveActivitySync.shared.syncAndWait(fleet) }
