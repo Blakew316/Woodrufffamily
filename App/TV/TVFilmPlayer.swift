@@ -180,10 +180,18 @@ final class OwnPlayer {
             await self?.open(play, id: id, stream: stream, screen: screen)
         }
         watchdog = Task { @MainActor [weak self] in
-            // Until it's playing, or said why not.
-            try? await Task.sleep(nanoseconds: UInt64(PhonePlayback.startLimit) * 1_000_000_000)
-            guard let self, !Task.isCancelled, self.current?.id == play.id, !self.started, !self.said else { return }
-            self.failed(self.slowerThanFilm() ?? PhonePlayback.tooSlow)
+            // Until it's playing, or said why not. Seconds it spends stopped don't count: a film paused while it was
+            // still coming was closed half a minute in, saying it hadn't started and to check the connection.
+            var waited = 0
+            while true {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard let self, !Task.isCancelled, self.current?.id == play.id, !self.started, !self.said else { return }
+                if self.player?.state != .paused { waited += 1 }
+                if waited >= PhonePlayback.startLimit {
+                    self.failed(self.slowerThanFilm() ?? PhonePlayback.tooSlow)
+                    return
+                }
+            }
         }
     }
 
