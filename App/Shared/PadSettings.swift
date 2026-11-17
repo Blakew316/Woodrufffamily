@@ -88,7 +88,10 @@ private enum PadSettingsPage: String, Hashable {
 /// Settings in two columns: the list on the left, its rows picked by the system, and the page picked there on the
 /// right in a navigation stack of its own, so whatever a page opens is pushed there, beside the list.
 private struct PadSettingsSplit: View {
+    @Environment(Fleet.self) private var fleet
     @Binding var picked: PadSettingsPage
+    /// The page kept from the last launch has been looked at (`onAppear`).
+    @MainActor private static var launchLooked = false
     /// A TV's page open over TVs: the TV whose alert was tapped (or the den's, as the app was launched with).
     @State private var tv: String? = UserDefaults.standard.string(forKey: "route") == "tv" ? "tv-den" : nil
     /// Goes up as a TV's alert is tapped: its page opens over TVs afresh, whatever was open on the right.
@@ -118,7 +121,15 @@ private struct PadSettingsSplit: View {
             .id(visit)
         }
         .navigationSplitViewStyle(.balanced)
-        .onAppear { if tv != nil { picked = .tvs } }
+        .onAppear {
+            if tv != nil { picked = .tvs }
+            // Needs Attention, kept from the last launch with nothing in it now: TVs instead, as on the Mac. Only as
+            // Settings first shows: while its page is open, it stays as the last thing on it is put right.
+            if !Self.launchLooked {
+                Self.launchLooked = true
+                if picked == .attention && NeedsAttentionSection.issues(fleet).isEmpty { picked = .tvs }
+            }
+        }
         .onChange(of: alertTV, initial: true) { _, id in
             guard !id.isEmpty else { return }
             alertTV = ""
