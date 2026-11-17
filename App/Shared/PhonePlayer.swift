@@ -43,8 +43,8 @@ final class PhonePlayback {
         #endif
     }
 
-    /// Formats Apple's player can't open; the TV plays those.
-    private static let unplayable: Set<String> = ["mkv", "avi", "wmv", "flv", "webm", "ts", "m2ts", "vob", "divx", "rmvb", "ogv"]
+    /// Formats Apple's player can't open; the TV plays those (and Downloads doesn't offer them: `DriveDownloads.playable`).
+    static let unplayable: Set<String> = ["mkv", "avi", "wmv", "flv", "webm", "ts", "m2ts", "vob", "divx", "rmvb", "ogv"]
 
     /// How close to where it was left off it starts: the nearest keyframe within two seconds, which needs no extra
     /// fetching or decoding (an exact frame can take seconds longer over a stream).
@@ -293,6 +293,11 @@ final class PhonePlayback {
             let said = ns?.localizedFailureReason ?? ns?.localizedDescription
             return "Apple’s player couldn’t play it" + (said.map { " (\($0))" } ?? "") + ". Try again, or play it on a TV."
         case .url(let u) where u.isFileURL:
+            // A kind of file Apple's player can't open (kept before Downloads stopped offering them): downloading it
+            // again would only give the same.
+            if DriveDownloads.unplayableCopy(u) {
+                return "The downloaded copy is a kind of file Apple’s player can’t open. Remove it in Settings → Watch → Downloads, and play it on a TV instead."
+            }
             return "The downloaded copy can’t be played. Remove it in Settings → Watch → Downloads and download it again."
         case .url:
             return error?.localizedDescription ?? "The TV couldn’t send it. Check the TV is on, or play it on a TV instead."
@@ -734,6 +739,9 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         let p = AVPlayer(playerItem: item)
         player = p
         current = play
+        // An episode's season, listed as it starts (from Continue Watching it plays without its show's page): the one
+        // after it then goes in Continue Watching as this one ends, on every device (`DriveLibrary.listSeason`).
+        Task { await DriveLibrary.shared.listSeason(of: play.key) }
         // The file starts loading now, while the title's page closes and the player comes up.
         PhonePlayback.seekAhead(p, play)
         watch(item, p, play)
@@ -1331,6 +1339,9 @@ final class MacPlayer: NSObject, NSWindowDelegate {
     func present(_ play: PhonePlay) {
         window?.close()
         current = play
+        // An episode's season, listed as it starts (from Continue Watching it plays without its show's page): the one
+        // after it then goes in Continue Watching as this one ends, on every device (`DriveLibrary.listSeason`).
+        Task { await DriveLibrary.shared.listSeason(of: play.key) }
         let item: AVPlayerItem
         switch play.source {
         case .url(let u):

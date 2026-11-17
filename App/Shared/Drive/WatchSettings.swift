@@ -29,6 +29,8 @@ struct WatchSettingsView: View {
     @State private var signedIn = GoogleDrive.signedIn
     @State private var hasKeys = GoogleDrive.hasKeys
     @State private var hasTMDB = TMDB.key != nil
+    /// Why TMDB last turned the app away (its key refused, TMDB down), while that key is the one kept.
+    @State private var tmdbProblem: String?
     @State private var busy = false
     @State private var message: String?
     /// Google ended the Drive sign-in kept here (what the library last heard when it asked for Drive).
@@ -216,7 +218,8 @@ struct WatchSettingsView: View {
             }
 
             Section {
-                LabeledContent("TMDB", value: hasTMDB ? "On" : "Off")
+                LabeledContent("TMDB", value: hasTMDB ? (tmdbProblem == nil ? "On" : "Not working") : "Off")
+                if hasTMDB, let p = tmdbProblem { Text(p).foregroundStyle(Palette.attention) }
                 LabeledContent("Google sign-in keys", value: hasKeys ? "Added" : "Not added")
                 // Not on Apple TV: long keys typed a letter at a time with the remote. They come from the family.
                 #if !os(tvOS)
@@ -274,6 +277,7 @@ struct WatchSettingsView: View {
         signedIn = GoogleDrive.signedIn
         hasKeys = GoogleDrive.hasKeys
         hasTMDB = TMDB.key != nil
+        tmdbProblem = TMDB.shared.problem
         clientID = GoogleDrive.clientID ?? clientID
     }
 
