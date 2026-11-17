@@ -127,8 +127,14 @@ final class HomeBridgeClient {
         do {
             let (data, response) = try await session.data(for: req)
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            // It answered: running, so never started again for this, whatever it said.
             misses = 0
             if code == 204 { return }
+            // Still reading Apple Home (it has only just started): what's shown stays as it is until it has.
+            if code == 503 {
+                if status == .notAnswering { status = .starting }
+                return
+            }
             // Turned away (a helper started again has a new secret): its file is read again next time.
             if code != 200 { bridgeInfo = nil }
             guard code == 200, let state = try? JSONDecoder().decode(HomeBridge.State.self, from: data) else { return }

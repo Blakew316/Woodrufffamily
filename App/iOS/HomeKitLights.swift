@@ -26,6 +26,9 @@ final class HomeKitLights: NSObject, HMHomeManagerDelegate, HMHomeDelegate, HMAc
     /// the value, and which write it came from). The accessory's answer replaces them.
     private var showing: [String: [String: (value: Double, stamp: Int)]] = [:]
     private var writes = 0
+    /// What's in Apple Home has been handed on at least once since the start (the Mac's helper waits for it before it
+    /// answers, rather than say there's nothing).
+    private(set) var published = false
 
     func start() {
         guard manager == nil, !Demo.isOn else { return }
@@ -234,6 +237,7 @@ final class HomeKitLights: NSObject, HMHomeManagerDelegate, HMHomeDelegate, HMAc
         // In a steady order (by id), and only when something changed: HomeKit reports often, and mostly nothing new.
         let devices = others.values.compactMap { self.device($0) }.sorted { $0.id < $1.id }
         if AccessoryStore.shared.fromHome != devices { AccessoryStore.shared.fromHome = devices }
+        published = true
     }
 
     // MARK: Other accessories

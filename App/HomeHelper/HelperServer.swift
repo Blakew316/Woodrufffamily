@@ -17,6 +17,15 @@ final class HelperServer {
 
     @ObservationIgnored private var listener: NWListener?
     @ObservationIgnored private let token = UUID().uuidString + "-" + UUID().uuidString
+    /// When the helper started.
+    private let began = Date()
+
+    /// Apple Home has been read once (or said why it can't be), or the helper has waited long enough for it. Until
+    /// then Woodruff is told to wait (503): the empty list it was handed took the Mac's Apple Home devices away for a
+    /// few seconds every time the helper started, after each update too.
+    private var ready: Bool {
+        HomeKitLights.shared.published || AccessoryStore.shared.homeProblem != nil || Date().timeIntervalSince(began) > 30
+    }
 
     /// The secret compared in constant time (how long a wrong guess takes says nothing about how close it was).
     nonisolated private static func same(_ given: String?, _ token: String) -> Bool {
@@ -112,6 +121,7 @@ final class HelperServer {
         if lastAsked == nil { lastAsked = Date() }
         switch (r.method, r.path) {
         case ("GET", "/state"):
+            guard ready else { return reply(c, 503, message: "Still reading Apple Home.") }
             let (hash, body) = currentState()
             if r.query["have"] == hash { reply(c, 204, body: nil) } else { reply(c, 200, body: body) }
         case ("POST", "/device"):
@@ -176,7 +186,7 @@ final class HelperServer {
     }
 
     private func reply(_ c: NWConnection, _ code: Int, body: Data?) {
-        let reasons = [200: "OK", 204: "No Content", 400: "Bad Request", 403: "Forbidden", 404: "Not Found"]
+        let reasons = [200: "OK", 204: "No Content", 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 503: "Service Unavailable"]
         var head = "HTTP/1.1 \(code) \(reasons[code] ?? "Error")\r\nConnection: close\r\n"
         if let body {
             head += "Content-Type: application/json\r\nContent-Length: \(body.count)\r\n\r\n"
