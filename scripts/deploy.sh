@@ -48,7 +48,8 @@
 # branch and check out origin/<name> detached; if that brought a new deploy.sh, it runs the new one) and runs
 # xcodegen. Every build carries its commit (WOODRUFF_COMMIT, the Info.plist key WoodruffCommit) and build number
 # (CURRENT_PROJECT_VERSION, the commit count). To quit the running Mac app it posts the Darwin notification
-# com.woodruff.family.mac.quit-for-update (the app quits itself), then asks with AppleScript, then sends SIGTERM.
+# com.woodruff.family.mac.quit-for-update (the app quits itself; its state, this user's id, keeps another user's open),
+# then asks with AppleScript, then sends SIGTERM.
 #
 # With --xcode-signing (the Mac Studio, the one Mac that signs since the team became a paid account) Xcode signs both
 # apps itself with its signed-in account (-allowProvisioningUpdates): it renews a revoked or expired certificate and
@@ -90,7 +91,7 @@ HELPER_INSTALLED="/Applications/$HELPER_NAME.app"
 ICLOUD="$HOME/Library/Mobile Documents/com~apple~CloudDocs"
 SHARE_DIR="$ICLOUD/Woodruff Family builds"
 SHARE_WAIT=1200   # seconds mac-shared waits for the zip to arrive (--wait)
-QUIT_NOTIFICATION="com.woodruff.family.mac.quit-for-update"   # the Mac app quits itself when this is posted
+QUIT_NOTIFICATION="com.woodruff.family.mac.quit-for-update"   # the Mac app quits itself when it's posted for its user
 
 DETACH=0          # --branch: check out origin/$BRANCH detached instead of pulling claude/native-apps
 BRANCH_OPT=""     # "--branch <name> " for the commands this suggests
@@ -773,6 +774,9 @@ gone_within() {  # $1 = seconds: 0 once Woodruff Family isn't running any more
 quit_mac_app() {  # $1 = log
   if command -v notifyutil >/dev/null 2>&1; then
     say "    asking the running $APP_NAME to quit"
+    # Every user's Woodruff on this Mac hears it, so its state names this user and another user's stays open (an older
+    # app, which doesn't read it, quits as it always did).
+    notifyutil -s "$QUIT_NOTIFICATION" "$(id -u)" </dev/null >>"$1" 2>&1
     notifyutil -p "$QUIT_NOTIFICATION" </dev/null >>"$1" 2>&1
     if gone_within 10; then return 0; fi
   fi

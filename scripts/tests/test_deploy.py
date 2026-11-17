@@ -883,9 +883,22 @@ if [ -f "$FAKE/helper-running" ] &&
 fi
 exit $found
 '''
+# notifyutil keeps the quit notification's state (-s) and posts it (-p) to this user's Woodruff ($FAKE/running) and to
+# another user's on the same Mac ($FAKE/other-user-running, user 4242): each quits when the state is unset, 0 or its
+# own user's id.
+NOTIFYUTIL = LOG + r'''
+case "$1" in
+  -s) printf '%s\n' "$3" >"$FAKE/quit-state" ;;
+  -p)
+    state=$(cat "$FAKE/quit-state" 2>/dev/null)
+    case "$state" in '' | 0 | "$(id -u)") rm -f "$FAKE/running" ;; esac
+    case "$state" in '' | 0 | 4242) rm -f "$FAKE/other-user-running" ;; esac
+    ;;
+esac
+'''
 SWAP_TOOLS = {
     "pgrep": LOG + 'case "$*" in *"-x Woodruff Family") [ -f "$FAKE/running" ] ;; *) exit 1 ;; esac\n',
-    "notifyutil": LOG + 'rm -f "$FAKE/running"\n',
+    "notifyutil": NOTIFYUTIL,
     "pkill": PKILL,
     "open": LOG + r'''
 case "$*" in
@@ -1037,6 +1050,21 @@ class DeployFunctions(DeployHarness):
                 rows = self.rows(self.results)
                 self.assertEqual([r[:3] for r in rows], [["mac", "failed", HEAD]])
                 self.assertTrue(rows[0][3].startswith(why), rows[0][3])
+
+    def test_the_quit_notification_is_for_this_users_app_only(self):
+        # A Darwin notification reaches every user's Woodruff on a Mac, and only this user's is opened again: its state
+        # names this user, set before it's posted. (As a family member, user 501: 0, root's, reads as unset.)
+        self.tool("id", LOG + 'echo 501\n')
+        self.flag("running")
+        self.flag("other-user-running")
+        status, out = self.bash('quit_mac_app "$LOGDIR/quit.log"')
+        self.assertEqual(status, 0, out)
+        name = "com.woodruff.family.mac.quit-for-update"
+        self.assertEqual([line for line in self.calls() if line.startswith("notifyutil ")],
+                         ["notifyutil [-s] [%s] [501]" % name, "notifyutil [-p] [%s]" % name])
+        self.assertFalse(self.flagged("running"))
+        self.assertTrue(self.flagged("other-user-running"))
+        self.assertFalse([line for line in self.calls() if line.startswith(("osascript ", "pkill "))])
 
     def test_an_app_that_wasnt_running_isnt_opened_by_a_failed_install(self):
         self.flag("ditto-fails")
