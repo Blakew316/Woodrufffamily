@@ -17,8 +17,10 @@ on:
 permissions:
   contents: write
 
+# One build at a time on each branch: a newer push there cancels an older one, and Run workflow on another branch never
+# cancels claude/native-apps' build.
 concurrency:
-  group: filmsound
+  group: filmsound-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -35,7 +37,9 @@ jobs:
         run: /bin/bash scripts/build_filmsound.sh
       - name: Keep it on its own branch
         # Only what was built, on a branch that holds nothing else: GitHub's own token may not push a branch whose
-        # workflow files differ from the ones it had.
+        # workflow files differ from the ones it had. Only from claude/native-apps: Run workflow on any other branch
+        # builds and checks its sources, and leaves filmsound-built (where the app's copy comes from) as it was.
+        if: github.ref == 'refs/heads/claude/native-apps'
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |

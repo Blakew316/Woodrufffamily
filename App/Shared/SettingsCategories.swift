@@ -39,12 +39,13 @@ struct UpdateCountBadge: View {
     private var spoken: String { count == 1 ? "1 update waiting" : "\(count) updates waiting" }
 }
 
-/// TVs → Software Update's row: how many TVs have an update waiting, or Up to Date once the releases are known.
+/// TVs → Software Update's row: how many TVs have an update waiting (or can't be checked: `Fleet.updatesBadge`), or Up
+/// to Date once the releases are known.
 struct SoftwareUpdateRow: View {
     @Environment(Fleet.self) private var fleet
 
     var body: some View {
-        let waiting = fleet.updatesWaiting
+        let waiting = fleet.updatesBadge
         HStack {
             IconRow(symbol: "", color: .clear, title: "Software Update", value: waiting > 0 || fleet.latest.isEmpty ? nil : "Up to Date")
             if waiting > 0 { UpdateCountBadge(count: waiting) }

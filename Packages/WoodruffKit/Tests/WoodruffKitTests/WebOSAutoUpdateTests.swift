@@ -19,6 +19,51 @@ final class WebOSAutoUpdateTests: XCTestCase {
         XCTAssertTrue(WebOSAutoUpdate.due(done, tag: "webos-34", now: now))
     }
 
+    func testATVWhoseWoodruffDoesntAnswerIsLookedAtOverSSHOnceAnHourForEachBuild() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        XCTAssertTrue(WebOSAutoUpdate.lookDue(nil, now: now))
+        XCTAssertFalse(WebOSAutoUpdate.lookDue(now, now: now.addingTimeInterval(600)))
+        XCTAssertTrue(WebOSAutoUpdate.lookDue(now, now: now.addingTimeInterval(3600)))
+        // A clock that went back doesn't hold it off.
+        XCTAssertTrue(WebOSAutoUpdate.lookDue(now, now: now.addingTimeInterval(-60)))
+    }
+
+    func testDraftsPreReleasesAndFilesStillUploadingArePassedBy() throws {
+        func release(_ tag: String, _ extra: String = "", state: String? = "uploaded") -> String {
+            let file = #"{"name":"woodruff-family.ipk","url":"https://api.github.com/a/1","browser_download_url":"https://github.com/d/1","size":10"#
+                + (state.map { #","state":"\#($0)""# } ?? "") + "}"
+            return #"{"tag_name":"\#(tag)","assets":[\#(file)]\#(extra)}"#
+        }
+        let all = try JSONDecoder().decode([Release].self, from: Data(("[" + [
+            release("webos-41", #","draft":true"#), release("webos-40", #","prerelease":true"#),
+            release("webos-39", state: "open"), release("webos-38"), release("v2.0.402", #","prerelease":true"#), release("v2.0.401", state: nil),
+        ].joined(separator: ",") + "]").utf8))
+        let lg = try XCTUnwrap(ReleaseFeed.newest(in: all, for: .webOS))
+        XCTAssertEqual(lg.tag_name, "webos-39")
+        // Its package is still uploading: none yet (the LG isn't tried, so no hour is lost on a download that fails).
+        XCTAssertTrue(lg.assets.isEmpty)
+        let android = try XCTUnwrap(ReleaseFeed.newest(in: all, for: .android))
+        XCTAssertEqual(android.tag_name, "v2.0.401")
+        // A file GitHub gives no state for counts as there.
+        XCTAssertEqual(android.assets.count, 1)
+    }
+
+    #if os(macOS)
+    func testEachMacPutsThePackageOnTheTVUnderItsOwnName() {
+        let dev = WebOSInstaller.destination(WebOSSSH(host: "10.0.0.9", mode: .developerMode))
+        let root = WebOSInstaller.destination(WebOSSSH(host: "10.0.0.9", mode: .root))
+        XCTAssertTrue(dev.hasPrefix("/media/developer/temp/woodruff-") && dev.hasSuffix(".ipk"), dev)
+        XCTAssertTrue(root.hasPrefix("/tmp/woodruff-") && root.hasSuffix(".ipk"), root)
+        XCTAssertNotEqual(dev, "/media/developer/temp/woodruff.ipk")
+        // The same name each time on this Mac, so a copy left behind is replaced by its next one.
+        XCTAssertEqual(dev, WebOSInstaller.destination(WebOSSSH(host: "10.0.0.12")))
+        let script = WebOSInstaller.installScript(dest: dev, launch: false)
+        XCTAssertTrue(script.contains("L=" + String(dev.dropLast(4)) + "-install.log;"), script)
+        // The service's name is put together on the TV: the script's own shell is never taken for the service.
+        XCTAssertFalse(script.contains("com.woodruff.family.service"))
+    }
+    #endif
+
     func testTheSavedWayInComesFirstThenEachAddressBothWays() {
         let saved = WebOSSSH(host: "10.0.0.9", mode: .developerMode, keyPath: "~/.ssh/k")
         let ways = WebOSAutoUpdate.ways(saved: saved, hosts: ["10.0.0.9", nil, " ", "10.0.0.12", "10.0.0.12"])

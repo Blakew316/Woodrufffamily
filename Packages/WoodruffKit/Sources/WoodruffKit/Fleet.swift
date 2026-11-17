@@ -195,6 +195,11 @@ public final class Fleet {
     @ObservationIgnored public private(set) var refreshedAt: Date?
     public private(set) var latest: [TVPlatform: Release] = [:]
     public private(set) var releaseErrors: [TVPlatform: String] = [:]
+    /// The platforms whose releases can't be read here: GitHub turned the look down (no token, or one that expired,
+    /// was revoked or can't see the repository), or two looks in a row failed (a single blip isn't counted).
+    public private(set) var releasesUnreadable: Set<TVPlatform> = []
+    /// Looks in a row that couldn't read each platform's releases.
+    @ObservationIgnored private var releaseMisses: [TVPlatform: Int] = [:]
     public private(set) var healthReports: [String: HealthReport] = [:]
     public private(set) var healthErrors: [String: String] = [:]
     /// Events for notifications: a TV went offline, came back, needs attention.
@@ -1395,7 +1400,12 @@ public final class Fleet {
     // MARK: Updates
 
     public func checkReleases() async {
-        if Demo.isOn { latest = Demo.releases; noteBadge(); return }
+        if Demo.isOn {
+            latest = Demo.releases
+            if !releasesUnreadable.isEmpty { releasesUnreadable = [] }
+            noteBadge()
+            return
+        }
         let token = githubToken
         // Each value is set only when it's different (this runs every 10 minutes and redraws whatever reads it).
         for p in TVPlatform.allCases {
@@ -1403,9 +1413,15 @@ public final class Fleet {
                 let r = try await ReleaseFeed(token: p == .webOS ? token : nil).latest(p)
                 if latest[p] != r { latest[p] = r }
                 if releaseErrors[p] != nil { releaseErrors[p] = nil }
+                releaseMisses[p] = 0
+                if releasesUnreadable.contains(p) { releasesUnreadable.remove(p) }
             } catch {
                 let e = error.localizedDescription
                 if releaseErrors[p] != e { releaseErrors[p] = e }
+                let misses = (releaseMisses[p] ?? 0) + 1
+                releaseMisses[p] = misses
+                let refused = [401, 403, 404].contains((error as? TVError)?.status ?? 0)
+                if (refused || misses >= 2) && !releasesUnreadable.contains(p) { releasesUnreadable.insert(p) }
             }
         }
         noteBadge()
@@ -1425,13 +1441,22 @@ public final class Fleet {
     }
 
     public var updatesWaiting: Int { tvs.filter(isBehind).count }
+    /// The LG TVs paired here whose updates can't be checked: the webOS releases can't be read (`releasesUnreadable`),
+    /// so no newer build is seen and none goes on. That used to show nowhere but Newest Releases. (One behind a
+    /// release read earlier is counted as waiting already.)
+    public var webOSUnchecked: Int {
+        guard releasesUnreadable.contains(.webOS) else { return 0 }
+        return tvs.filter { platform(of: $0) == .webOS && !$0.isUnpaired && !isBehind($0) }.count
+    }
+    /// What the update badges count: TVs with an update waiting, and LG TVs whose updates can't be checked.
+    public var updatesBadge: Int { updatesWaiting + webOSUnchecked }
     public var attentionCount: Int { tvs.filter(\.needsAttention).count }
     /// Settings' badge: TVs that need attention or an update. Kept, and set only when it changes, so what shows it
     /// isn't redrawn with every change to the TVs.
     public private(set) var settingsBadge = 0
 
     private func noteBadge() {
-        let n = attentionCount + updatesWaiting
+        let n = attentionCount + updatesBadge
         if n != settingsBadge { settingsBadge = n }
     }
 

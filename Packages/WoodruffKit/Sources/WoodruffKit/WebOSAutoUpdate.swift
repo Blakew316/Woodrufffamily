@@ -30,6 +30,14 @@ public enum WebOSAutoUpdate {
         return now.timeIntervalSince(tried.at) >= (tried.tries < most ? again : later)
     }
 
+    /// Whether to look at a TV whose Woodruff doesn't answer over SSH now, given when it was last looked at for this
+    /// build ([last]): at once for a new build, then once an hour (each look can wait on every way in, and a TV that's
+    /// simply off answers none of them).
+    public static func lookDue(_ last: Date?, now: Date) -> Bool {
+        guard let last else { return true }
+        return now.timeIntervalSince(last) >= again || now < last
+    }
+
     /// The ways in to try, in order: the one saved for the TV, then each address it's known at, as a rooted TV and as
     /// one in Developer Mode, with the keys this Mac has (the saved key, or ~/.ssh/tv_webos, webos_tv, lgtv_webos).
     public static func ways(saved: WebOSSSH?, hosts: [String?]) -> [WebOSSSH] {
@@ -53,6 +61,8 @@ extension WebOSAutoUpdate {
     @MainActor static var saidNoReleases = false
     /// What was said once already since the app opened (a TV that's off, or whose address isn't known).
     @MainActor static var saidOnce: Set<String> = []
+    /// When each TV whose Woodruff doesn't answer was last looked at over SSH, for each build (its id and the tag).
+    @MainActor static var lookedOverSSH: [String: Date] = [:]
 
     /// A line for this Mac's log of LG updates.
     static func say(_ line: String) {
@@ -72,7 +82,10 @@ extension WebOSAutoUpdate {
 }
 
 extension Fleet {
-    /// Installs the newest LG build on each LG TV that's behind, on, and not in the middle of a film.
+    /// Installs the newest LG build on each LG TV that's behind and not in the middle of a film. One whose Woodruff
+    /// doesn't answer is looked at over SSH too: a build whose service doesn't start leaves the TV that way, and only
+    /// the next build puts it right. Where the TV lets this Mac in and Woodruff's service doesn't answer on the TV
+    /// either, the build goes on there without opening Woodruff.
     public func updateWebOSTVs() async {
         guard !Demo.isOn, !WebOSAutoUpdate.running else { return }
         let lg = tvs.filter { platform(of: $0) == .webOS && !$0.isUnpaired }
@@ -86,23 +99,33 @@ extension Fleet {
             return
         }
         let tag = release.tag_name
-        for tv in lg where !tv.online && isBehind(tv) && WebOSAutoUpdate.saidOnce.insert("off " + tv.id + tag).inserted {
-            WebOSAutoUpdate.say("\(tv.name): \(tag) is waiting for it. It's off or out of reach now, and gets it within ten minutes of being on.")
-        }
-        let waiting = lg.filter { $0.online && $0.playing == nil && isBehind($0) }
+        let waiting = lg.filter { $0.playing == nil && isBehind($0) }
         guard !waiting.isEmpty,
               let asset = release.assets.first(where: { $0.name == "woodruff-family.ipk" }) ?? release.assets.first(where: { $0.name.hasSuffix(".ipk") }) else { return }
         WebOSAutoUpdate.running = true
         defer { WebOSAutoUpdate.running = false }
         var tried: [String: WebOSAutoUpdate.Tried] = Saved.load(WebOSAutoUpdate.key) ?? [:]
         var ipk: URL?
+        // This look's copy of the package goes once it's done (each download has a folder of its own).
+        defer { if let ipk { ReleaseFeed.discard(ipk) } }
         var installed = false
+        func countTry(_ id: String) {
+            let before = tried[id].flatMap { $0.tag == tag ? $0.tries : nil } ?? 0
+            tried[id] = WebOSAutoUpdate.Tried(tag: tag, tries: before + 1, at: Date())
+            Saved.save(WebOSAutoUpdate.key, tried)
+        }
         for tv in waiting {
             guard WebOSAutoUpdate.due(tried[tv.id], tag: tag, now: Date()) else { continue }
             let name = tv.name
             let known = extras[tv.id]
+            let off = !tv.online
+            if off {
+                let look = tv.id + " " + tag
+                guard WebOSAutoUpdate.lookDue(WebOSAutoUpdate.lookedOverSSH[look], now: Date()) else { continue }
+                WebOSAutoUpdate.lookedOverSSH[look] = Date()
+            }
             var ways = waysIn(to: tv)
-            if ways.isEmpty {
+            if ways.isEmpty && !off {
                 // Its address isn't known here yet (a TV another TV passes on): the home network is asked for it now.
                 await scanNetwork()
                 ways = waysIn(to: tv)
@@ -114,27 +137,47 @@ extension Fleet {
                 }
                 continue
             }
-            let now = Date()
-            let before = tried[tv.id].flatMap { $0.tag == tag ? $0.tries : nil } ?? 0
-            tried[tv.id] = WebOSAutoUpdate.Tried(tag: tag, tries: before + 1, at: now)
-            Saved.save(WebOSAutoUpdate.key, tried)
+            // A TV that's on counts a try now, so one that lets this Mac in no way waits an hour. One whose Woodruff
+            // doesn't answer counts one only once something goes on it: a TV that's simply off isn't a try.
+            if !off { countTry(tv.id) }
             var way: WebOSSSH?
             var refused: [String] = []
             for w in ways {
                 if let why = await WebOSInstaller.test(w) { refused.append("\(w.user)@\(w.host):\(w.port): \(why)") } else { way = w; break }
             }
             guard let way else {
-                WebOSAutoUpdate.say("\(name): \(tag) is waiting, but the TV let this Mac in no way. " + refused.joined(separator: " | "))
+                if !off {
+                    WebOSAutoUpdate.say("\(name): \(tag) is waiting, but the TV let this Mac in no way. " + refused.joined(separator: " | "))
+                } else if WebOSAutoUpdate.saidOnce.insert("off " + tv.id + tag).inserted {
+                    WebOSAutoUpdate.say("\(name): \(tag) is waiting for it. It's off or out of reach now, and gets it within ten minutes of being on.")
+                }
                 continue
             }
             // Another Mac may have put it on meanwhile, or a film may have started.
             await refresh()
-            guard let fresh = tvs.first(where: { $0.id == tv.id }), fresh.online, fresh.playing == nil, isBehind(fresh) else { continue }
+            guard let fresh = tvs.first(where: { $0.id == tv.id }), fresh.playing == nil, isBehind(fresh) else { continue }
+            if fresh.online {
+                // Back on meanwhile: a try, as for any TV that's on.
+                if off { countTry(tv.id) }
+            } else {
+                // It was on a moment ago: left for the next look.
+                guard off else { continue }
+                // Its service may not start (a build that broke it). Unless it answers on the TV itself (then the TV is
+                // fine, only out of this Mac's reach), the build goes on, and Woodruff isn't opened.
+                if await WebOSInstaller.serviceAnswers(way) {
+                    if WebOSAutoUpdate.saidOnce.insert("answers " + tv.id + tag).inserted {
+                        WebOSAutoUpdate.say("\(name): \(tag) is waiting. Woodruff answers on the TV but not to this Mac, so it's left as it is.")
+                    }
+                    continue
+                }
+                WebOSAutoUpdate.say("\(name): Woodruff doesn't answer there, but SSH does (\(way.user)@\(way.host)): putting \(tag) on without opening Woodruff.")
+                countTry(tv.id)
+            }
             do {
                 if ipk == nil { ipk = try await ReleaseFeed(token: githubToken).download(asset) }
                 guard let ipk else { continue }
                 // Woodruff is opened again only where it was in front: nobody is taken off another app or input.
-                try await WebOSInstaller.install(ipk, on: way, launch: fresh.onScreen) { line in WebOSAutoUpdate.say("\(name): \(line)") }
+                try await WebOSInstaller.install(ipk, on: way, launch: fresh.online && fresh.onScreen) { line in WebOSAutoUpdate.say("\(name): \(line)") }
                 // Saved with the TV's details where this Mac has them; never made for a TV here (they travel between the
                 // family's devices, and a copy made here would replace what the others saved for it). Found again otherwise.
                 if known != nil, known?.ssh != way { adjustExtras(tv.id) { $0.ssh = way } }

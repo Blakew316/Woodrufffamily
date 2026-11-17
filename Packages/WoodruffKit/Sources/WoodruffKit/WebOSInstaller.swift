@@ -17,7 +17,8 @@ public struct WebOSSSH: Codable, Hashable, Sendable {
 
     public var user: String { mode == .root ? "root" : "prisoner" }
     public var port: Int { mode == .root ? 22 : 9922 }
-    var destination: String { mode == .root ? "/tmp/woodruff.ipk" : "/media/developer/temp/woodruff.ipk" }
+    /// Where the package goes on the TV while it's put on.
+    var folder: String { mode == .root ? "/tmp" : "/media/developer/temp" }
 }
 
 #if os(macOS)
@@ -25,6 +26,20 @@ public struct WebOSSSH: Codable, Hashable, Sendable {
 /// copy the .ipk over SSH, install it with appInstallService, open the app.
 public enum WebOSInstaller {
     public static let appId = "com.woodruff.family"
+
+    /// This Mac's own name for the package and its log on the TV: two Macs putting a build on the same TV at once
+    /// wrote over each other's copy, and both tries failed (each then waited an hour). One name for each Mac, not for
+    /// each try, so a copy left by a try cut short is replaced by this Mac's next one instead of piling up on the TV.
+    static let ownName: String = {
+        let key = "webos.installName"
+        if let saved = UserDefaults.standard.string(forKey: key), !saved.isEmpty { return saved }
+        let made = "woodruff-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8).lowercased()
+        UserDefaults.standard.set(made, forKey: key)
+        return made
+    }()
+
+    /// The package's path on the TV, for [ssh].
+    static func destination(_ ssh: WebOSSSH) -> String { ssh.folder + "/" + ownName + ".ipk" }
 
     static func keyArgs(_ ssh: WebOSSSH) -> [String] {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
@@ -82,10 +97,22 @@ public enum WebOSInstaller {
         } catch { return error.localizedDescription }
     }
 
+    /// Whether Woodruff's service answers on the TV itself, asked over SSH with luna's ping (which starts it if it
+    /// isn't running): true only when the TV says it did. A TV whose Woodruff doesn't answer this Mac but answers
+    /// there is all right, just out of this Mac's reach, and nothing is put on it: that could close a film playing in it.
+    public static func serviceAnswers(_ ssh: WebOSSSH) async -> Bool {
+        // The service's name put together on the TV, as in `installScript`: an install's end, from another Mac, ends
+        // whatever has the name in its command line.
+        let ping = "S=\(appId).servic; S=${S}e; for C in luna-send-pub luna-send; do command -v $C >/dev/null 2>&1 || continue; "
+            + "$C -n 1 luna://$S/ping '{}' 2>&1; exit 0; done"
+        guard let (code, out) = try? await run(ssh, ping, limit: 30), code == 0 else { return false }
+        return out.range(of: #""returnValue"\s*:\s*true"#, options: .regularExpression) != nil
+    }
+
     /// Installs [ipk] and, with [launch], opens Woodruff. [progress] gets one line per step. Throws unless the TV
     /// itself said the package was installed (it used to count a TV that said nothing as done).
     public static func install(_ ipk: URL, on ssh: WebOSSSH, launch: Bool = true, progress: @escaping @Sendable (String) -> Void) async throws {
-        let dest = ssh.destination
+        let dest = destination(ssh)
         progress("Copying \(ipk.lastPathComponent) to \(ssh.host)…")
         let dir = (dest as NSString).deletingLastPathComponent
         var (code, out) = try await run(ssh, "mkdir -p \(dir) && cat > \(dest)", stdin: ipk)
@@ -105,7 +132,8 @@ public enum WebOSInstaller {
     /// and started again, since one that's running keeps the old build until it stops; then Woodruff is opened, or
     /// its service woken. It prints what the TV said, and WOODRUFF-INSTALLED only when the TV said so.
     static func installScript(dest: String, launch: Bool) -> String {
-        let dir = (dest as NSString).deletingLastPathComponent
+        // The log beside the package, by the same name: each Mac's own.
+        let log = (dest as NSString).deletingPathExtension + "-install.log"
         let payload = #"{"id":"com.ares.defaultName","ipkUrl":"\#(dest)","subscribe":true}"#
         let open = #"{"id":"\#(appId)"}"#
         let after = launch
@@ -113,7 +141,7 @@ public enum WebOSInstaller {
             : "($T -n 1 luna://$S/ping '{}' >/dev/null 2>&1 & Q=$!; sleep 4; kill $Q 2>/dev/null)"
         // The service's name is put together on the TV, so this script's own shell isn't taken for the service.
         return """
-        L=\(dir)/woodruff-install.log; ok=0; T=
+        L=\(log); ok=0; T=
         for C in luna-send-pub luna-send; do
           command -v $C >/dev/null 2>&1 || continue
           T=$C; rm -f $L
