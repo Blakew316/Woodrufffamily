@@ -215,7 +215,11 @@ struct DoorbellLockView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Doorbell").font(.headline).widgetAccentable().lineLimit(1)
                     Text(fresh ? (c.event ?? "Seen") : "Latest picture").font(.caption).lineLimit(1)
-                    if let at = c.eventAt ?? c.at { Text(at, style: .time).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+                    // The time of what the line says: the alert's while it's recent, else the picture's (it said
+                    // "Latest picture" with the time of the morning's ring).
+                    if let at = fresh ? (c.eventAt ?? c.at) : (c.at ?? c.eventAt) {
+                        Text(at, style: .time).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
                 }
                 Spacer(minLength: 0)
             }
