@@ -325,6 +325,9 @@ targets:
       path: App/HomeHelper/Info.plist
       properties:
         CFBundleDisplayName: Woodruff Home Helper
+        # The build number and commit scripts/deploy.sh passes, as the Mac app has them (XcodeGen writes "1" otherwise).
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        WoodruffCommit: $(WOODRUFF_COMMIT)
         LSApplicationCategoryType: public.app-category.utilities
         # No Dock icon: it runs in the background for Woodruff.
         LSUIElement: true

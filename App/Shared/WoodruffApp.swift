@@ -1784,7 +1784,7 @@ private struct MacSettingsRowName: View {
             .lineLimit(1)
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
-            .badge(id == "TV Updates" ? fleet.updatesWaiting : 0)
+            .badge(id == "TV Updates" ? fleet.updatesBadge : 0)
     }
 }
 

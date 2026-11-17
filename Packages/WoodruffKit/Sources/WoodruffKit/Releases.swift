@@ -38,12 +38,16 @@ public struct Release: Decodable, Hashable, Sendable {
         public var url: URL                    // API URL (needs Accept: application/octet-stream)
         public var browser_download_url: URL
         public var size: Int
+        /// "uploaded" once the whole file is there ("open" while it's still uploading).
+        public var state: String?
     }
     public var tag_name: String
     public var name: String?
     public var body: String?
     public var published_at: Date?
     public var prerelease: Bool?
+    /// Not published yet (only a token that may push sees drafts).
+    public var draft: Bool?
     public var assets: [Asset]
 
     public var version: WoodruffVersion? { WoodruffVersion(tag_name) }
@@ -96,23 +100,50 @@ public struct ReleaseFeed: Sendable {
         let dec = JSONDecoder()
         dec.dateDecodingStrategy = .iso8601
         let all = try dec.decode([Release].self, from: d)
-        let wanted = all.filter { r in
-            platform == .webOS ? r.tag_name.hasPrefix("webos-") : !r.tag_name.hasPrefix("webos-")
-        }
-        guard let best = wanted.max(by: { ($0.version ?? WoodruffVersion("0")!) < ($1.version ?? WoodruffVersion("0")!) }) else {
+        guard let best = Self.newest(in: all, for: platform) else {
             throw TVError.badAnswer("No releases found for \(platform.label)")
         }
         return best
     }
 
-    /// Downloads [asset] to a temporary file.
+    /// The newest release for [platform] among [all], with only its files that have finished uploading. Drafts and
+    /// pre-releases are passed by, as the Android TVs pass them by: a webOS build marked pre-release was put on the LG,
+    /// and a package caught half-uploaded failed to download and cost the LG an hour.
+    static func newest(in all: [Release], for platform: TVPlatform) -> Release? {
+        let wanted = all.filter { r in
+            r.draft != true && r.prerelease != true
+                && (platform == .webOS ? r.tag_name.hasPrefix("webos-") : !r.tag_name.hasPrefix("webos-"))
+        }
+        guard var best = wanted.max(by: { ($0.version ?? WoodruffVersion("0")!) < ($1.version ?? WoodruffVersion("0")!) }) else { return nil }
+        best.assets = best.assets.filter { $0.state == nil || $0.state == "uploaded" }
+        return best
+    }
+
+    /// The folders `download` puts each file in.
+    static let downloadFolderPrefix = "woodruff-download-"
+
+    /// Downloads [asset] into a temporary folder of its own, so two downloads at once never share a file. `discard`
+    /// removes it once it's used.
     public func download(_ asset: Release.Asset) async throws -> URL {
         let req = token != nil ? request(asset.url, accept: "application/octet-stream") : request(asset.browser_download_url, accept: "application/octet-stream")
         let (file, resp) = try await URLSession.shared.download(for: req)
-        guard (resp as? HTTPURLResponse)?.statusCode == 200 else { throw TVError.badAnswer("Download failed") }
-        let dest = FileManager.default.temporaryDirectory.appendingPathComponent(asset.name)
-        try? FileManager.default.removeItem(at: dest)
+        guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
+            try? FileManager.default.removeItem(at: file)
+            throw TVError.badAnswer("Download failed")
+        }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(Self.downloadFolderPrefix + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dest = dir.appendingPathComponent(asset.name)
         try FileManager.default.moveItem(at: file, to: dest)
         return dest
+    }
+
+    /// Removes a file `download` made, with its folder (nothing else: any other file is left as it is).
+    public static func discard(_ file: URL) {
+        let dir = file.deletingLastPathComponent()
+        let temp = FileManager.default.temporaryDirectory
+        guard dir.lastPathComponent.hasPrefix(downloadFolderPrefix),
+              dir.deletingLastPathComponent().resolvingSymlinksInPath().path == temp.resolvingSymlinksInPath().path else { return }
+        try? FileManager.default.removeItem(at: dir)
     }
 }

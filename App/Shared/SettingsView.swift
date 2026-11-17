@@ -228,7 +228,8 @@ struct SettingsView: View {
 }
 
 /// Settings' TVs row: one that needs attention, what's playing, or how many there are; and the red count of TVs with
-/// an update waiting. A view of its own: the TVs report every couple of seconds, and only this row redraws then.
+/// an update waiting (or whose updates can't be checked: `Fleet.updatesBadge`). A view of its own: the TVs report every
+/// couple of seconds, and only this row redraws then.
 struct TVsSummaryRow: View {
     @Environment(Fleet.self) private var fleet
     /// In a narrow list (iPad Settings' left column): the short form of what it says.
@@ -242,7 +243,7 @@ struct TVsSummaryRow: View {
         HStack {
             IconRow(symbol: "", color: .clear, title: "TVs", value: tvsSummary,
                     valueColor: picked ? Palette.onPicked : warns ? Palette.attention : .secondary)
-            if fleet.updatesWaiting > 0 { UpdateCountBadge(count: fleet.updatesWaiting) }
+            if fleet.updatesBadge > 0 { UpdateCountBadge(count: fleet.updatesBadge) }
         }
     }
 
@@ -615,7 +616,7 @@ struct SoftwareUpdateView: View {
     }
 
     private var headline: String {
-        if fleet.updatesWaiting == 0 { return "Every TV Is Up to Date" }
+        if fleet.updatesWaiting == 0 { return fleet.webOSUnchecked > 0 ? "LG Updates Can’t Be Checked" : "Every TV Is Up to Date" }
         return fleet.updatesWaiting == 1 ? "1 TV Has an Update" : "\(fleet.updatesWaiting) TVs Have an Update"
     }
 
@@ -655,6 +656,9 @@ struct SoftwareUpdateView: View {
                             .buttonStyle(.glass).disabled(!tv.online)
                     }
                 }
+            } else if p == .webOS && fleet.releasesUnreadable.contains(.webOS) {
+                // The webOS releases can't be read (Newest Releases says why): no newer build is seen, so none goes on.
+                Text("Can’t Check").font(.subheadline).foregroundStyle(Palette.attention)
             } else if tv.version != nil {
                 Text("Up to Date").font(.subheadline).foregroundStyle(.secondary)
             }
@@ -706,6 +710,7 @@ struct SoftwareUpdateView: View {
         do {
             log.insert("Downloading \(asset.name)…", at: 0)
             let file = try await ReleaseFeed(token: fleet.githubToken).download(asset)
+            defer { ReleaseFeed.discard(file) }
             try await WebOSInstaller.install(file, on: ssh) { line in Task { @MainActor in log.insert("\(tv.name): \(line)", at: 0) } }
             try? await Task.sleep(nanoseconds: 8_000_000_000)
             await fleet.refresh()
