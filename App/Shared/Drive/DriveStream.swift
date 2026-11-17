@@ -948,7 +948,8 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         let piece = Piece(offset: at, asked: length, step: step)
         piece.data.reserveCapacity(Int(length))
         pieces.append(piece)
-        // Too many at once (the player has moved about): the one nobody is waiting for that was used longest ago goes.
+        // Too many at once (the player has moved about): the one nobody is waiting for that was used longest ago stops
+        // being fetched (what has come of it is kept).
         let fetching = pieces.filter { $0.fetching }
         if fetching.count > (lanes.isEmpty ? Loader.fetchingAtMost : Loader.fetchingAtMostOwn),
            let idle = fetching.filter({ p in p !== piece && !wanted(p) }).min(by: { $0.used < $1.used }) {
@@ -1203,7 +1204,8 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         feed()
     }
 
-    /// Lets go of [piece], whatever of it has arrived.
+    /// Stops fetching [piece]. What has arrived of it is kept, as a piece that ends there (Google has sent it: it
+    /// isn't asked for again); with nothing arrived, it goes.
     private func drop(_ piece: Piece) {
         if let t = piece.task {
             byTask[t.taskIdentifier] = nil
@@ -1212,8 +1214,18 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         }
         piece.task = nil
         piece.fetching = false
-        pieces.removeAll { $0 === piece }
-        unfile(piece)
+        guard !piece.data.isEmpty else {
+            pieces.removeAll { $0 === piece }
+            unfile(piece)
+            return
+        }
+        piece.asked = Int64(piece.data.count)
+        // Kept in memory (too small for a file of its own, or none to go to): only what came, not the room set aside
+        // for the whole piece.
+        if !filing || folder == nil || piece.data.count < Loader.worthFiling {
+            piece.data = piece.data.subdata(in: piece.data.startIndex..<piece.data.endIndex)
+        }
+        store(piece)
     }
 
     /// Google refused a piece. Busy (its rate limits, a server error): asked again after a growing pause. A file it
