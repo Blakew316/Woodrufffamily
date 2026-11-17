@@ -215,7 +215,8 @@ enum PhoneWidgetShare {
         } else if old.tvs != s.tvs {
             timesOnly.insert(tvsCamerasKind)
         }
-        if !old.sameHome(s) { changed.insert(homeKind) }
+        // (Gone stale, Home showed no weather or inside temperature: it reloads to show them again, the same or not.)
+        if !old.sameHome(s) || old.tvsStale(at: now) { changed.insert(homeKind) }
         return (changed, timesOnly)
     }
 
