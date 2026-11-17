@@ -146,6 +146,14 @@ final class SettingsSync {
     @ObservationIgnored private var unsaved = false
     /// Keys of a sign-in being tried here (see `settling`).
     @ObservationIgnored private var held: Set<String> = []
+    /// Keychain items written here a moment ago for the family (taken in from another device, or put back after a
+    /// sign-in tried here didn't work): what was written, what the item held before, and when. The Keychain is written
+    /// in the background, and a write it doesn't take is forgotten: the item reads back as it was (or as nothing, for a
+    /// new one). That's no change made here, and it never goes out as the newest (`keychainRefused`).
+    @ObservationIgnored private var kcWritten: [String: (value: String, before: Set<String>, at: Date)] = [:]
+    /// Items the Keychain here wouldn't take: until when each isn't taken in again, and how many times in a row.
+    @ObservationIgnored private var kcWait: [String: Date] = [:]
+    @ObservationIgnored private var kcRefusals: [String: Int] = [:]
     /// The TVs paired here at the last look (tells one paired or forgotten here from one that came from the family).
     @ObservationIgnored private var hubsSeen: [String: Hub] = [:]
     /// When the cameras' sign-in was put back after another device removed it (`nestRemoved`).
@@ -466,11 +474,14 @@ final class SettingsSync {
             let tried = held.filter { $0.hasPrefix(prefix) && !settling($0) }
             guard tried.contains(where: { (now[$0] ?? "").isEmpty && !(last[$0] ?? "").isEmpty }) else { continue }
             for k in tried {
-                if let old = last[k], now[k] != old { write(k, old); now[k] = old }
+                if let old = last[k], now[k] != old {
+                    noteKeychainWrite(k, old, was: now[k] ?? "")
+                    write(k, old); now[k] = old
+                }
             }
         }
         var changed = false
-        var stamped = false
+        var stamped = keychainRefused(in: now)
         let t = SyncMerge.stampNow()
         // A TV's details the app changed by itself since the last look (`Fleet.adjustExtras`: where the TV answers now,
         // the kind it says it is, the way in that worked) are stamped a moment after they were, not now
@@ -510,6 +521,46 @@ final class SettingsSync {
             guard !Task.isCancelled else { return }
             await self?.syncTVs()
         }
+    }
+
+    /// Notes a Keychain item written here for the family (`kcWritten`): it held [was] (or, while an earlier write of it
+    /// is still to be known, what that one replaced).
+    private func noteKeychainWrite(_ k: String, _ v: String, was: String) {
+        var before: Set<String> = kcWritten[k].map { $0.before.union([$0.value]) } ?? []
+        before.insert(was)
+        before.remove(v)
+        if before.isEmpty {
+            kcWritten[k] = nil   // written as it was: nothing to tell apart
+        } else {
+            kcWritten[k] = (value: v, before: before, at: Date())
+        }
+    }
+
+    /// The Keychain items written for the family that the Keychain didn't take, as [now] has them (`kcWritten`). Each
+    /// stays as it really is here, as old as can be (stamp 0: it never wins over anything, and nothing of it is new),
+    /// and the family's is taken in again a while later: a minute, twice as long each time after, an hour at most.
+    /// Stamped as a change made here, the sign-in from before went to every device as the newest (and one that wasn't
+    /// here before went as a sign-out). True when there was one.
+    private func keychainRefused(in now: [String: String]) -> Bool {
+        var any = false
+        for (k, w) in kcWritten {
+            guard let v = now[k] else { continue }
+            if v == w.value {
+                // There (a write that doesn't go through is known within moments).
+                if Date().timeIntervalSince(w.at) > 120 { kcWritten[k] = nil; kcRefusals[k] = nil }
+            } else if w.before.contains(v) {
+                kcWritten[k] = nil
+                last[k] = v
+                stamps[k] = 0
+                let times = (kcRefusals[k] ?? 0) + 1
+                kcRefusals[k] = times
+                kcWait[k] = Date().addingTimeInterval(min(3600, 60 * Double(1 << (min(times, 7) - 1))))
+                any = true
+            } else {
+                kcWritten[k] = nil   // changed here since: a change made here, stamped as one
+            }
+        }
+        return any
     }
 
     /// One TV's details as the settings keep them (`Saved`), as text.
@@ -739,6 +790,7 @@ final class SettingsSync {
         for (k, item) in items where k.hasPrefix("kc:") || k.hasPrefix("ud:") || k.hasPrefix("uv:") {
             guard last[k] != nil || k.hasPrefix("kc:lg.") else { continue }   // not something this version keeps (or can read yet)
             guard !settling(k) else { continue }                               // a sign-in being tried here: once it's over
+            if let until = kcWait[k], until > Date() { continue }              // the Keychain here wouldn't take it: later
             let t = (item["t"] as? NSNumber)?.doubleValue ?? 0
             let v = item["v"] as? String ?? ""
             let local = last[k] ?? ""
@@ -778,6 +830,7 @@ final class SettingsSync {
                         entryStamps[k] = SyncMerge.stampItems(old: local, new: v, stamps: entryStamps[k] ?? [:], now: local.isEmpty ? 1 : t)
                     }
                     write(k, v); last[k] = v; written.insert(k)
+                    if k.hasPrefix("kc:") { noteKeychainWrite(k, v, was: local) }
                 }
                 stamps[k] = t
             } else if v != local {
@@ -805,6 +858,8 @@ final class SettingsSync {
         }
         nestRestores.append(Date())
         for k in ["kc:nest.refresh", "kc:nest.access", "kc:nest.expires"] {
+            // Put back as a change made here (it goes on to the others), not one taken in (`kcWritten`).
+            kcWritten[k] = nil
             if let old = before[k], !old.isEmpty { write(k, old) }
         }
         dirty = true
@@ -859,7 +914,17 @@ final class SettingsSync {
         if keys.contains("ud:diagnostics") { Diagnostics.shared.writeFamilyLog() }
         #endif
         // What the reloads saved back is the same settings (anything else they changed counts as a change made here).
-        for k in keys { if let v = canonical(k) { last[k] = v } }
+        // A Keychain item that reads back as it was before was turned down by the Keychain already: `check` sees to it.
+        for k in keys {
+            guard let v = canonical(k) else { continue }
+            if var w = kcWritten[k], v != w.value {
+                if w.before.contains(v) { continue }
+                w.before.insert(w.value)
+                w.value = v
+                kcWritten[k] = w
+            }
+            last[k] = v
+        }
         NotificationCenter.default.post(name: .woodruffSettingsSynced, object: nil, userInfo: ["keys": keys.map { String($0.dropFirst(3)) }.sorted()])
 
         // Sign-ins: only a new account or key (not a routine token refresh from another device) restarts a service,
@@ -1123,8 +1188,11 @@ final class SettingsSync {
         var opened: [Data: [String: [String: Any]]] = [:]
         var ours: Set<String> = []
         // (A copy that's the same bytes as last round isn't decrypted, parsed and merged in all over again: this runs
-        // every 12 seconds on the main thread, and nearly every round finds each TV's copy just as it was.)
-        let quiet = !Dreo.shared.busy && !DecoWifi.shared.busy
+        // every 12 seconds on the main thread, and nearly every round finds each TV's copy just as it was.) Once an item
+        // the Keychain here wouldn't take has waited its while (`kcWait`), the copies are merged in again for it.
+        let retry = kcWait.values.contains { $0 <= Date() }
+        var merged = false
+        let quiet = !Dreo.shared.busy && !DecoWifi.shared.busy && !retry
         // Which settings are kept here now (the same number, and the same ones).
         let shape = last.keys.reduce(last.count) { $0 &+ $1.hashValue }
         for hub in hubs {
@@ -1161,11 +1229,13 @@ final class SettingsSync {
             // (its keys are left alone until it's over, then taken in).
             if quiet, let done = mergedBefore[plain], done.changes == changes, done.kept == shape { continue }
             apply(its, checked: true)
+            merged = true
             if mergedBefore.count > 6 { mergedBefore = [:] }
             // (Kept only if taking it in left the settings kept here as they were: otherwise once more next round.)
             let after = last.keys.reduce(last.count) { $0 &+ $1.hashValue }
             mergedBefore[plain] = quiet && after == shape ? (changes: changes, kept: shape) : nil
         }
+        if retry && merged { kcWait = kcWait.filter { $0.value > Date() } }
         // 3. Each TV whose copy is behind gets everything from here (keeping anything this version doesn't know,
         //    and anything the copy has newer), sealed with the family code. A copy sealed with an older family code
         //    than this device's is left alone (this device is given that code).
