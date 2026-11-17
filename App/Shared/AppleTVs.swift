@@ -356,7 +356,11 @@ struct AppleTVsSection: View {
                     if !inFamily && atv.woodruffOpen {
                         Button(busy == atv.id ? "Allow on the TV…" : "Connect") { connect(atv) }
                             .buttonStyle(.borderless)
+                            // (Apple TV: a press while one is under way is ignored instead, as a button that's turned
+                            // off loses the focus, which jumped away from it.)
+                            #if !os(tvOS)
                             .disabled(busy != nil)
+                            #endif
                     }
                 }
             }
@@ -385,6 +389,7 @@ struct AppleTVsSection: View {
     }
 
     private func connect(_ atv: FoundAppleTV) {
+        guard busy == nil else { return }
         busy = atv.id
         note = "Choose Allow on \(atv.name) with its remote."
         Task {

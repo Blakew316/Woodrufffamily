@@ -168,8 +168,13 @@ struct TVDetailView: View {
     @ViewBuilder private func fix(_ tv: FleetTV, _ a: AttentionItem) -> some View {
         switch a.fix {
         case "signin":
+            #if os(tvOS)
+            // Apple TV has no browser to sign in with (the sign-in sheet waited ten minutes for one).
+            Text("Sign in on \(tv.name): its screen shows a code to scan.")
+            #else
             if fleet.hub(tv.id) != nil, let g = a.grant { Button("Sign In from Here") { signIn = g } }
             else { Text("Sign in on \(tv.name): its screen shows a code to scan.") }
+            #endif
         case "update": Button("Update Now") { run { try await fleet.pushUpdate(tv, now: true); fleet.say("Updating", "\(tv.name) is updating now. It restarts into the new version in a minute or two (after the film, if one is playing).") } }
         case "install":
             Button("Open Woodruff on \(tv.name)") {
@@ -186,7 +191,13 @@ struct TVDetailView: View {
                     fleet.say("Opening Woodruff", "Press Install on \(tv.name).")
                 }
             }
-        case "crash": if let rep = report?.lastCrash?.report { Button("Copy Crash Report") { copyToClipboard(rep) } }
+        case "crash":
+            // (Apple TV has no clipboard: Copy did nothing there.)
+            #if os(tvOS)
+            EmptyView()
+            #else
+            if let rep = report?.lastCrash?.report { Button("Copy Crash Report") { copyToClipboard(rep) } }
+            #endif
         default: EmptyView()
         }
     }
@@ -220,7 +231,9 @@ struct TVDetailView: View {
             if let f = r.freeSpace?.text { LabeledContent("Free Space", value: f) }
             if let k = r.keys?.text { LabeledContent("Keys", value: k) }
             if let up = r.uptime { LabeledContent("Running For", value: Duration.seconds(up / 1000).formatted(.units(allowed: [.days, .hours, .minutes], width: .abbreviated, maximumUnitCount: 2))) }
+            #if !os(tvOS)
             Button("Copy Health Report") { copyToClipboard(r.asText) }
+            #endif
         }
     }
 
@@ -486,9 +499,11 @@ struct DiagnosticsView: View {
             }
         }
         .disabled(left > 0)
+        #if !os(tvOS)
         Button { copyToClipboard(text) } label: { Image(systemName: "doc.on.doc") }
             .disabled(text.isEmpty)
             .accessibilityLabel("Copy Report")
+        #endif
     }
 
     var body: some View {
@@ -824,7 +839,8 @@ struct PairFoundTVView: View {
                 .padding(.vertical, 4)
             }
             Section {
-                #if os(iOS) || os(tvOS)
+                // Only where there's a camera to scan it with (Apple TV's scanner only said it needed one).
+                #if os(iOS)
                 Button("Scan Its QR Code") { scanning = true }
                 #endif
                 TextField("Pairing key", text: $key).autocorrectionDisabled()
@@ -835,13 +851,17 @@ struct PairFoundTVView: View {
                 Button(busy ? "Pairing…" : "Pair") { pair(key) }.disabled(key.trimmingCharacters(in: .whitespaces).isEmpty || busy)
                 if let note { Text(note).font(.footnote).foregroundStyle(Palette.attention) }
             } footer: {
+                #if os(iOS)
                 Text("On \(tv.name), open Woodruff → Settings → Phone connection. Scan the QR code, or type the key after “k=” in the link it shows.")
+                #else
+                Text("On \(tv.name), open Woodruff → Settings → Phone connection. Type the key after “k=” in the link it shows.")
+                #endif
             }
         }
         .familyFormStyle()
         .navigationTitle(tv.name)
         .inlineTitle()
-        #if os(iOS) || os(tvOS)
+        #if os(iOS)
         .sheet(isPresented: $scanning) {
             let scanner = QRScannerView { code in
                 scanning = false
@@ -849,14 +869,10 @@ struct PairFoundTVView: View {
                 else { note = "That QR code isn’t a TV’s pairing code. Scan the one on \(tv.name)’s Phone screen." }
             }
             .ignoresSafeArea()
-            #if os(iOS)
-            // iPhone and iPad: a bar over the camera with a close button (as Pair a TV's scanner has).
+            // A bar over the camera with a close button (as Pair a TV's scanner has).
             NavigationStack {
                 scanner.toolbar { ToolbarItem(placement: .cancellationAction) { Button(role: .close) { scanning = false } } }
             }
-            #else
-            scanner
-            #endif
         }
         #endif
     }
