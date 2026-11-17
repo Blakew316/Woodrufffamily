@@ -993,8 +993,18 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
                 streamQueue.async { self.send(piece, token: token) }
             } catch {
                 let ns = error as NSError
-                await MainActor.run { Diagnostics.shared.notePlayback("Drive sign-in couldn’t be renewed (\(ns.domain) \(ns.code))") }
-                streamQueue.async { self.gaveUp(piece, error) }
+                streamQueue.async {
+                    // The connection, not the sign-in (the Wi‑Fi hiccuping as the hour's sign-in runs out): asked again
+                    // in a moment, as a piece is, instead of the film stopping with "No connection".
+                    let passing = (error as? URLError).map { Loader.transient.contains($0.code) || $0.code == .notConnectedToInternet } ?? false
+                    let again = passing && piece.attempts < 3
+                    Task { @MainActor in
+                        Diagnostics.shared.notePlayback("Drive sign-in couldn’t be renewed (\(ns.domain) \(ns.code))" + (again ? ", asked again" : ""))
+                    }
+                    guard again else { self.gaveUp(piece, error); return }
+                    piece.attempts += 1
+                    self.again(piece, after: Double(piece.attempts))
+                }
             }
         }
     }
