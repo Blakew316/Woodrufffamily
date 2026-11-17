@@ -8,7 +8,6 @@ struct TVDetailView: View {
     var tvID: String
     @State private var showScreen = false
     @State private var askRelink = false
-    @State private var relinkCode = ""
     @State private var signIn: String?
     @State private var renaming = false
     @State private var newName = ""
@@ -76,13 +75,7 @@ struct TVDetailView: View {
             } message: {
                 Text("This is the name you’ll see on every iPhone and Mac in the family. Leave it empty for the TV’s own name.")
             }
-            .alert("Link \(tv.name) Again", isPresented: $askRelink) {
-                TextField("6-digit code", text: $relinkCode)
-                Button("Link") { relink(tv) }.disabled(relinkCode.filter(\.isNumber).isEmpty)
-                Button("Cancel", role: .cancel) { relinkCode = "" }
-            } message: {
-                Text("On \(tv.name): Settings → TVs & phones → Other TVs → Link this TV to another. Type the code it shows.")
-            }
+            .modifier(RelinkAlert(tv: tv, isPresented: $askRelink))
         } else {
             EmptyState(symbol: "tv.slash", title: "TV Not Found", message: "It isn’t linked any more.")
         }
@@ -293,18 +286,6 @@ struct TVDetailView: View {
         }
     }
 
-    private func relink(_ tv: FleetTV) {
-        let code = relinkCode.filter(\.isNumber)
-        relinkCode = ""
-        guard !code.isEmpty else { return }
-        run {
-            guard let c = fleet.client(for: tv) else { throw TVError.offline("\(tv.name) can’t be reached from here.") }
-            let r = try await c.relink(code: code)
-            fleet.say("Linked Again", "\(r.name) is linked.")
-            await fleet.refresh()
-        }
-    }
-
     /// After Wake-on-LAN: waits for the TV to answer, and says so if it never does.
     private func watchWake() async {
         guard waking else { return }
@@ -355,6 +336,41 @@ struct TVDetailView: View {
 }
 
 struct SignInGrant: Identifiable { var grant: String; var id: String { grant } }
+
+/// Link Again: the code [tv] shows for linking, sent to it through the TV that reaches it. On its page, and in the
+/// remote's line about it.
+struct RelinkAlert: ViewModifier {
+    @Environment(Fleet.self) private var fleet
+    var tv: FleetTV
+    @Binding var isPresented: Bool
+    @State private var code = ""
+
+    func body(content: Content) -> some View {
+        content
+            .alert("Link \(tv.name) Again", isPresented: $isPresented) {
+                TextField("6-digit code", text: $code)
+                Button("Link") { relink() }.disabled(code.filter(\.isNumber).isEmpty)
+                Button("Cancel", role: .cancel) { code = "" }
+            } message: {
+                Text("On \(tv.name): Settings → TVs & phones → Other TVs → Link this TV to another. Type the code it shows.")
+            }
+    }
+
+    private func relink() {
+        let digits = code.filter(\.isNumber)
+        code = ""
+        guard !digits.isEmpty else { return }
+        let tv = tv
+        Task {
+            do {
+                guard let c = fleet.client(for: tv) else { throw TVError.offline("\(tv.name) can’t be reached from here.") }
+                let r = try await c.relink(code: digits)
+                fleet.say("Linked Again", "\(r.name) is linked.")
+                await fleet.refresh()
+            } catch { fleet.show(error) }
+        }
+    }
+}
 
 /// A TV's screen as last captured, on its page while it's on and nothing plays: a fresh capture every 3 seconds (not
 /// while the big screen is open over the page, which captures its own). A view of its own: each capture redraws only

@@ -15,6 +15,9 @@ struct RemoteView: View {
     @State private var nowPlaying = false
     @State private var showPlaying = false
     @State private var lastFieldKey: String?
+    /// The remote's TV needs linking or pairing again: its Link Again alert, or its Pair Again page in a sheet.
+    @State private var relinking = false
+    @State private var pairingAgain: FleetTV?
 
     private var tv: FleetTV? { fleet.selected }
     private var all: Bool { fleet.remoteAll }
@@ -185,6 +188,15 @@ struct RemoteView: View {
         }
         .task(id: "\(fleet.selectedID ?? "")-\(all)-\(fleet.isActive)") { await fieldLoop() }
         .sheet(isPresented: $nowPlaying) { NowPlayingSheet().sheetBanner().macResizable(width: 560, height: 780) }
+        // Pair Again, as from its page: the key from its Phone screen.
+        .sheet(item: $pairingAgain) { tv in
+            NavigationStack {
+                PairFoundTVView(tv: tv)
+                    .toolbar { ToolbarItem(placement: .cancellationAction) { Button(role: .close) { pairingAgain = nil } } }
+            }
+            .sheetBanner()
+            .macResizable(width: 480, height: 460)
+        }
         // Handoff: the Mac offers to open the remote on the same TV.
         .userActivity("com.woodruff.family.remote") { a in
             a.title = "Woodruff Remote"
@@ -238,7 +250,17 @@ struct RemoteView: View {
                 Text(tv.link == "refused" ? "\(tv.name) needs linking again"
                      : tv.pairingRefused == true ? "\(tv.name) needs pairing again" : "\(tv.name) is off")
                     .font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
-                if fleet.extras[tv.id]?.mac != nil, tv.link != "refused", tv.pairingRefused != true {
+                    .lineLimit(1)
+                // The fix right here, as on its page (it said what was wrong, with no way to put it right from here).
+                if tv.link == "refused" {
+                    Text("·").foregroundStyle(.tertiary)
+                    Button("Link Again") { relinking = true }
+                        .font(.subheadline.weight(.semibold)).fixedSize()
+                } else if tv.pairingRefused == true {
+                    Text("·").foregroundStyle(.tertiary)
+                    Button("Pair Again") { pairingAgain = tv }
+                        .font(.subheadline.weight(.semibold)).fixedSize()
+                } else if fleet.extras[tv.id]?.mac != nil {
                     Text("·").foregroundStyle(.tertiary)
                     // Wakes it and watches closely, so the remote comes alive the moment the TV answers.
                     Button("Turn On") { fleet.wake(tv) }
@@ -246,6 +268,7 @@ struct RemoteView: View {
                 }
             }
             .frame(maxWidth: .infinity)
+            .modifier(RelinkAlert(tv: tv, isPresented: $relinking))
         } else if let tv, let p = tv.playing {
             // Now Playing opens from the remote itself (its sheet, above), so it stays open as it moves the title to
             // another TV or another TV is picked in it, with nothing playing there yet.
