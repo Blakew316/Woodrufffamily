@@ -139,6 +139,22 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
             }
             closeTask?.cancel(); wholeTask.cancel()
             let macClose = closeUp.state.value, got = whole.state.value
+            // No picture yet (the push had none): what came goes in now as it is, before anything is decoded, looked
+            // at or cut from it below. That can take the second left before the hard stop, and the alert went out with
+            // no picture at all, though one had come. Its close-up takes its place when it's ready in time. Nothing
+            // came: the camera's latest picture, now.
+            if !self.hasPicture {
+                if let got {
+                    let isClip = got.file.pathExtension == "mp4"
+                    let named = got.fromMac ? "the Mac’s full picture" : isClip ? "Google’s clip" : "Google’s snapshot"
+                    if let a = CameraEventMedia.attachment(got.file, at: isClip ? clipTime : nil) {
+                        self.set([a], (got.fromMac ? "The Mac’s full picture" : named) + " attached", source: named)
+                    }
+                }
+                if !self.hasPicture, let latest = Self.latestPicture(camera: camera), let a = CameraEventMedia.attachment(latest) {
+                    self.set([a], "The camera’s latest picture attached", source: "the camera’s latest picture")
+                }
+            }
             // The whole picture (the Mac Studio's full-size one, or Google's snapshot or clip) is kept for the
             // camera's page as well: an event there opens full size, with the Mac Studio out of reach. And the
             // picture this alert shows, for when the whole one didn't come. The same alert again (the Mac Studio's
