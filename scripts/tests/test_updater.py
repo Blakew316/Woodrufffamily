@@ -26,6 +26,22 @@ SCRIPTS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _spec = importlib.util.spec_from_file_location("woodruff_updater", os.path.join(SCRIPTS, "updater.py"))
 updater = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(updater)
+# The bash a release's deploy.sh is really checked with here (as test_deploy.py runs it): macOS's 3.2 on CI's Mac.
+TEST_BASH = os.environ.get("WOODRUFF_TEST_BASH", "/bin/bash")
+# A release's deploy.sh as git show gives it, for the check before a release is installed (bash -n, then --help): it
+# starts as the real one does, reading HOME under set -u.
+DEPLOY_SOURCE = """#!/bin/bash
+set -u
+ASC_DIR="$HOME/Library/Application Support/Woodruff Family/AppStoreConnect"
+main() {
+  case "${1:-}" in
+    -h | --help) echo "Usage: scripts/deploy.sh [options] [mac] [share] [mac-shared] [iphone] [tv] [testflight]"; return 0 ;;
+  esac
+  echo "this deploy.sh was only to be checked" >&2
+  return 99
+}
+main ${1+"$@"}; exit $?
+"""
 
 NEW = hashlib.sha1(b"new release").hexdigest()
 OLD = hashlib.sha1(b"old release").hexdigest()
@@ -120,6 +136,10 @@ class FakeEnv(updater.Env):
         self.counts = {NEW: 1234, OLD: 1200, NEWER: 1240}
         self.tree = {"scripts/deploy.sh", "scripts/updater.py"}
         self.updater_source = "print('the released updater')\n"
+        self.deploy_source = DEPLOY_SOURCE   # the release's deploy.sh, really checked with TEST_BASH
+        self.deploy_check = None         # "-n" or "--help" -> (status, stderr) for that check, instead of running bash
+        self.deploy_checks = []          # each check of a release's deploy.sh, in order: "-n" or "--help"
+        self.show_fails = {}             # a release's file -> (status, stderr) for git show of it
         self.deploy = all_ok             # function(env, opts) -> rows
         self.deploy_status = 0
         self.devices = [{"udid": P1, "name": "Blake’s iPhone", "pairing": "paired", "tunnel": "connected"},
@@ -170,15 +190,18 @@ class FakeEnv(updater.Env):
                 return self.script_check[0], "", self.script_check[1]
             r = subprocess.run([sys.executable] + argv[1:], capture_output=True, text=True, timeout=30)
             return r.returncode, r.stdout, r.stderr
+        if argv[0] == updater.BASH and argv[1:2] != [os.path.join(self.repo, "scripts", "deploy.sh")]:
+            return self.check_deploy_sh(argv, timeout, cwd, env)
         assert isinstance(argv, list) and argv and all(isinstance(a, str) for a in argv), argv
         assert timeout and timeout > 0, ("no timeout", argv)
         self.calls.append({"argv": list(argv), "timeout": timeout, "cwd": cwd, "env": dict(env or {}),
                            "output": output})
         name = os.path.basename(argv[0])
+        assert name != "deploy.sh", ("deploy.sh is run with %s, not by itself" % updater.BASH, argv)
         if name == "git":
             return self.git(argv[1:])
-        if name == "deploy.sh":
-            return self.run_deploy(argv, output, env)
+        if argv[0] == updater.BASH:
+            return self.run_deploy(argv[1:], output, env)
         if any(a.endswith("signing.py") for a in argv):
             assert "-I" in argv, argv
             if argv[-2:] == ["--platform", "tvOS"]:
@@ -345,12 +368,34 @@ class FakeEnv(updater.Env):
         if sub == "cat-file":
             return (0 if args[-1].split(":", 1)[1] in self.tree else 128), "", ""
         if sub == "show":
-            return 0, self.updater_source, ""
+            name = args[-1].split(":", 1)[1]
+            if name in self.show_fails:
+                return self.show_fails[name][0], "", self.show_fails[name][1]
+            return 0, self.deploy_source if name == "scripts/deploy.sh" else self.updater_source, ""
         if sub == "remote":
             return 0, "https://github.com/Blakew316/Woodrufffamily.git\n", ""
         raise AssertionError(args)
 
+    def check_deploy_sh(self, argv, timeout, cwd, env):
+        """The release's deploy.sh checked as the updater checks it before installing a release: bash -n, then --help,
+        on a copy in a temporary folder of its own, with HOME given. Really run with TEST_BASH, unless deploy_check says
+        what that check gives."""
+        which = "-n" if argv[1:2] == ["-n"] else argv[-1]
+        path = argv[2] if which == "-n" else argv[1]
+        assert len(argv) == 3 and which in ("-n", "--help"), argv
+        assert os.path.basename(path) == "deploy.sh" and os.path.dirname(path) == cwd, (argv, cwd)
+        assert not path.startswith(self.repo + os.sep), argv          # a copy, not the checkout's own
+        assert 0 < timeout <= 60, timeout
+        self.deploy_checks.append(which)
+        if self.deploy_check is not None and which in self.deploy_check:
+            status, err = self.deploy_check[which]
+            return status, "", err.replace("DEPLOY_SH", path)
+        r = subprocess.run([TEST_BASH] + argv[1:], capture_output=True, text=True, timeout=30, cwd=cwd,
+                           env=dict({"PATH": "/usr/bin:/bin"}, **(env or {})))
+        return r.returncode, r.stdout, r.stderr
+
     def run_deploy(self, argv, output, environ=None):
+        """deploy.sh (argv[0]) with its arguments, as the updater runs it (with /bin/bash)."""
         opts = parse_deploy_args(argv[1:])
         opts["env"] = dict(environ or {})   # what the updater put in its environment
         self.deploys.append(argv[1:])
@@ -475,6 +520,10 @@ class UpdaterTest(unittest.TestCase):
 
     def deploy_args(self, *middle):
         return list(middle) + ["--results", self.results]
+
+    def deploy_calls(self, since=0):
+        """Each deploy.sh run from since on: with /bin/bash, as the updater runs it on every Mac."""
+        return [c for c in self.env.calls[since:] if c["argv"][:2] == ["/bin/bash", self.deploy_sh]]
 
     def hub_args(self, commit=NEW, iphone=True):
         args = ["--branch", "release", "--expect", commit, "--xcode-signing", "mac", "share"]
@@ -636,6 +685,85 @@ class Basics(UpdaterTest):
         self.assertIsNone(doc["last_error"])
         self.assertTrue(self.state()["release"]["checked"])
 
+    def test_release_whose_deploy_sh_macs_bash_cant_read_isnt_installed(self):
+        # CI checks deploy.sh with Linux's bash, which takes what macOS's 3.2 refuses (&>> here). Checked out, it would
+        # do every later checkout itself and stop at once: no Mac would update again, even to the fix.
+        self.configure("follower")
+        self.env.install_mac(OLD)
+        self.env.deploy_check = {"-n": (2, "DEPLOY_SH: line 412: syntax error near unexpected token `>'\n"
+                                           "DEPLOY_SH: line 412: `  printf 'x' &>>\"$log\"'\n")}
+        doc = self.run_once()
+        self.assertEqual(self.env.deploys, [])
+        self.assertEqual(self.env.deploy_checks, ["-n"])
+        self.assertEqual(doc["last_error"], "release %s isn't installed: its scripts/deploy.sh doesn't parse with this "
+                                            "Mac's /bin/bash (scripts/deploy.sh: line 412: syntax error near unexpected "
+                                            "token `>'), and installing it would stop this Mac updating" % NEW[:12])
+        self.assertEqual((doc["mac"]["state"], doc["mac"]["commit"]), ("failed", OLD))
+        # The release's answer: kept for it, not asked again.
+        self.assertTrue(self.state()["release"]["checked"])
+        self.env.deploy_check = None
+        doc = self.run_once(5)
+        self.assertEqual((self.env.deploys, self.env.deploy_checks), ([], ["-n"]))
+        self.assertIn("doesn't parse with this Mac's /bin/bash", doc["last_error"])
+        # The fix, released: checked, and installed.
+        self.env.release = NEWER
+        doc = self.run_once(10)
+        self.assertEqual(self.env.deploy_checks, ["-n", "-n", "--help"])
+        self.assertEqual((doc["mac"]["state"], doc["mac"]["commit"]), ("current", NEWER))
+
+    def test_release_whose_deploy_sh_stops_as_it_starts_isnt_installed(self):
+        # Parsed, but stopped at once (macOS's bash 3.2 calls an empty array unbound under set -u, say), run for real.
+        self.configure("hub")
+        self.env.deploy_source = "#!/bin/bash\nset -u\nsay() { echo \"$1\"; }\nsay \"$WOODRUFF_NOT_SET_ANYWHERE\"\n"
+        doc = self.run_once()
+        self.assertEqual(self.env.deploys, [])
+        self.assertEqual(self.env.deploy_checks, ["-n", "--help"])
+        self.assertIn("its scripts/deploy.sh doesn't start with this Mac's /bin/bash (scripts/deploy.sh: line 4: "
+                      "WOODRUFF_NOT_SET_ANYWHERE: unbound variable)", doc["last_error"])
+        self.assertTrue(self.state()["release"]["checked"])
+
+    def test_release_whose_deploy_sh_doesnt_parse_at_all_isnt_installed(self):
+        # Run for real: any bash refuses this one.
+        self.configure("follower")
+        self.env.deploy_source = "#!/bin/bash\nif then\n"
+        doc = self.run_once()
+        self.assertEqual(self.env.deploys, [])
+        self.assertEqual(self.env.deploy_checks, ["-n"])
+        self.assertIn("its scripts/deploy.sh doesn't parse with this Mac's /bin/bash (scripts/deploy.sh: line 2: "
+                      "syntax error near unexpected token", doc["last_error"])
+
+    def test_the_deploy_sh_of_this_checkout_passes_the_check(self):
+        # What this commit's own release check gives, with the bash these tests run (macOS's 3.2 on CI's Mac).
+        self.configure("hub")
+        with open(os.path.join(SCRIPTS, "deploy.sh"), encoding="utf-8") as handle:
+            self.env.deploy_source = handle.read()
+        doc = self.run_once()
+        self.assertEqual(self.env.deploy_checks, ["-n", "--help"])
+        self.assertIsNone(doc["last_error"])
+        self.assertEqual(self.env.deploys, [self.hub_args()])
+
+    def test_a_deploy_sh_check_that_couldnt_be_done_is_done_again_at_the_next_check(self):
+        # Nothing is known of the release then: it isn't installed, nor turned down until the next release.
+        self.configure("follower")
+        self.env.install_mac(OLD)
+        for check, show, why in (({"-n": (124, "")}, {}, "couldn't tell whether its scripts/deploy.sh runs with this "
+                                                         "Mac's /bin/bash (it took over 20 seconds)"),
+                                 ({"--help": (127, "[Errno 35] Resource temporarily unavailable")}, {},
+                                  "couldn't tell whether its scripts/deploy.sh runs with this Mac's /bin/bash ([Errno "
+                                  "35] Resource temporarily unavailable)"),
+                                 (None, {"scripts/deploy.sh": (128, "fatal: unable to read 7d1e2f3")},
+                                  "couldn't read its scripts/deploy.sh (fatal: unable to read 7d1e2f3)")):
+            self.env.deploy_check, self.env.show_fails = check, show
+            doc = self.run_once()
+            self.assertEqual(self.env.deploys, [])
+            self.assertEqual(doc["last_error"], "release %s isn't installed yet: %s; it's checked again at the next "
+                                                "check" % (NEW[:12], why))
+            self.assertFalse(self.state()["release"].get("checked"))
+        self.env.deploy_check, self.env.show_fails = None, {}
+        doc = self.run_once(5)
+        self.assertEqual((doc["mac"]["state"], doc["mac"]["commit"]), ("current", NEW))
+        self.assertTrue(self.state()["release"]["checked"])
+
     def test_rollback_is_installed_too(self):
         self.configure("hub")
         self.env.install_mac(NEW)     # what's installed is newer than the release
@@ -720,10 +848,11 @@ class Hub(UpdaterTest):
         self.configure("hub")
         doc = self.run_once()
         self.assertEqual(len(self.env.deploys), 1)
-        call = [c for c in self.env.calls if c["argv"][0] == self.deploy_sh][0]
-        self.assertEqual(call["argv"], [self.deploy_sh, "--branch", "release", "--expect", NEW, "--xcode-signing", "mac", "share",
-                                        "iphone", "--keep-iphone", os.path.join(self.builds, NEW), "--no-launch",
-                                        "--results", self.results])
+        call = self.deploy_calls()[0]
+        # With macOS's bash, which its release check read it with (and which needs no execute bit on it).
+        self.assertEqual(call["argv"], ["/bin/bash", self.deploy_sh, "--branch", "release", "--expect", NEW,
+                                        "--xcode-signing", "mac", "share", "iphone", "--keep-iphone",
+                                        os.path.join(self.builds, NEW), "--no-launch", "--results", self.results])
         self.assertEqual(call["cwd"], self.env.repo)
         self.assertEqual(call["timeout"], 3 * 3600)
         self.assertRegex(call["output"], re.escape(self.env.logs) + r"/deploy-20261104T120000Z\.log$")
@@ -1038,20 +1167,125 @@ class Hub(UpdaterTest):
         self.run_once()
         self.assertEqual(sorted(os.listdir(self.builds)), sorted([NEW, "notes.txt"]))
 
-    def test_courtesy_postpones_the_mac_but_not_the_iphones(self):
+    def test_courtesy_postpones_the_iphones_with_the_mac(self):
+        # The iPhones get a release once its Mac app built here (as the Apple TVs and TestFlight do): while the Mac
+        # app is left alone, nothing is built, so they wait too, and get it with the Mac app's build.
         self.configure("hub")
+        self.env.release = OLD
+        self.run_once()                        # (the iPhones are known from the build before)
+        self.env.release = NEW
         self.busy()
-        doc = self.run_once()
-        self.assertEqual(self.env.deploys, [self.deploy_args("--branch", "release", "--expect", NEW, "--xcode-signing", "iphone",
-                                                             "--keep-iphone", os.path.join(self.builds, NEW),
-                                                             "--no-launch")])
+        doc = self.run_once(5)
+        self.assertEqual(self.env.deploys, [self.hub_args(OLD)])
         self.assertEqual(doc["mac"]["state"], "postponed")
         self.assertIn("Woodruff Family isn't in use", doc["mac"]["detail"])
-        self.assertEqual(self.phone(doc, P1)["state"], "current")
+        for udid in (P1, P2):
+            self.assertEqual((self.phone(doc, udid)["state"], self.phone(doc, udid)["detail"]),
+                             ("pending", "Waiting for the Mac app to build."))
         self.env.idle_ns = 300 * 10 ** 9       # nobody touched it for 5 minutes
-        doc = self.run_once(5)
-        self.assertEqual(self.env.deploys[-1], self.hub_args(iphone=False))
+        doc = self.run_once(10)
+        self.assertEqual(self.env.deploys[1:], [self.hub_args()])
         self.assertEqual(doc["mac"]["state"], "current")
+        self.assertEqual([(self.phone(doc, udid)["state"], self.phone(doc, udid)["commit"]) for udid in (P1, P2)],
+                         [("current", NEW), ("current", NEW)])
+
+    def test_a_release_whose_mac_app_doesnt_build_goes_to_no_iphone_nor_the_install_link(self):
+        # The Mac Studio's build is the release's gate: when its Mac app doesn't build, nothing is installed anywhere.
+        # The iPhone app built in the same deploy.sh run is kept, and waits with the Apple TVs and TestFlight.
+        self.link_ready()
+        self.configure("hub", testflight=True, appletv=True)
+        made = self.env.deploy
+        self.mac_builds = True
+
+        def deploy(env, opts):
+            if "testflight" in opts["parts"]:
+                return [("testflight", "ok", opts["expect"], "Uploaded build %d." % env.counts[opts["expect"]])]
+            if "mac" in opts["parts"] and not self.mac_builds:
+                rows = made(env, dict(opts, parts=[p for p in opts["parts"] if p not in ("mac", "share")]))
+                return [("mac", "failed", opts["expect"], "the Mac app didn't build or verify (log x); /Applications/"
+                                                          "Woodruff Family.app wasn't touched"),
+                        ("share", "skipped", opts["expect"], "not shared: the Mac app wasn't installed and running "
+                                                             "here")] + rows
+            return made(env, opts)
+        self.env.deploy = deploy
+        self.env.release = OLD
+        self.run_once()                        # everything on the release before
+        deploys, uploads = len(self.env.deploys), len(self.env.gh_uploads)
+        self.env.release = NEW
+        self.mac_builds = False
+        mark = len(self.env.calls)
+        doc = self.run_once(10)
+        self.assertEqual(self.env.deploys[deploys:], [self.hub_args()])
+        self.assertTrue(os.path.isdir(os.path.join(self.builds, NEW, "Woodruff Family.app")))   # kept
+        self.assertEqual([c for c in self.env.calls[mark:] if c["argv"][1:5] == ["devicectl", "device", "install", "app"]],
+                         [])
+        for udid in (P1, P2):
+            phone = self.phone(doc, udid)
+            self.assertEqual((phone["state"], phone["commit"], phone["detail"]),
+                             ("pending", OLD, "Waiting for the Mac app to build."))
+        self.assertEqual(len(self.env.gh_uploads), uploads)
+        self.assertEqual((doc["link"]["commit"], doc["link"]["state"]), (OLD, "ok"))
+        self.assertEqual((doc["testflight"]["commit"], doc["testflight"]["state"]), (OLD, "ok"))
+        self.assertEqual([(tv["state"], tv["commit"]) for tv in doc["appletvs"]], [("pending", OLD), ("pending", OLD)])
+        self.assertEqual(doc["mac"]["state"], "failed")
+        # A passing error: at its next try it builds, and everything gets it, the iPhones from the copy kept before.
+        self.mac_builds = True
+        doc = self.run_once(25)
+        self.assertEqual(self.env.deploys[deploys + 1:], [
+            self.hub_args(iphone=False), self.tv_args(),
+            self.deploy_args("--branch", "release", "--expect", NEW, "--xcode-signing", "testflight")])
+        self.assertEqual([(self.phone(doc, udid)["state"], self.phone(doc, udid)["commit"]) for udid in (P1, P2)],
+                         [("current", NEW), ("current", NEW)])
+        self.assertEqual((doc["link"]["commit"], doc["link"]["state"]), (NEW, "ok"))
+        self.assertEqual(len(self.env.gh_uploads), uploads + 3)
+        self.assertEqual([(tv["state"], tv["commit"]) for tv in doc["appletvs"]], [("current", NEW), ("current", NEW)])
+        self.assertEqual((doc["testflight"]["commit"], doc["testflight"]["state"]), (NEW, "ok"))
+
+    def test_a_rollback_reaches_iphones_that_got_the_bad_build_from_testflight(self):
+        # OLD (build 1200) is good and NEW (1234) bad. Both iPhones were away while the Mac Studio had NEW, and got it
+        # from TestFlight. Rolled back to OLD with them home again: their records still named OLD, so OLD's iPhone app
+        # wasn't built again (its kept copy went with NEW), and they kept the bad build.
+        self.configure("hub")
+        self.env.release = OLD
+        doc = self.run_once()
+        self.assertEqual([self.phone(doc, udid)["commit"] for udid in (P1, P2)], [OLD, OLD])
+        self.env.release = NEW
+        for device in self.env.devices:
+            device["tunnel"] = "unavailable"
+        doc = self.run_once(10)
+        self.assertEqual([self.phone(doc, udid)["state"] for udid in (P1, P2)], ["unreachable", "unreachable"])
+        self.env.phone_has.update({P1: 1234, P2: 1234})              # TestFlight
+        self.env.release = OLD
+        for device in self.env.devices:
+            device["tunnel"] = "connected"
+        doc = self.run_once(40)
+        self.assertEqual(self.env.deploys[2:], [self.hub_args(OLD)])   # the iPhones' build again, with the Mac's
+        self.assertEqual(self.env.phone_has, {P1: 1200, P2: 1200})
+        for udid in (P1, P2):
+            phone = self.phone(doc, udid)
+            self.assertEqual((phone["state"], phone["commit"], phone["detail"]), ("current", OLD, "Up to date."))
+        # Up to date then: nothing more is built.
+        self.run_once(45)
+        self.assertEqual(len(self.env.deploys), 3)
+
+    def test_a_rollback_leaves_an_iphone_that_has_its_build(self):
+        # One of them never got the bad build: it's asked which build it has, and left as it is.
+        self.configure("hub")
+        self.env.release = OLD
+        self.run_once()
+        self.env.release = NEW
+        self.env.devices[0]["tunnel"] = self.env.devices[1]["tunnel"] = "unavailable"
+        self.run_once(10)
+        self.env.phone_has[P2] = 1234                                 # only Mia's got it, from TestFlight
+        self.env.release = OLD
+        self.env.devices[0]["tunnel"] = self.env.devices[1]["tunnel"] = "connected"
+        mark = len(self.env.calls)
+        doc = self.run_once(40)
+        installs = [c["argv"][6] for c in self.env.calls[mark:] if c["argv"][1:5] == ["devicectl", "device", "install",
+                                                                                       "app"]]
+        self.assertEqual(installs, [P2])
+        self.assertEqual([self.phone(doc, udid)["state"] for udid in (P1, P2)], ["current", "current"])
+        self.assertIn("iPhone Blake’s iPhone: already has %s" % OLD[:12], self.log_text())
 
     # ------------------------------------------------------------------ the install link
 
@@ -1180,7 +1414,7 @@ class IPhoneFilms(UpdaterTest):
     def test_kept_by_deploy_sh_and_installed_by_the_updater(self):
         doc = self.run_once()
         self.assertEqual(self.env.deploys, [self.hub_args()])      # deploy.sh's options as they were
-        call = [c for c in self.env.calls if c["argv"][0] == self.deploy_sh][0]
+        call = self.deploy_calls()[0]
         self.assertEqual(call["env"]["WOODRUFF_DEPLOY_KEEP_IPHONE_ONLY"], "1")
         # Each iPhone is asked which build it has and for Woodruff's settings (each written to a temporary file), then
         # given the kept copy.
@@ -1288,7 +1522,7 @@ class IPhoneFilms(UpdaterTest):
         self.assertEqual(self.env.deploys[-1], self.deploy_args(
             "--branch", "release", "--expect", NEW, "--xcode-signing", "iphone", "--keep-iphone",
             os.path.join(self.builds, NEW), "--no-launch"))
-        call = [c for c in self.env.calls if c["argv"][0] == self.deploy_sh][-1]
+        call = self.deploy_calls()[-1]
         self.assertEqual(call["env"]["WOODRUFF_DEPLOY_KEEP_IPHONE_ONLY"], "1")
         self.assertEqual(self.phone(doc, P1)["state"], "current")
         self.assertEqual(self.phone(doc, P2)["state"], "waiting")
@@ -2195,7 +2429,7 @@ class Follower(UpdaterTest):
         self.assertEqual(self.env.deploys, [])
         doc = self.run_once(30)   # still in use, but that was the 7th check in a row: no more waiting
         self.assertEqual(self.env.deploys, [self.shared_args()])
-        call = [c for c in self.env.calls if c["argv"][0] == self.deploy_sh][0]
+        call = self.deploy_calls()[0]
         self.assertNotIn("WOODRUFF_DEPLOY_IDLE_UNTIL", call["env"])
         self.assertNotIn("WOODRUFF_DEPLOY_IDLE_FOR", call["env"])
         self.assertEqual(doc["mac"]["state"], "current")
@@ -2220,7 +2454,7 @@ class Follower(UpdaterTest):
         os.utime(request, (T0.timestamp(), T0.timestamp()))
         doc = self.run_once(0)
         self.assertEqual(self.env.deploys, [self.shared_args()])
-        call = [c for c in self.env.calls if c["argv"][0] == self.deploy_sh][0]
+        call = self.deploy_calls()[0]
         self.assertNotIn("WOODRUFF_DEPLOY_IDLE_UNTIL", call["env"])
         self.assertNotIn("WOODRUFF_DEPLOY_IDLE_FOR", call["env"])
         self.assertEqual(doc["mac"]["state"], "current")
@@ -2277,6 +2511,82 @@ class Follower(UpdaterTest):
         self.assertEqual((doc["mac"]["state"], doc["mac"]["commit"]), ("current", NEWER))
         self.run_once(10)
         self.assertEqual(len(self.env.deploys), 2)
+
+
+# ----------------------------------------------------------------------------------------- the quick looks
+
+
+class QuickLooks(UpdaterTest):
+    """After its check a run stays a few minutes, looking every minute for a new release, or for the shared build a
+    follower waits for, or for Check for Updates Now (launchd starts no other run while it's alive)."""
+
+    def setUp(self):
+        super().setUp()
+        self.during = {}                # quick look (1, 2, 3) -> what happens during it
+        self.looks = 0
+        real = self.env.sleep
+
+        def sleep(seconds):
+            real(seconds)
+            if seconds == updater.QUICK_LOOK_SECONDS:
+                self.looks += 1
+                if self.looks in self.during:
+                    self.during[self.looks]()
+        self.env.sleep = sleep
+
+    def shared_args(self, commit=NEW):
+        return self.deploy_args("--branch", "release", "--expect", commit, "mac-shared", "--wait", "0")
+
+    def press_now(self):
+        request = self.press(0)
+        stamp = self.env.clock.timestamp()
+        os.utime(request, (stamp, stamp))
+
+    def looking(self, minutes, looks=3):
+        """One run, from that many minutes on, with its quick looks."""
+        self.env.quick_looks = looks
+        try:
+            return self.run_once(minutes)
+        finally:
+            self.env.quick_looks = 0
+
+    def test_a_press_during_a_quick_look_checks_at_once(self):
+        # Mac Studio 2's shared build failed to copy, so its next try is 15 minutes on. Pressed during the run that
+        # started 5 minutes on, it did nothing for minutes: the run never looked at the press again, and judged it by
+        # the time its check began, so one more than a minute later never counted.
+        self.configure("follower")
+        self.env.install_mac(OLD)
+        self.env.deploy = lambda env, opts: [("mac-shared", "failed", opts["expect"], "copying the zip failed")]
+        self.run_once()
+        self.env.deploy = all_ok
+        self.during[2] = self.press_now
+        doc = self.looking(5)
+        self.assertEqual(self.env.deploys, [self.shared_args()] * 2)
+        self.assertEqual((doc["mac"]["state"], doc["mac"]["commit"]), ("current", NEW))
+        self.assertEqual(self.env.slept, [60, 60, 60])
+        self.assertFalse(os.path.exists(updater.paths(self.env)["request"]))   # one press, one more try
+
+    def test_a_press_the_check_answered_starts_no_other(self):
+        self.configure("follower")
+        self.env.install_mac(OLD)
+        self.env.deploy = lambda env, opts: [("mac-shared", "failed", opts["expect"], "copying the zip failed")]
+        self.run_once()
+        self.press(5)
+        doc = self.looking(5)
+        self.assertEqual(len(self.env.deploys), 2)        # the press's try, and no more
+        self.assertEqual(doc["mac"]["state"], "failed")
+        self.assertFalse(os.path.exists(updater.paths(self.env)["request"]))
+
+    def test_a_new_release_seen_in_a_quick_look_is_installed_at_once(self):
+        self.configure("follower")
+        self.run_once()
+
+        def released():
+            self.env.release = NEWER
+        self.during[1] = released
+        doc = self.looking(5)
+        self.assertEqual(self.env.deploys[-1], self.shared_args(NEWER))
+        self.assertEqual((doc["mac"]["state"], doc["mac"]["commit"]), ("current", NEWER))
 
 
 # ------------------------------------------------------------------------------------------- status.json
@@ -2485,7 +2795,7 @@ class Logs(UpdaterTest):
         self.run_once(0)
         mark = len(self.env.calls)
         self.run_once(30)     # looks for the shared build, then builds: two deploy.sh runs in the same second
-        outputs = [c["output"] for c in self.env.calls[mark:] if c["argv"][0] == self.deploy_sh]
+        outputs = [c["output"] for c in self.deploy_calls(mark)]
         self.assertEqual(len(outputs), 2)
         self.assertEqual(len(set(outputs)), 2)
         self.assertTrue(outputs[1].endswith("deploy-20261104T123000Z-2.log"), outputs)
@@ -2538,6 +2848,26 @@ class Commands(UpdaterTest):
         self.assertEqual((config["role"], config["build_fallback"], config["interval"]), ("hub", False, 300))
         with open(os.path.join(self.env.agents, "com.woodruff.family.updater.plist"), "rb") as handle:
             self.assertEqual(plistlib.load(handle)["StartInterval"], 300)
+
+    def test_installing_again_keeps_what_was_added_to_config_json(self):
+        # The README turns the install link and TestFlight off in config.json: installing again (as the README's set-up
+        # says) wrote it afresh, and the next release was published and uploaded again.
+        self.assertEqual(self.main("install", "--role", "hub")[0], 0)
+        config = os.path.join(self.support, "config.json")
+        added = dict(updater.read_json(config), install_link=False, testflight=False, appletv=False)
+        updater.write_json(config, added)
+        status, out, _ = self.main("install", "--role", "follower", "--build-fallback", "--interval", "600")
+        self.assertEqual(status, 0, out)
+        self.assertEqual(updater.read_json(config), {
+            "role": "follower", "build_fallback": True, "repo": self.env.repo,
+            "remote": "https://github.com/Blakew316/Woodrufffamily.git", "branch": "release", "interval": 600,
+            "install_link": False, "testflight": False, "appletv": False})
+        # One that can't be read is written afresh.
+        with open(config, "w") as handle:
+            handle.write("{not json")
+        self.assertEqual(self.main("install", "--role", "hub")[0], 0)
+        self.assertEqual(sorted(updater.read_json(config)), ["branch", "build_fallback", "interval", "remote", "repo",
+                                                             "role"])
 
     def test_install_retries_bootstrap_and_says_when_it_cant(self):
         self.env.launchctl_status = {"bootout": 3, "bootstrap": [5, 0]}

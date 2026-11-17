@@ -130,17 +130,44 @@ class DeployOptions(DeployHarness):
         self.assertEqual(self.rows(results), [["tv-build", "failed", WANT, why]])
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "kept-tv")))
 
-    def test_expect_mismatch_after_a_detached_checkout(self):
+    def test_expect_mismatch_stops_before_the_checkout_moves(self):
+        # origin/release moved on (a newer release) while the updater asked for this one: the newer one isn't checked
+        # out, so its deploy.sh and updater.py never run here before the updater has checked them.
         open(os.path.join(self.fake, "has-branch"), "w").close()
         status, out = self.deploy("--branch", "release", "--expect", WANT, "mac-shared", "--wait", "0", "--results",
                                   "r.tsv", cwd=os.path.join(self.tmp, "elsewhere"))
         self.assertEqual(status, 1, out)
-        self.assertIn("at abc1234 Weather on the Mac (build 412)", out)
+        why = "origin/release is at %s, not %s (--expect), so nothing was built" % (HEAD, WANT)
+        self.assertIn("PROBLEM: " + why, out)
         rows = self.rows(os.path.join(self.tmp, "elsewhere", "r.tsv"))   # a relative path is from where it ran
-        self.assertEqual(rows, [["mac-shared", "failed", HEAD, "the checkout is at %s, not %s (--expect), so nothing "
-                                                               "was built" % (HEAD, WANT)]])
+        self.assertEqual(rows, [["mac-shared", "failed", WANT, why]])
+        self.assertIn("git [fetch] [origin] [+refs/heads/release:refs/remotes/origin/release]", self.calls())
+        self.assertFalse(any(line.startswith(("git [checkout]", "git [pull]")) for line in self.calls()), self.calls())
+        self.assertNotIn("at abc1234 Weather on the Mac", out)
+
+    def test_expect_that_matches_checks_out(self):
+        # Asked for by a prefix in capitals: the checkout moves to it, and the deploy goes on (here to mac-shared, which
+        # has no iCloud Drive to look in).
+        open(os.path.join(self.fake, "has-branch"), "w").close()
+        results = os.path.join(self.tmp, "results.tsv")
+        status, out = self.deploy("--branch", "release", "--expect", HEAD[:12].upper(), "mac-shared", "--wait", "0",
+                                  "--results", results)
         self.assertIn("git [checkout] [--detach] [refs/remotes/origin/release]", self.calls())
-        self.assertFalse(any(line.startswith("git [pull]") for line in self.calls()))
+        self.assertIn("at abc1234 Weather on the Mac (build 412)", out)
+        self.assertIn("matches --expect %s" % HEAD[:12].upper(), out)
+        self.assertEqual([r[:3] for r in self.rows(results)], [["mac-shared", "failed", HEAD]])
+        self.assertIn("iCloud Drive isn't on", self.rows(results)[0][3])
+
+    def test_nothing_built_says_so_for_testflight_too(self):
+        # It said nothing before, and the updater could only say "deploy.sh stopped without saying how it went".
+        open(os.path.join(self.fake, "has-branch"), "w").close()
+        results = os.path.join(self.tmp, "results.tsv")
+        status, out = self.deploy("--branch", "release", "--expect", WANT, "--xcode-signing", "testflight",
+                                  "--results", results)
+        self.assertEqual(status, 1, out)
+        self.assertEqual(self.rows(results), [
+            ["testflight", "failed", WANT, "origin/release is at %s, not %s (--expect), so nothing was built"
+             % (HEAD, WANT)]])
 
     def test_appends_to_results(self):
         results = os.path.join(self.tmp, "results.tsv")
@@ -191,7 +218,8 @@ TS_REFUSED = "Apple refused Time Sensitive Notifications for com.blakew316.woodr
 # "compile-error" (every build, a compile error that names timeSensitive). $FAKE/flaky: how many more builds fail as
 # Apple's servers sometimes make them, naming no entitlement. Like xcodebuild, it prints every target's entitlements, so
 # push, the app group and Time Sensitive are named in every log. An archive that fails leaves part of itself with
-# $FAKE/partial-archive; an export (the upload) leaves the exported app, and fails with $FAKE/export-fails.
+# $FAKE/partial-archive; an export (the upload) leaves the exported app, and fails with $FAKE/export-fails. The app it
+# builds says it's com.blakew316.woodruff, or what $FAKE/iphone-bundle-id says.
 XCODEBUILD = LOG + r'''
 ents=App/iOS/WoodruffFamily.entitlements
 wents=App/Widgets/WoodruffWidgetsPush.entitlements
@@ -256,7 +284,14 @@ if [ -n "$refused" ]; then
   echo "** $word FAILED **"
   exit 65
 fi
-if [ "$action" = archive ]; then mkdir -p "$archive"; else mkdir -p "build/Build/Products/Release-iphoneos/Woodruff Family.app"; fi
+if [ "$action" = archive ]; then mkdir -p "$archive"; else
+  app="build/Build/Products/Release-iphoneos/Woodruff Family.app"
+  mkdir -p "$app"
+  id=com.blakew316.woodruff
+  if [ -f "$FAKE/iphone-bundle-id" ]; then id=$(cat "$FAKE/iphone-bundle-id"); fi
+  printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<plist version="1.0"><dict>' \
+    "<key>CFBundleIdentifier</key><string>$id</string>" '</dict></plist>' >"$app/Info.plist"
+fi
 echo "** $word SUCCEEDED **"
 '''
 
@@ -292,6 +327,7 @@ class SigningRetries(DeployHarness):
         self.tool("xcrun", XCRUN)
         self.tool("xcodegen", LOG)
         self.tool("codesign", LOG)
+        self.tool("sleep", LOG)   # the pause before a build is tried once more: said, not waited for
         webrtc = os.path.join(self.repo, "scripts", "fetch_webrtc.sh")
         with open(webrtc, "w") as handle:
             handle.write('#!/bin/sh\necho "WebRTC already here"\n')
@@ -396,10 +432,10 @@ class SigningRetries(DeployHarness):
         self.assertEqual(self.xcodebuilds(), [("build", None, None, None), ("build", APP, WIDGETS, NOTIFY)])
 
     def test_iphone_without_the_notification_group_keeps_the_widgets_push(self):
+        # (Nothing is built without the widgets' push first: Apple didn't refuse it.)
         self.refuse("notify-group")
         self.iphone()
-        self.assertEqual(self.xcodebuilds(), [("build", None, None, None), ("build", APP, WIDGETS, NOTIFY),
-                                              ("build", APP, WIDGETS_PUSH, "")])
+        self.assertEqual(self.xcodebuilds(), [("build", None, None, None), ("build", APP, WIDGETS_PUSH, "")])
 
     def test_iphone_without_either(self):
         self.refuse("widgets-push", "notify-group")
@@ -442,29 +478,72 @@ class SigningRetries(DeployHarness):
         self.assertFalse(any(line.startswith("xcrun [devicectl] [device]") for line in self.calls()))
 
     def test_iphone_without_the_app_group_once_apple_refused_it(self):
+        # The app's group: the widgets' push stays in every build (Apple never refused it).
         self.refuse("app-group")
         self.iphone()
-        self.assertEqual(self.xcodebuilds(), [("build", None, None, None), ("build", APP, WIDGETS, NOTIFY),
-                                              ("build", APP, WIDGETS_PUSH, ""), ("build", APP, WIDGETS, ""),
+        self.assertEqual(self.xcodebuilds(), [("build", None, None, None), ("build", APP, WIDGETS_PUSH, ""),
                                               ("build", APP_PUSH, "", "")])
 
-    def test_iphone_never_without_an_app_group_for_another_failure(self):
-        # Two builds fail as Apple's servers can make them fail, and the log names the app group only among the
-        # entitlements it prints: nothing is built without one. Xcode's signing failed, so the Mac's own profiles are
-        # tried next (there are none here).
+    def sleeps(self):
+        return [line for line in self.calls() if line.startswith("sleep ")]
+
+    def test_iphone_after_one_glitch_is_built_again_with_everything(self):
+        # A build fails as Apple's servers can make it fail, naming no entitlement (the log names push and the app group
+        # only among the entitlements it prints): the same build once more, half a minute on, which works, and ships
+        # with nothing left out. (Built again without the widgets' push, it shipped without it; going to the Mac's own
+        # profiles instead would leave out the camera add-on, the alerts' pictures.)
+        self.flaky(1)
+        out = self.iphone()
+        self.assertEqual(self.xcodebuilds(), [("build", None, None, None)] * 2)
+        self.assertEqual(self.sleeps(), ["sleep [30]"])
+        self.assertIn("the iPhone build failed with nothing refused; building it the same way again in 30 seconds", out)
+        self.assertNotIn("without the", out)
+        self.assertNotIn("this Mac's own certificate and profiles", out)
+        self.assertEqual(len(self.iphone_installs()), 1)
+
+    def test_iphone_after_two_glitches_goes_to_the_macs_own_profiles(self):
+        # Built once more, and that fails the same way: nothing is built without anything Apple didn't refuse, and the
+        # Mac's own profiles are tried next (there are none here); the updater tries again later.
         self.flaky(2)
         out = self.failed("iphone", "--no-launch")
-        self.assertEqual(self.xcodebuilds(), [("build", None, None, None), ("build", APP, WIDGETS, NOTIFY)])
+        self.assertEqual(self.xcodebuilds(), [("build", None, None, None)] * 2)
+        self.assertEqual(self.sleeps(), ["sleep [30]"])
+        self.assertNotIn("without the", out)
         self.assertIn("signing it with this Mac's own certificate and profiles instead", out)
+        self.assertEqual([r[:2] for r in self.rows(self.results)], [["iphone-build", "failed"]])
+        self.assertEqual(self.iphone_installs(), [])
+
+    def test_iphone_not_without_the_widgets_push_after_a_glitch_once_the_add_ons_group_was_refused(self):
+        # Apple refused the camera add-on's group (so the first build isn't tried as it was again); the build without
+        # it then failed as Apple's servers can make it fail. Building without the widgets' push as well (both) would
+        # only drop what Apple never refused.
+        self.refuse("notify-group")
+        self.flaky(2)   # the first build and the one after it
+        self.failed("iphone", "--no-launch")
+        self.assertEqual(self.xcodebuilds(), [("build", None, None, None), ("build", APP, WIDGETS_PUSH, "")])
+        self.assertEqual(self.sleeps(), [])
         self.assertEqual([r[:2] for r in self.rows(self.results)], [["iphone-build", "failed"]])
 
     def test_iphone_compile_error_isnt_a_refusal(self):
-        # It names timeSensitive, but it's no signing error: not said to be Apple's refusal.
+        # It names timeSensitive, but it's no signing error: not said to be Apple's refusal, and nothing is built
+        # without an entitlement for it (it's built as it was once more, as a passing glitch at Apple would be).
         self.refuse("compile-error")
         out = self.failed("iphone", "--no-launch")
-        self.assertEqual(self.xcodebuilds(), [("build", None, None, None), ("build", APP, WIDGETS, NOTIFY)])
+        self.assertEqual(self.xcodebuilds(), [("build", None, None, None)] * 2)
         self.assertNotIn("Apple refused", out)
         self.assertNotIn("Apple refused", self.rows(self.results)[0][3])
+
+    def test_iphone_with_another_bundle_id_goes_nowhere(self):
+        # Signed by Xcode, it was kept, installed and published without the check the copy signed here has: another
+        # id would lose the TVs' pairings.
+        self.tool("ditto", LOG + 'cp -R "$1" "$2"\n')
+        with open(os.path.join(self.fake, "iphone-bundle-id"), "w") as handle:
+            handle.write("com.blakew316.woodruff.dev")
+        rows, kept, out = self.keep(works=False)
+        self.assertEqual([r[:3] for r in rows], [["iphone-build", "failed", HEAD]])
+        self.assertEqual(rows[0][3], "the built app is 'com.blakew316.woodruff.dev', not com.blakew316.woodruff")
+        self.assertEqual(self.iphone_installs(), [])
+        self.assertFalse(os.path.exists(kept))
 
     def test_testflight_time_sensitive_refused(self):
         self.refuse("time-sensitive")
@@ -791,15 +870,63 @@ class AppleTV(DeployHarness):
                           if line.startswith("xcodebuild ") and "WoodruffFamilyTV" not in line], [])
 
 
-# Woodruff Family runs while $FAKE/running is there, and the helper while $FAKE/helper-running is: pgrep finds the app,
-# deploy.sh's quit notification ends it, pkill ends either, open starts either. ditto copies (or, with -c, makes the
+# Woodruff Family runs while $FAKE/running is there, and the helper while $FAKE/helper-running is, each from its app in
+# $FAKE_APPS: pgrep finds the app, deploy.sh's quit notification ends it, pkill ends either as macOS's does (-x compares
+# the kernel's name for a process, cut to 16 characters; -f the whole command line), open starts either (one already
+# running isn't started again: open says so in $FAKE/helper-already-running). ditto copies (or, with -c, makes the
 # zip), and fails with $FAKE/ditto-fails. mv refuses to move the installed app aside ($FAKE/mv-refuses says "aside") or
 # the new one into place ("in"); rm refuses the files named in $FAKE/rm-refuses, as macOS can in iCloud Drive.
+PKILL = LOG + r'''
+exact=""
+pattern=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -x) exact=$2; shift 2 ;;
+    -f) pattern=$2; shift 2 ;;
+    -U) shift 2 ;;
+    *) shift ;;
+  esac
+done
+matches() {  # $1 = the program's name, $2 = its command line
+  if [ -n "$exact" ]; then [ "$(printf '%.16s' "$1")" = "$exact" ]; else printf '%s\n' "$2" | grep -qE -- "$pattern"; fi
+}
+found=1
+if [ -f "$FAKE/running" ] && matches "Woodruff Family" "$FAKE_APPS/Woodruff Family.app/Contents/MacOS/Woodruff Family"; then
+  rm -f "$FAKE/running"
+  found=0
+fi
+if [ -f "$FAKE/helper-running" ] &&
+  matches "Woodruff Home Helper" "$FAKE_APPS/Woodruff Home Helper.app/Contents/MacOS/Woodruff Home Helper"; then
+  rm -f "$FAKE/helper-running"
+  found=0
+fi
+exit $found
+'''
+# notifyutil -p posts a Darwin notification, which reaches this user's Woodruff ($FAKE/running) and another user's on the
+# same Mac ($FAKE/other-user-running, user 4242): each listens to the quit notification with its user's id on the end,
+# or, an app from before that ($FAKE/app-is-old, $FAKE/other-app-is-old), to the plain name.
+NOTIFYUTIL = LOG + r'''
+[ "$1" = -p ] || exit 1
+plain=com.woodruff.family.mac.quit-for-update
+if [ -f "$FAKE/app-is-old" ]; then mine=$plain; else mine="$plain.$(id -u)"; fi
+if [ -f "$FAKE/other-app-is-old" ]; then theirs=$plain; else theirs="$plain.4242"; fi
+if [ "$2" = "$mine" ]; then rm -f "$FAKE/running"; fi
+if [ "$2" = "$theirs" ]; then rm -f "$FAKE/other-user-running"; fi
+exit 0
+'''
 SWAP_TOOLS = {
     "pgrep": LOG + 'case "$*" in *"-x Woodruff Family") [ -f "$FAKE/running" ] ;; *) exit 1 ;; esac\n',
-    "notifyutil": LOG + 'rm -f "$FAKE/running"\n',
-    "pkill": LOG + 'case "$*" in *"Woodruff Home Helper") rm -f "$FAKE/helper-running" ;; *) rm -f "$FAKE/running" ;; esac\n',
-    "open": LOG + 'case "$*" in *"Woodruff Home Helper.app") touch "$FAKE/helper-running" ;; *) touch "$FAKE/running" ;; esac\n',
+    "notifyutil": NOTIFYUTIL,
+    "pkill": PKILL,
+    "open": LOG + r'''
+case "$*" in
+  *"Woodruff Home Helper.app")
+    if [ -f "$FAKE/helper-running" ]; then touch "$FAKE/helper-already-running"; fi
+    touch "$FAKE/helper-running"
+    ;;
+  *) touch "$FAKE/running" ;;
+esac
+''',
     "ditto": LOG + r'''
 if [ -f "$FAKE/ditto-fails" ]; then echo "ditto: No space left on device" >&2; exit 1; fi
 if [ "$1" = -c ]; then
@@ -871,7 +998,7 @@ class DeployFunctions(DeployHarness):
             'HELPER_INSTALLED="%s"' % self.helper,
             ""])
         env = {"PATH": self.bin + ":/usr/bin:/bin", "HOME": os.path.join(self.tmp, "home"), "FAKE": self.fake,
-               "TMPDIR": os.path.join(self.tmp, "t"), "HEAD": HEAD, "LANG": "C"}
+               "TMPDIR": os.path.join(self.tmp, "t"), "HEAD": HEAD, "LANG": "C", "FAKE_APPS": self.apps}
         env.update(environ)
         proc = subprocess.run([BASH, "-c", setup + script], cwd=self.repo, env=env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
@@ -941,6 +1068,30 @@ class DeployFunctions(DeployHarness):
                 rows = self.rows(self.results)
                 self.assertEqual([r[:3] for r in rows], [["mac", "failed", HEAD]])
                 self.assertTrue(rows[0][3].startswith(why), rows[0][3])
+
+    def test_the_quit_notification_is_for_this_users_app_only(self):
+        # A Darwin notification reaches every user's Woodruff on a Mac, and only this user's is opened again: this
+        # user's name first, which only this user's Woodruff listens to, then the plain one for an app from before that.
+        # Such an app quits at once as it always did, another user's too until it has the update.
+        self.tool("id", LOG + 'echo 501\n')
+        name = "com.woodruff.family.mac.quit-for-update"
+        for old, other_old, other_quits in ((False, False, False), (True, False, False), (False, True, True)):
+            with self.subTest(this_users_app_is_old=old, other_users_app_is_old=other_old):
+                self.forget(os.path.join(self.fake, "calls.log"), os.path.join(self.fake, "app-is-old"),
+                            os.path.join(self.fake, "other-app-is-old"))
+                self.flag("running")
+                self.flag("other-user-running")
+                if old:
+                    self.flag("app-is-old")
+                if other_old:
+                    self.flag("other-app-is-old")
+                status, out = self.bash('quit_mac_app "$LOGDIR/quit.log"')
+                self.assertEqual(status, 0, out)
+                self.assertEqual([line for line in self.calls() if line.startswith("notifyutil ")],
+                                 ["notifyutil [-p] [%s.501]" % name, "notifyutil [-p] [%s]" % name])
+                self.assertFalse(self.flagged("running"))
+                self.assertEqual(self.flagged("other-user-running"), not other_quits)
+                self.assertFalse([line for line in self.calls() if line.startswith(("osascript ", "pkill "))])
 
     def test_an_app_that_wasnt_running_isnt_opened_by_a_failed_install(self):
         self.flag("ditto-fails")
@@ -1030,6 +1181,35 @@ echo "** BUILD SUCCEEDED **"
                 self.assertTrue(self.flagged("helper-running"))
                 self.assertIn(said, out)
                 self.assertFalse(os.path.exists(os.path.join(self.apps, "Woodruff Home Helper.new.app")))
+
+    def killed_by_path(self):
+        return "pkill [-U] [%d] [-f] [%s/Contents/MacOS/]" % (os.getuid(), self.helper)
+
+    def test_the_running_helper_is_quit_by_its_path(self):
+        # macOS's pkill -x compares a process's name cut to 16 characters ("Woodruff Home He"): by its whole name the
+        # helper was never quit, so the new one didn't start, and the old one ran on from a bundle deleted under it.
+        self.flag("running")
+        status, out = self.put_helper()
+        self.assertEqual(status, 0, out)
+        self.assertEqual(self.killed(), [self.killed_by_path()])
+        self.assertFalse(self.flagged("helper-already-running"))   # quit before the new one was opened
+        self.assertTrue(self.flagged("helper-running"))             # which runs now
+        self.assertTrue(self.flagged("running"))                    # and the Mac app is left alone
+
+    def test_a_helper_this_mac_wont_open_is_quit_by_its_path_and_taken_out(self):
+        # (On a Mac that installs the shared builds: one its signing profile doesn't list.)
+        self.app(self.helper, "old", "com.woodruff.family.homehelper")
+        self.flag("helper-running")
+        self.flag("running")
+        self.shared("Woodruff Home Helper %s.zip" % HEAD[:12], "a zip")
+        status, out = self.bash("helper_runs_here() { return 1; }\nicloud_here() { return 1; }\nsleep() { :; }\n"
+                                "install_shared_helper")
+        self.assertEqual(status, 0, out)
+        self.assertEqual(self.killed(), [self.killed_by_path()])
+        self.assertFalse(self.flagged("helper-running"))
+        self.assertFalse(os.path.exists(self.helper))
+        self.assertTrue(self.flagged("running"))
+        self.assertIn("still coming down from iCloud Drive", out)
 
     # ------------------------------------------------------------------ the builds shared in iCloud Drive
 

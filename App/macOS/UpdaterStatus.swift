@@ -284,13 +284,18 @@ final class UpdaterStatus {
     }
 }
 
+/// A Darwin notification reaches every user's Woodruff on this Mac, so each listens to its own user's name: deploy.sh
+/// posts the one of the user it's updating, then the plain one (without the user's id) for an app from before this,
+/// which this one doesn't listen to.
+private let quitForUpdateName = "com.woodruff.family.mac.quit-for-update.\(getuid())"
+
 /// Registered the first time listenForQuit() reads it (a global is set up only once). The callback is a C function, so
 /// it captures nothing: it quits Woodruff on the main queue.
 private let quitForUpdateObserver: Void = CFNotificationCenterAddObserver(
     CFNotificationCenterGetDarwinNotifyCenter(),
     nil,
     { _, _, _, _, _ in DispatchQueue.main.async { MainActor.assumeIsolated { NSApp.terminate(nil) } } },
-    "com.woodruff.family.mac.quit-for-update" as CFString,
+    quitForUpdateName as CFString,
     nil,
     .deliverImmediately)
 

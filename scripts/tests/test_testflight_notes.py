@@ -1,9 +1,13 @@
+import io
 import os
 import sys
 import unittest
+from contextlib import redirect_stdout
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import testflight_notes as tn  # noqa: E402
+import testflight_doctor as doctor  # noqa: E402
 
 
 class NotesTests(unittest.TestCase):
@@ -55,6 +59,22 @@ class SignatureTests(unittest.TestCase):
 
     def test_b64url(self):
         self.assertEqual(tn.b64url(b"\xff\xfe"), "__4")
+
+
+class DoctorTests(unittest.TestCase):
+    """testflight_doctor.py, with App Store Connect stood in for: nothing is asked of Apple."""
+
+    def test_deep_says_what_couldnt_be_read(self):
+        # Reading the app's info failed: --deep handed the error itself to say(), and stopped with a TypeError.
+        def call(key, method, path):
+            if "/appInfos" in path:
+                raise RuntimeError("HTTP 403: FORBIDDEN_ERROR")
+            return {"data": []}
+        out = io.StringIO()
+        with mock.patch.object(doctor.asc, "call", call), redirect_stdout(out):
+            doctor.deep("key", "1234567890", {"attributes": {"name": "Woodruff Family"}}, [])
+        self.assertIn("App infos: {'error': 'HTTP 403: FORBIDDEN_ERROR'}\n", out.getvalue())
+        self.assertIn("--- end deep ---", out.getvalue())
 
 
 if __name__ == "__main__":
