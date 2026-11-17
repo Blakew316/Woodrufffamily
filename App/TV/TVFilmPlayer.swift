@@ -673,6 +673,9 @@ final class OwnPlayer {
             Diagnostics.shared.notePlayback("\(play.title), the app’s own player: out of room, so it’s let go of and opened again from \(Int(again.start)) s in")
             report()
             closeForAnother(keepDisplay: true)
+            // Still a film on screen for the Mac Studio's updater (`PlayCrumb`), through the moment until it's open
+            // again: closing it took the note away, and an update could come in between.
+            PlayCrumb.note(again.title, "opening", detail: PlayCrumb.memoryLeft)
             ImageStore.shared.memory.empty()
             BlurStore.empty()
             Task { @MainActor in
