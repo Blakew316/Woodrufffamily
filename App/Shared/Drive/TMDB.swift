@@ -2,7 +2,9 @@ import Foundation
 import WoodruffKit
 
 /// TMDB, for the posters, stories, ratings and episode names, as the TV looks them up (Tmdb.kt): the same searches,
-/// the same picks, and answers kept on this device for good (so a title is looked up once, and shows offline).
+/// the same picks, and answers kept on this device (so a title is looked up once, and shows offline). A match and a
+/// title's details are kept for good; "no match" and a season's episodes are asked again a week on (TMDB adds films,
+/// and names a season's later episodes as they air), a season behind the answer already kept.
 @MainActor
 final class TMDB {
     static let shared = TMDB()
@@ -41,6 +43,9 @@ final class TMDB {
         var hits: [String: Hit?] = [:]
         var details: [String: Details] = [:]
         var seasons: [String: [String: EpisodeMeta]] = [:]
+        /// When each "no match" ("h|" and its search) and each season ("s|" and its key) was last asked, in seconds
+        /// since 1970. Answers kept from before these were noted count as a week old.
+        var asked: [String: Double]?
     }
     private var cache: Cache
     private var dirty = false
@@ -53,6 +58,27 @@ final class TMDB {
     /// At most six questions to TMDB at a time (the TV's limit).
     private var running = 0
     private var waiting: [CheckedContinuation<Void, Never>] = []
+    /// Seasons being asked again behind the answer kept.
+    private var renewing: Set<String> = []
+
+    /// Why TMDB last turned the app away (its key refused, TMDB itself down), for Settings → Watch: nil once it answers
+    /// again, and for a key other than the one it refused.
+    var problem: String? { problemKey == Self.key ? problemText : nil }
+    private var problemText: String?
+    private var problemKey: String?
+
+    /// How long "no match" and a season's episodes are kept before they're asked again.
+    private static let keptFor: Double = 7 * 86_400
+
+    private func fresh(_ k: String) -> Bool {
+        guard let at = cache.asked?[k] else { return false }
+        return Date().timeIntervalSince1970 - at < Self.keptFor
+    }
+
+    private func stamp(_ k: String) {
+        if cache.asked == nil { cache.asked = [:] }
+        cache.asked?[k] = Date().timeIntervalSince1970
+    }
 
     private init() {
         cache = Self.early.take() ?? Cache()
@@ -92,7 +118,23 @@ final class TMDB {
         r.setValue("application/json", forHTTPHeaderField: "Accept")
         if bearer { r.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
         r.timeoutInterval = 20
-        return try await Self.fetch(r).json
+        do {
+            let answer = try await Self.fetch(r)
+            if problemText != nil { problemText = nil; problemKey = nil }
+            return answer.json
+        } catch let refused as Refused {
+            // Said in Settings → Watch (it said "On" whatever TMDB answered, with no posters anywhere).
+            if refused.general { problemText = refused.errorDescription; problemKey = key }
+            throw refused
+        }
+    }
+
+    /// TMDB's answer when it wasn't one: its status.
+    private struct Refused: LocalizedError {
+        let code: Int
+        var errorDescription: String? { code == 401 ? "TMDB didn’t accept the key." : "TMDB answered \(code)." }
+        /// About TMDB itself (the key refused, TMDB down), not one question (a season it doesn't have).
+        var general: Bool { code == 401 || code == 403 || code >= 500 }
     }
 
     /// TMDB's answer, read off the main actor and then only handed over. A title's details carry its whole cast and
@@ -106,7 +148,7 @@ final class TMDB {
     nonisolated private static func fetch(_ r: URLRequest) async throws -> Answer {
         let (d, resp) = try await URLSession.shared.data(for: r)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        guard code == 200 else { throw GoogleDrive.Failure(code == 401 ? "TMDB didn’t accept the key." : "TMDB answered \(code).") }
+        guard code == 200 else { throw Refused(code: code) }
         return Answer(json: (try? JSONSerialization.jsonObject(with: d) as? [String: Any]) ?? [:])
     }
 
@@ -115,12 +157,14 @@ final class TMDB {
     /// The film or show for [title] ([year] when the file name gave one), or nil when TMDB has none.
     func find(_ title: String, year: Int?, tv: Bool) async -> Hit? {
         let k = "\(tv ? "t" : "m"):\(title.lowercased()):\(year.map(String.init) ?? "")"
-        if let kept = cache.hits[k] { return kept }
+        // A match is kept for good; "no match" for a week (TMDB may have the title by then).
+        if let kept = cache.hits[k], kept != nil || fresh("h|" + k) { return kept }
         guard Self.key != nil else { return nil }
         do {
             var hit = try await search(title, year: year, tv: tv)
             if hit == nil, year != nil { hit = try await search(title, year: nil, tv: tv) }
             cache.hits[k] = .some(hit)
+            if hit == nil { stamp("h|" + k) } else { cache.asked?["h|" + k] = nil }
             save()
             return hit
         } catch { return nil }   // asked again next time
@@ -174,11 +218,31 @@ final class TMDB {
         return d
     }
 
-    /// A season's episodes by number.
+    /// A season's episodes by number: as kept, asked again behind that once it's a week old (a season still airing
+    /// got no names for its later episodes, ever); asked now when nothing is kept.
     func season(_ tvID: Int, _ n: Int) async -> [Int: EpisodeMeta] {
         let k = "\(tvID):\(n)"
-        if let kept = cache.seasons[k] { return Dictionary(uniqueKeysWithValues: kept.compactMap { k, v in Int(k).map { ($0, v) } }) }
-        guard let j = try? await get("tv/\(tvID)/season/\(n)") else { return [:] }
+        if let kept = cache.seasons[k] {
+            if !fresh("s|" + k), !renewing.contains(k) {
+                renewing.insert(k)
+                Task {
+                    _ = await self.askSeason(tvID, n)
+                    self.renewing.remove(k)
+                }
+            }
+            return Self.numbered(kept)
+        }
+        return Self.numbered(await askSeason(tvID, n) ?? [:])
+    }
+
+    private static func numbered(_ m: [String: EpisodeMeta]) -> [Int: EpisodeMeta] {
+        Dictionary(uniqueKeysWithValues: m.compactMap { k, v in Int(k).map { ($0, v) } })
+    }
+
+    /// A season's episodes as TMDB has them now (and kept), or nil when it couldn't be asked.
+    private func askSeason(_ tvID: Int, _ n: Int) async -> [String: EpisodeMeta]? {
+        let k = "\(tvID):\(n)"
+        guard let j = try? await get("tv/\(tvID)/season/\(n)") else { return nil }
         var out: [String: EpisodeMeta] = [:]
         for e in j["episodes"] as? [[String: Any]] ?? [] {
             guard let num = (e["episode_number"] as? NSNumber)?.intValue else { continue }
@@ -194,8 +258,9 @@ final class TMDB {
                                            runtime: (e["runtime"] as? NSNumber)?.doubleValue)
         }
         cache.seasons[k] = out
+        stamp("s|" + k)
         save()
-        return Dictionary(uniqueKeysWithValues: out.compactMap { k, v in Int(k).map { ($0, v) } })
+        return out
     }
 
     // MARK: Genres (TMDB's fixed lists; a show's combined ones split, as on the TV)
