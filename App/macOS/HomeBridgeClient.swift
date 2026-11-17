@@ -184,6 +184,15 @@ final class HomeBridgeClient {
 
     // MARK: Changes
 
+    /// Has the helper ask Apple Home again, as the iPhone app asks it itself: one accessory ([device]: its page or
+    /// controls just opened, or pulled down), every accessory from the start ([reload]: Devices pulled down, Look
+    /// Again), else every value. (The Mac never asked: a value Apple Home didn't send the helper by itself stayed
+    /// wrong until the next change.) What comes of it arrives with the next look, every couple of seconds.
+    func refresh(device: String? = nil, reload: Bool = false) {
+        guard loop != nil else { return }
+        Task { _ = await post("/refresh", HomeBridge.RefreshRequest(id: device, reload: reload ? true : nil)) }
+    }
+
     func send(device id: String, _ command: DeviceCommand) {
         Task {
             let ok = await post("/device", HomeBridge.DeviceRequest(id: id, command: command))

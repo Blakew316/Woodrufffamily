@@ -300,6 +300,8 @@ struct DeviceDetailView: View {
     private func reread(_ d: HomeDevice) async {
         #if os(iOS) || os(tvOS)
         if d.source == "home" { HomeKitLights.shared.refresh(device: d.id) }
+        #else
+        if d.source == "home" { HomeBridgeClient.shared.refresh(device: d.id) }
         #endif
         if d.source == "smartthings" { await SmartThings.shared.refresh(device: d.id) }
         if d.source == "dreo" { await Dreo.shared.refresh(full: false) }
@@ -406,6 +408,8 @@ struct DevicesListView: View {
         .refreshable {
             #if os(iOS) || os(tvOS)
             HomeKitLights.shared.reload()
+            #else
+            HomeBridgeClient.shared.refresh(reload: true)
             #endif
             // Everything listed here, the fans too.
             async let samsung: Void = SmartThings.shared.refresh(full: true)
@@ -533,6 +537,8 @@ struct ThermostatControls: View {
             let source = device.source
             #if os(iOS) || os(tvOS)
             if source == "home" { HomeKitLights.shared.refresh(device: id) }
+            #else
+            if source == "home" { HomeBridgeClient.shared.refresh(device: id) }
             #endif
             guard source == "smartthings" else { return }
             while !Task.isCancelled {
@@ -989,6 +995,8 @@ private struct ThermostatSetup: View {
             Task {
                 #if os(iOS) || os(tvOS)
                 HomeKitLights.shared.reload()
+                #else
+                HomeBridgeClient.shared.refresh(reload: true)
                 #endif
                 await SmartThings.shared.refresh(full: true)
                 // Apple Home answers on its own time; give it a moment before saying it's done.

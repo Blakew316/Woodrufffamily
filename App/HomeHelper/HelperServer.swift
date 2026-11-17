@@ -145,7 +145,15 @@ final class HelperServer {
             control(l, q.command.command)
             reply(c, 200, message: "OK")
         case ("POST", "/refresh"):
-            HomeKitLights.shared.refresh()
+            // As Woodruff asks (`HomeBridge.RefreshRequest`); a request without a body (from an older Woodruff): every value.
+            let q = try? JSONDecoder().decode(HomeBridge.RefreshRequest.self, from: r.body)
+            if q?.reload == true {
+                HomeKitLights.shared.reload()
+            } else if let id = q?.id {
+                HomeKitLights.shared.refresh(device: id)
+            } else {
+                HomeKitLights.shared.refresh()
+            }
             reply(c, 200, message: "OK")
         default:
             reply(c, 404, message: "Unknown request.")

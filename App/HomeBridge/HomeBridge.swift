@@ -51,6 +51,14 @@ enum HomeBridge {
         var command: Light
     }
 
+    /// What POST /refresh asks Apple Home for again: one accessory's values ([id]: its page or controls just opened),
+    /// every accessory looked for from the start ([reload]: Devices pulled down, Look Again), or with neither, every
+    /// value. (A helper from before reads every value whatever the request says.)
+    struct RefreshRequest: Codable {
+        var id: String?
+        var reload: Bool?
+    }
+
     /// LightCommand (WoodruffKit) as it travels.
     enum Light: Codable {
         case power(Bool)
