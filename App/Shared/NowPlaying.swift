@@ -674,7 +674,12 @@ struct NowPlayingSheet: View {
                 }
                 #endif
             }
-            .task(id: "\(tv?.id ?? "")-\(showScreen)") { await screenLoop(tv) }
+            // The TV's screen asked for only while it's being shown and can be. Once the TV leaves Woodruff, or another
+            // TV is picked here, it's the picture again: the screen stayed on (an old frame, or an error) with no way
+            // back to the picture but closing, and was asked for every second or so meanwhile.
+            .task(id: "\(tv?.id ?? "")-\(showScreen && showsScreen(tv))") { await screenLoop(tv) }
+            .onChange(of: tv?.id) { _, _ in if showScreen { showScreen = false } }
+            .onChange(of: showsScreen(tv)) { _, can in if !can && showScreen { showScreen = false } }
         }
         .presentationDragIndicator(.visible)
         #if os(macOS)
@@ -861,7 +866,7 @@ struct NowPlayingSheet: View {
     }
 
     private func screenLoop(_ tv: FleetTV?) async {
-        guard showScreen, let tv else { return }
+        guard showScreen, showsScreen(tv), let tv else { return }
         // Another TV's screen never shows as this one's while its first grab comes.
         if screenOf != tv.id { screen = nil; screenNote = nil; screenOf = tv.id }
         while !Task.isCancelled {
