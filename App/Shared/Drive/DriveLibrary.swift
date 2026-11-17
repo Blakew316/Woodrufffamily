@@ -555,11 +555,18 @@ final class DriveLibrary: WatchSource {
     }
 
     func removeContinue(key: String, title: String) async throws {
-        let show = saved.spots[key]?.titleId
+        // A show's place goes with all of its show's (its next episode's too); a film's only its own, also one in a
+        // collection, whose films all have the collection as their title (taking one out took the others' places too).
+        let show = saved.spots[key].flatMap { inShow($0) ? $0.titleId : nil }
         for (k, s) in saved.spots where k == key || (show != nil && s.titleId == show) { saved.spots[k] = nil; saved.gone[k] = nowMS }
         unsynced = true
         store()
         Task { await sync() }
+    }
+
+    /// Whether [s] is a place in a show (an episode), not a film's, nor one of a collection's films.
+    private func inShow(_ s: Spot) -> Bool {
+        s.kind == "show" || s.titleId.flatMap({ entry($0) })?.kind == "show"
     }
 
     // MARK: Answers in Watch's shapes (the TV's JSON)
@@ -710,7 +717,8 @@ final class DriveLibrary: WatchSource {
         let videos = libraryVideos()
         let live = saved.spots.filter { ($0.value.next || resumable($0.value.pos, $0.value.dur)) && owned($0.key, $0.value, videos: videos) }
         for (key, s) in live.sorted(by: { $0.value.at > $1.value.at }) {
-            let group = s.titleId ?? key
+            // One place per show (its newest); each film its own, also each of a collection's (they share its title).
+            let group = inShow(s) ? (s.titleId ?? key) : key
             guard seen.insert(group).inserted, let play = continuePlay(key, s) else { continue }
             var c: [String: Any] = ["key": key, "playTitle": s.title, "kind": s.kind ?? "movie", "name": s.name ?? s.title,
                                     "position": s.next ? 0 : s.pos, "duration": s.dur, "upNext": s.next, "drive": true, "play": play]
