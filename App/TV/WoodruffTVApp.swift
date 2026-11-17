@@ -241,13 +241,15 @@ struct TVRoot: View {
         } message: {
             Text("\(join.asking ?? "A device") wants to give this Apple TV the family’s TVs, keys and settings.")
         }
-        // Asked once where it isn't chosen yet (`TVScreenQuestion`): the likeliest TV first, where the remote starts.
-        // Put away without an answer, it's asked again another time.
-        .alert("Which TV is this Apple TV plugged into?", isPresented: Binding(get: { asking }, set: { question.showing = $0 })) {
+        // Asked where it isn't chosen yet (`TVScreenQuestion`): the likeliest TV first, where the remote starts. A TV
+        // or None of These is the answer; Not Now, which Menu presses too, asks again at the next launch, three times
+        // at most.
+        .alert("Which TV is this Apple TV plugged into?", isPresented: Binding(get: { asking }, set: { if !$0 { question.dismissed() } })) {
             ForEach(question.choices) { c in
                 Button(c.name) { question.answer(c.id) }
             }
-            Button("None of These", role: .cancel) { question.answer(nil) }
+            Button("None of These") { question.answer(nil) }
+            Button("Not Now", role: .cancel) { question.notNow() }
         } message: {
             Text("That TV’s own alerts then stay off Woodruff’s screen. You can change it in Settings > Watch.")
         }
