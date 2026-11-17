@@ -811,6 +811,13 @@ final class PushAppDelegate: NSObject, UIApplicationDelegate {
             done.call(.noData)
         }
     }
+
+    /// Downloads (Settings → Watch → Downloads) go on with the app closed: iOS opens it in the background as one
+    /// finishes or stops, for it to be kept and the next one started (the rest waited until the app was next opened).
+    func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String,
+                     completionHandler: @escaping () -> Void) {
+        MainActor.assumeIsolated { DriveDownloads.shared.backgroundEvents(identifier, completionHandler) }
+    }
     #endif
 }
 

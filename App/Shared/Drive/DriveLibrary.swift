@@ -403,6 +403,19 @@ final class DriveLibrary: WatchSource {
         return nil
     }
 
+    /// Drive's name and type for each of the videos [ids] the library has read (a film's file, or one listed in a
+    /// film's folder, a collection or a season), in one pass: what Downloads offers (`DriveDownloads.playable`).
+    func videoFiles(_ ids: Set<String>) -> [String: (name: String, mimeType: String)] {
+        var out: [String: (name: String, mimeType: String)] = [:]
+        guard !ids.isEmpty else { return out }
+        for files in saved.folders.values {
+            for f in files where ids.contains(f.id) { out[f.id] = (f.name, f.mimeType) }
+        }
+        // A film kept loose in Movies is its own entry, named as its file is.
+        for e in saved.movies where e.file == e.id && out[e.id] == nil && ids.contains(e.id) { out[e.id] = (e.name, "") }
+        return out
+    }
+
     private func entry(_ id: String) -> Entry? { saved.movies.first(where: { $0.id == id }) ?? saved.shows.first(where: { $0.id == id }) }
 
     /// A title's story as TMDB told it (nil until it's been looked up).
