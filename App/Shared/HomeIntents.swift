@@ -1,6 +1,9 @@
 import Foundation
 import AppIntents
 import Observation
+#if os(iOS) || os(tvOS)
+import UIKit
+#endif
 import WoodruffKit
 
 // Siri, Spotlight and Shortcuts for the speakers and lights: "Turn off Elliot's Lamp with Woodruff",
@@ -124,20 +127,71 @@ enum ColorChoice: String, AppEnum {
 
 // MARK: - Carrying out a change, honestly
 
-/// Starts the lights and speakers (and Apple Home on iPhone), in case Siri started Woodruff just for this: a change
-/// can then go out and the lights' answers come back. True when Apple Home was only started now (it needs a moment
-/// to find its lights).
-@MainActor private func startHome() -> Bool {
-    SmartHome.shared.start()
-    SiriVocabulary.start()
-    #if os(iOS) || os(tvOS)
-    if SmartHome.shared.homeControl == nil {
-        HomeKitLights.shared.start()
-        return SmartHome.shared.homeControl != nil
+/// What a change to the lights needs when Siri, a scene or a Control Center button may have started Woodruff just for
+/// it, in the background, where the launch's own steps don't run.
+@MainActor
+enum HomeStart {
+    /// Starts the lights and speakers, Apple Home (on iPhone and Apple TV) and Cync: a change can then go out and the
+    /// lights' answers come back. (Without Cync, its lights counted as offline: a scene passed them over and still
+    /// said it was done, and Siri said to sign in to Cync.) True when Apple Home was only started now (it needs a
+    /// moment to find its lights).
+    @discardableResult
+    static func now() -> Bool {
+        SmartHome.shared.start()
+        SiriVocabulary.start()
+        Cync.shared.start()
+        #if os(iOS) || os(tvOS)
+        if SmartHome.shared.homeControl == nil {
+            HomeKitLights.shared.start()
+            return SmartHome.shared.homeControl != nil
+        }
+        #endif
+        return false
     }
-    #endif
-    return false
+
+    /// Apple Home has listed its lights since it started (until then it turns a change away), or isn't used here.
+    static var homeListed: Bool {
+        #if os(iOS) || os(tvOS)
+        return !HomeKitLights.shared.isStarted || HomeKitLights.shared.ready
+        #else
+        return true
+        #endif
+    }
+
+    /// Cync has listed its lights since it started (until then they show as they were left, often offline), or
+    /// isn't signed in.
+    static var cyncListed: Bool { !Cync.shared.isStarted || Cync.shared.lightsShown }
+
+    /// Waits (up to [seconds]) until Apple Home and Cync, if they were only just started, have listed their lights.
+    static func listed(within seconds: Double, home: Bool = true, cync: Bool = true) async {
+        var waited = 0.0
+        while waited < seconds && ((home && !homeListed) || (cync && !cyncListed)) {
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            waited += 0.2
+        }
+    }
 }
+
+#if os(iOS) || os(tvOS)
+/// Time asked of the system to finish something in the background: a Control Center button stops waiting for its
+/// work after a few seconds, and Woodruff, started just for it, could be suspended before the work was done.
+@MainActor
+final class BackgroundTime {
+    private var id = UIBackgroundTaskIdentifier.invalid
+
+    init(_ name: String) {
+        id = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+            MainActor.assumeIsolated { self?.end() }
+        }
+    }
+
+    func end() {
+        guard id != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(id)
+        id = .invalid
+    }
+}
+#endif
 
 /// The light Siri named: by its id, else by its name (one found again under another id keeps its name).
 @MainActor private func findLight(_ e: LightEntity) -> GoveeLight? {
@@ -168,7 +222,10 @@ private struct LightOutcome {
 @MainActor private func change(_ ids: [String], turnsOn: Bool?, coldHome: Bool, _ apply: @MainActor (GoveeLight) -> Void) async -> LightOutcome {
     let h = SmartHome.shared
     let viaHome = ids.contains { h.light($0)?.isHome == true }
+    let viaCync = ids.contains { h.light($0)?.isCync == true }
     if coldHome && viaHome { await settleHome(ids, seconds: 3) }
+    // Cync, only just started, says which of its lights answer once it has listed them.
+    if viaCync { await HomeStart.listed(within: 4, home: false) }
     var out = await attempt(ids, turnsOn: turnsOn, apply)
     // Apple Home was only just started and may not have had its lights yet: once more, when it has.
     if !out.problems.isEmpty && coldHome && viaHome {
@@ -177,6 +234,13 @@ private struct LightOutcome {
         if !out.problems.isEmpty {
             out.problems.append("Apple Home may not answer while Woodruff is closed: open Woodruff and try again.")
         }
+    }
+    // A change to a Cync light waits for Cync's connection (a second or two to open, after a cold start): it has gone
+    // before this answers, since Woodruff can be suspended as soon as it has. One that hasn't is said.
+    if viaCync, !(await Cync.shared.settle(within: 5)) {
+        let cync = Set(ids.compactMap { h.light($0) }.filter(\.isCync).map(\.name))
+        out.done.removeAll { cync.contains($0) }
+        if !out.problems.contains(Cync.notAnswering) { out.problems.append(Cync.notAnswering) }
     }
     return out
 }
@@ -190,7 +254,9 @@ private struct LightOutcome {
         out.problems.append(ids.count == 1 ? "I can’t find that light right now." : "\(missing) of the lights can’t be found right now.")
     }
     guard !targets.isEmpty else { return out }
-    let wasOffline = Set(targets.filter(\.isOffline).map(\.id))
+    // A Cync light not heard from since Cync started shows as it was left (offline, often): not taken as not answering.
+    let cyncListed = HomeStart.cyncListed
+    let wasOffline = Set(targets.filter { $0.isOffline && !($0.isCync && !cyncListed) }.map(\.id))
     let before = h.goveeError
     for l in targets { apply(l) }
     // Apple Home and Govee's cloud say no within a second or two (the light then goes back to how it was);
@@ -224,7 +290,7 @@ private func words(_ o: LightOutcome, on: Bool, what: String, total: Int) -> Str
 
 /// Turns one light on or off and says how it went.
 @MainActor private func turn(_ e: LightEntity, on: Bool) async -> String {
-    let cold = startHome()
+    let cold = HomeStart.now()
     guard let l = findLight(e) else { return "I can’t find \(e.name)." }
     let o = await change([l.id], turnsOn: on, coldHome: cold) { SmartHome.shared.setOn($0, on) }
     return o.problems.isEmpty ? "Turned \(on ? "on" : "off") \(l.name)." : o.problems.joined(separator: " ")
@@ -305,7 +371,7 @@ struct RoomLightsOffIntent: AppIntent {
 
 /// Every light in [room] on or off, and what happened.
 @MainActor private func turnRoom(_ room: RoomEntity, on: Bool) async -> String {
-    let cold = startHome()
+    let cold = HomeStart.now()
     let h = SmartHome.shared
     let want = spokenKey(room.id)
     let roomOf = h.roomIndex
@@ -319,7 +385,7 @@ struct AllLightsIntent: AppIntent {
     @Parameter(title: "On or Off", default: .off) var power: PowerChoice
 
     @MainActor func perform() async throws -> some IntentResult & ProvidesDialog {
-        let cold = startHome()
+        let cold = HomeStart.now()
         let list = SmartHome.shared.lights
         guard !list.isEmpty else { return .result(dialog: "There are no lights to turn \(power == .on ? "on" : "off").") }
         let said = await turnAll(list, on: power == .on, what: "every light", cold: cold)
@@ -333,7 +399,7 @@ struct SetLightColorIntent: AppIntent {
     @Parameter(title: "Colour") var color: ColorChoice
 
     @MainActor func perform() async throws -> some IntentResult & ProvidesDialog {
-        let cold = startHome()
+        let cold = HomeStart.now()
         guard let l = findLight(light) else { return .result(dialog: "I can’t find \(light.name).") }
         let (c, k) = color.value
         let o = await change([l.id], turnsOn: true, coldHome: cold) { x in
@@ -350,7 +416,7 @@ struct SetLightBrightnessIntent: AppIntent {
     @Parameter(title: "Brightness", inclusiveRange: (1, 100)) var brightness: Int
 
     @MainActor func perform() async throws -> some IntentResult & ProvidesDialog {
-        let cold = startHome()
+        let cold = HomeStart.now()
         guard let l = findLight(light) else { return .result(dialog: "I can’t find \(light.name).") }
         let level = max(1, min(100, brightness))
         let o = await change([l.id], turnsOn: true, coldHome: cold) { SmartHome.shared.setBrightness($0, level) }
@@ -487,7 +553,13 @@ enum SiriVocabulary {
 enum ControlActions {
     /// Every light on or off, once they're found (a button may have just started Woodruff).
     @MainActor static func lights(_ on: Bool) async {
-        let cold = startHome()
+        #if os(iOS) || os(tvOS)
+        // The button stops waiting after three seconds; Apple Home and Cync, just started, can take longer than that
+        // to list their lights and take the change (`change`), and Woodruff could be suspended before they had.
+        let time = BackgroundTime("Woodruff lights")
+        defer { time.end() }
+        #endif
+        let cold = HomeStart.now()
         var waited = 0
         while SmartHome.shared.lights.isEmpty && waited < 12 {
             try? await Task.sleep(nanoseconds: 250_000_000)

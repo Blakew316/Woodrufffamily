@@ -52,6 +52,9 @@ struct WoodruffTVApp: App {
                     SmartThings.shared.start()
                     Dreo.shared.start()
                     Cync.shared.start()
+                    // On screen already (the phase doesn't always change as the app opens): Cync's connection is held
+                    // from now if Home is showing.
+                    TVCyncUse.appActive(UIApplication.shared.applicationState != .background)
                     // Apple Home (the home this Apple TV belongs to): its lights, thermostat, locks and sensors.
                     HomeKitLights.shared.start()
                     NestCameras.shared.start()
@@ -82,8 +85,8 @@ struct WoodruffTVApp: App {
             if phase == .active { fleet.setActive(true) } else if phase == .background { fleet.setActive(false) }
             // On screen, or put away (the screen saver over the app leaves it as it was): `OpenCrumb`.
             if phase == .active { OpenCrumb.set(true) } else if phase == .background { OpenCrumb.set(false) }
-            // Cync keeps one connection for the whole account: this Apple TV holds it while Woodruff is on screen.
-            if phase == .active { Cync.shared.active(true) } else if phase == .background { Cync.shared.active(false) }
+            // Cync keeps one connection for the whole account: this Apple TV holds it while its Home is on screen.
+            if phase == .active { TVCyncUse.appActive(true) } else if phase == .background { TVCyncUse.appActive(false) }
             if phase == .background {
                 AppWake.wentAway = true
                 TVAlerts.shared.pause()
@@ -146,11 +149,94 @@ enum TVIdle {
         let mine = round
         Task {
             try? await Task.sleep(nanoseconds: 30_000_000_000)
-            if mine == round { fleet.setActive(false) }
+            guard mine == round else { return }
+            fleet.setActive(false)
+            TVCyncUse.screenSaver(true)
         }
     }
 
-    static func ended() { round += 1 }
+    static func ended() {
+        round += 1
+        TVCyncUse.screenSaver(false)
+    }
+}
+
+/// Cync keeps one connection for the whole account, and this Apple TV holds it only while its Home (which shows the
+/// lights) is on screen: not during a film, on another page, or half a minute into the screen saver. It held it
+/// whenever Woodruff was on screen, so all through a film it took the connection back from an iPhone with Home open
+/// every five minutes, and the iPhone showed its lights as they had been. A change made here takes it back at once.
+@MainActor
+enum TVCyncUse {
+    private static var onScreen = false
+    private static var saver = false
+    private static var film = false
+    private static var page = UserDefaults.standard.string(forKey: "tv.tab") ?? "home"
+    private static var letGo: Task<Void, Never>?
+    private static var filmClosing: Task<Void, Never>?
+
+    /// Woodruff came to the front (true) or went to the background.
+    static func appActive(_ on: Bool) {
+        onScreen = on
+        saver = false
+        if !on {
+            letGo?.cancel(); letGo = nil
+            // Given up at once, as it always was.
+            Cync.shared.active(false)
+            return
+        }
+        update(again: true)
+    }
+
+    /// The sidebar's page ("home", "movies", "shows", "search", "settings").
+    static func showing(_ tab: String) {
+        guard tab != page else { return }
+        page = tab
+        update()
+    }
+
+    /// A film opened or closed (`PlayCrumb`).
+    static func filmOpen(_ open: Bool) {
+        filmClosing?.cancel(); filmClosing = nil
+        if open {
+            guard !film else { return }
+            film = true
+            update()
+        } else if film {
+            // A moment first: one player handing the film to the other closes it and opens it again.
+            filmClosing = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                guard !Task.isCancelled else { return }
+                filmClosing = nil
+                film = false
+                update()
+            }
+        }
+    }
+
+    /// The screen saver (or Control Center) has been over the app for half a minute (true), or has gone.
+    static func screenSaver(_ on: Bool) {
+        guard on != saver else { return }
+        saver = on
+        update(soon: !on)
+    }
+
+    /// [again]: back at the front, so it's told even if it holds the connection (one gone quiet meanwhile is opened
+    /// anew). [soon]: given up after 20 seconds rather than at once, so going to Movies and straight back doesn't
+    /// open it again.
+    private static func update(again: Bool = false, soon: Bool = true) {
+        guard onScreen else { return }
+        if !saver && !film && page == "home" {
+            letGo?.cancel(); letGo = nil
+            if again || !Cync.shared.isInUse { Cync.shared.active(true) }
+        } else if Cync.shared.isInUse, letGo == nil {
+            letGo = Task { @MainActor in
+                if soon { try? await Task.sleep(nanoseconds: 20_000_000_000) }
+                guard !Task.isCancelled else { return }
+                letGo = nil
+                Cync.shared.active(false)
+            }
+        }
+    }
 }
 
 /// Apple TV: everything besides the TVs asked again when the app comes to the front: back from the background, and

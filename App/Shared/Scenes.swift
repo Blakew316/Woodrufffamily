@@ -111,11 +111,10 @@ enum SceneRunner {
         SceneStore.shared.fillDefaults()
         var problems: [String] = []
 
-        // The lights and speakers (and Apple Home's lights on iPhone), in case this started Woodruff just now.
-        home.start()
-        #if os(iOS) || os(tvOS)
-        if home.homeControl == nil { HomeKitLights.shared.start() }
-        #endif
+        // The lights and speakers, Apple Home and Cync, in case this started Woodruff just now: from Control Center, a
+        // widget, Siri or Shortcuts it starts in the background, where the launch's own steps don't run (without Cync,
+        // its lights counted as offline and were passed over, and the scene still said it was done).
+        HomeStart.now()
         let usesTVs = !s.tvsOn.isEmpty || !s.tvsOff.isEmpty || s.allTVsOff
         if usesTVs, fleet.refreshedAt.map({ Date().timeIntervalSince($0) > 5 }) ?? true { await fleet.refresh() }
 
@@ -130,28 +129,44 @@ enum SceneRunner {
         problems += await turnOffAll(off).problems
 
         // Lights
+        var cyncSent = false
         if !s.lights.isEmpty {
             if home.lights.isEmpty { try? await Task.sleep(nanoseconds: 1_500_000_000) }   // just started: a moment to find them
+            // Apple Home and Cync, if this only just started them, list their lights first: a change sent before then
+            // went nowhere.
+            await HomeStart.listed(within: 4)
+            let homeListed = HomeStart.homeListed, cyncListed = HomeStart.cyncListed
+            var homeMissed = false
             // Every light's room worked out once (not looked up afresh for each light in each room).
             let roomOf = home.roomIndex
             for (room, level) in s.lights.sorted(by: { $0.key < $1.key }) {
                 let list = room.isEmpty ? home.lights : home.lights.filter { l in
                     roomOf[l.id].map { $0.caseInsensitiveCompare(room) == .orderedSame } ?? false
                 }
-                for l in list where !l.isOffline {
+                for l in list {
+                    // Apple Home still hasn't listed its lights: it would turn the change away.
+                    if l.isHome && !homeListed { homeMissed = true; continue }
+                    // Offline, unless it's a Cync light not heard from yet (it shows as it was left): that one is tried.
+                    if l.isOffline && !(l.isCync && !cyncListed) { continue }
                     if level <= 0 {
-                        if l.on { home.setOn(l, false) }
+                        // Always sent: what's known here can be from before this started Woodruff (Cync's lights all
+                        // read as off until its connection says otherwise), and a light seen as off stayed on.
+                        home.setOn(l, false)
                     } else {
                         // One change: a brightness turns a light that's off on at that level (a separate "on" first
                         // raced it, and was a second command to every light).
                         home.setBrightness(l, min(100, level))
                     }
+                    if l.isCync { cyncSent = true }
                 }
             }
+            if homeMissed { problems.append("Apple Home didn’t answer, so its lights didn’t change.") }
         }
 
         // Thermostat
         if let temp = s.thermostat {
+            // Apple Home's (the ecobee), if this only just started it: listed first, or the change is turned away.
+            if AccessoryStore.shared.thermostat?.source != "smartthings" { await HomeStart.listed(within: 4, cync: false) }
             if let t = AccessoryStore.shared.thermostat {
                 // The scene keeps °F; the thermostat controls take °C (70 °F was being sent as 70 °C).
                 let c = (temp - 32) * 5 / 9
@@ -168,8 +183,18 @@ enum SceneRunner {
         // Sonos
         if s.pauseSonos {
             if home.speakers.isEmpty { await home.findSonos() }
-            for r in home.speakers where r.isCoordinator && r.isPlaying { await home.playPause(r) }
+            // What's playing now, not as it was when Woodruff was last open.
+            await home.refreshSpeakers()
+            for r in home.speakers where r.isCoordinator && r.isPlaying {
+                // Paused, never toggled: a room that stopped meanwhile would have started playing.
+                await home.sonos(r, expect: "PAUSED_PLAYBACK") { try await Sonos.pause($0) }
+                if let e = home.speakerErrors[r.id] { problems.append(e) }
+            }
         }
+
+        // Cync's changes wait for its connection, a second or two after it starts: they've gone before this answers,
+        // since Woodruff can be suspended as soon as it has.
+        if cyncSent, !(await Cync.shared.settle(within: 5)) { problems.append(Cync.notAnswering) }
 
         if usesTVs {
             try? await Task.sleep(nanoseconds: 1_200_000_000)
