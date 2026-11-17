@@ -20,6 +20,24 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(c.pairingLink.absoluteString, "http://tv:8080/?k=abc")
     }
 
+    func testPlusInAQueryStaysAPlus() {
+        // Both TVs' servers read a bare "+" in a query as a space.
+        let c = TVConnection(base: URL(string: "http://tv:8080")!, key: "abc")
+        XCTAssertEqual(c.url("/api/library/search", ["q": "Disney+"]).absoluteString, "http://tv:8080/api/library/search?q=Disney%2B&k=abc")
+        XCTAssertEqual(c.url("/api/download", ["path": "/Movies/A+B C.mkv"]).absoluteString,
+                       "http://tv:8080/api/download?path=/Movies/A%2BB%20C.mkv&k=abc")
+    }
+
+    func testArtKeepsTheTVsOwnQuery() {
+        // The TV writes a space as "+" and a plus as %2B: both go back as it wrote them, with the key after them.
+        let hub = Hub(id: "tv", name: "TV", connection: TVConnection(base: URL(string: "http://tv:8080")!, key: "abc"))
+        let c = TVClient(hub: hub, routeID: "this")
+        XCTAssertEqual(c.art("/api/poster?id=Disney%2B&in=My+Movies&kind=poster")?.absoluteString,
+                       "http://tv:8080/api/poster?id=Disney%2B&in=My+Movies&kind=poster&k=abc")
+        XCTAssertEqual(c.art("/api/poster")?.absoluteString, "http://tv:8080/api/poster?k=abc")
+        XCTAssertEqual(c.art("https://image.tmdb.org/t/p/original/a.jpg", small: true)?.absoluteString, "https://image.tmdb.org/t/p/w300/a.jpg")
+    }
+
     func testVersions() {
         XCTAssertLessThan(WoodruffVersion("2.0.99")!, WoodruffVersion("v2.0.100")!)
         XCTAssertLessThan(WoodruffVersion("2.0.5")!, WoodruffVersion("webos-6")!)

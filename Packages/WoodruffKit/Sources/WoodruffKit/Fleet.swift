@@ -637,12 +637,14 @@ public final class Fleet {
     }
 
     /// Pairs with the TV at [connection]: asks who it is, keeps it, says hello as this phone. With [replacing] false
-    /// (a link opened from elsewhere), a TV already paired here with another key or address is left as it is, and
-    /// `AlreadyPaired` is thrown.
+    /// (a link opened from elsewhere), a TV already paired here with another key or address is left as it is while
+    /// that pairing works, and `AlreadyPaired` is thrown. One the TV now turns down (it was reset, or has a new key),
+    /// or that no longer answers (it moved), is replaced: the link has just answered as that TV, with its key. (Its QR
+    /// code scanned with the Camera said "Not Paired", and only Forget, or the app's own scanner, got past it.)
     @discardableResult
     public func pair(_ connection: TVConnection, replacing: Bool = true) async throws -> Hub {
         let status: TVStatus = try await TVTransport(connection).get("/api/status")
-        if !replacing, let have = hub(status.id), have.connection != connection {
+        if !replacing, let have = hub(status.id), have.connection != connection, isAnswering(have.id), answers[have.id] != .refused {
             throw AlreadyPaired(name: tv(have.id)?.name ?? have.name)
         }
         let oldHost = self.hub(status.id)?.connection.base.host
@@ -1575,7 +1577,12 @@ public final class Fleet {
             var cur = cursors[hub.id] ?? InboxCursor()
             if box.epoch != cur.epoch { cur.after = 0; cur.epoch = box.epoch }
             let first = cursors[hub.id] == nil
-            for m in box.messages where m.seq > (cur.after ?? 0) && !seen.contains(m.id) {
+            for var m in box.messages where m.seq > (cur.after ?? 0) {
+                // One sent from a phone has no id of its own, and its number counts within this TV's inbox only (from
+                // 1 again once the inbox starts over): taken for itself, another TV's message 1 or an earlier one here
+                // with the same number counted as seen, and was never listed or shown. It's this TV's, in this inbox.
+                if m.msgID == nil { m.msgID = "\(hub.id):\(box.epoch ?? ""):\(m.seq)" }
+                guard !seen.contains(m.id) else { continue }
                 seen.insert(m.id)
                 seenOrder.append(m.id)
                 messages.insert(m, at: 0)

@@ -99,14 +99,14 @@ public final class TVDiscovery: ObservableObject {
             var tvId = name
             if case let .bonjour(txt) = r.metadata, let id = txt["id"], !id.isEmpty { tvId = id }
             now[tvId] = (endpoint: r.endpoint, name: name)
-            if found.contains(where: { $0.id == tvId }) || resolving[tvId] != nil { continue }
+            // Found already under this name. (Renamed on the TV, it's looked up again under the new one.)
+            if found.contains(where: { $0.id == tvId && $0.name == name }) || resolving[tvId] != nil { continue }
             resolve(r.endpoint, id: tvId, name: name)
         }
         listed = now
-        let names = Set(results.compactMap { r -> String? in
-            if case let .service(name, _, _, _) = r.endpoint { return name }; return nil
-        })
-        found.removeAll { !names.contains($0.name) }
+        // Gone once it isn't announced at all. By its name, a TV renamed on the TV was dropped here, and as it was
+        // found already it wasn't looked up again: it left the list of TVs to pair until it next changed.
+        found.removeAll { now[$0.id] == nil }
     }
 
     /// Opens a throwaway TCP connection to learn the service's address and port.
@@ -125,7 +125,8 @@ public final class TVDiscovery: ObservableObject {
                         var h = "\(host)"
                         if let pct = h.firstIndex(of: "%") { h = String(h[..<pct]) }
                         self.found.removeAll { $0.id == id }
-                        self.found.append(DiscoveredTV(id: id, name: name, host: h, port: Int(port.rawValue)))
+                        // Under the name it's announced by now (renamed while this lookup was under way, say).
+                        self.found.append(DiscoveredTV(id: id, name: self.listed[id]?.name ?? name, host: h, port: Int(port.rawValue)))
                         self.found.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
                         self.attempts[id] = nil
                     }
