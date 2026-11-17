@@ -499,26 +499,31 @@ final class CameraStreams {
     /// Whether a tile or the big view shows [id] now.
     private func isShown(_ id: String) -> Bool { (shownCount[id] ?? 0) > 0 }
 
-    private static let stillsFolder: URL = {
+    nonisolated private static let stillsFolder: URL = {
         let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("CameraStills", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }()
 
-    private static func stillFile(_ id: String) -> URL {
+    /// Where [id]'s still is kept: the id as a file name, its last 120 characters only (a Google id is longer).
+    nonisolated private static func stillFile(_ id: String) -> URL {
         let safe = id.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "camera"
         return stillsFolder.appendingPathComponent(String(safe.suffix(120)) + ".jpg")
     }
 
     private init() {
-        // Read in the background as the app opens, so the tiles have them by the time Home draws them.
+        // Read in the background as the app opens, so the tiles have them by the time Home draws them: each camera's own
+        // file (`stillFile`), for the cameras kept from last time. The files' names were read back into cameras instead,
+        // and a name cut to its last 120 characters is no camera's id: none was ever found again, and every launch and
+        // update started the tiles black.
         Task.detached(priority: .utility) {
             var found: [String: (Data, Date)] = [:]
-            let files = (try? FileManager.default.contentsOfDirectory(at: Self.stillsFolder, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
-            for f in files where f.pathExtension == "jpg" {
-                let id = f.deletingPathExtension().lastPathComponent.removingPercentEncoding ?? ""
+            let kept = Saved.load(nestCamerasKey, as: [NestCameras.Camera].self) ?? []
+            for id in Set(kept.map(\.id)) {
+                let f = Self.stillFile(id)
+                guard let d = try? Data(contentsOf: f) else { continue }
                 let at = (try? f.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date()
-                if !id.isEmpty, let d = try? Data(contentsOf: f) { found[id] = (d, at) }
+                found[id] = (d, at)
             }
             #if os(iOS) || os(tvOS)
             // Decoded here as well. Made from their bytes on the main thread, each camera's picture was decoded
@@ -665,11 +670,12 @@ final class CameraStreams {
         // The Mac's TVs & Cameras widget shows two cameras: the doorbell and the driveway, or the first two it knows
         // when the house has neither. Only a picture the widget shows is kept for it. (Every camera's picture, every
         // two minutes, was a file written on the main thread and two kinds of widget reloaded, each a look at
-        // every TV.)
+        // every TV.) The widgets aren't reloaded for it: they read it the next time they look (every five or ten
+        // minutes). Reloaded for each one, every two minutes for each camera kept live (all day on the Mac Studio), they
+        // could use up the reloads macOS allows them in a day early on, and an alert's reload of them was then put off
+        // (the widget showing the alert minutes late). An alert still reloads them at once.
         let shown = Self.isImportant(cam) || NestCameras.shared.cameras.filter(Self.isImportant).count < 2
-        if shown, MacCameraShare.save(id: id, name: cam.name, doorbell: cam.doorbell, jpeg: jpeg) {
-            WidgetCenter.shared.reloadTimelines(ofKind: MacCameraShare.kind); WidgetCenter.shared.reloadTimelines(ofKind: "com.woodruff.family.widget.tvs")
-        }
+        if shown { MacCameraShare.save(id: id, name: cam.name, doorbell: cam.doorbell, jpeg: jpeg) }
         #endif
         stillAt[id] = Date()
         stills[id] = img
@@ -685,9 +691,9 @@ final class CameraStreams {
         return d
     }
 
-    /// The same, only when it was taken in the last [within] seconds (by this run of the app): an alert's picture
-    /// stands for the moment it alerts for, and one from hours before (the afternoon, for an alert at night) only
-    /// misleads.
+    /// The same, only when it was taken in the last [within] seconds (dated when it was taken, also one kept from before
+    /// the app started again): an alert's picture stands for the moment it alerts for, and one from hours before (the
+    /// afternoon, for an alert at night) only misleads.
     func recentStill(_ id: String, within: TimeInterval) -> Data? {
         guard let at = stillAt[id], Date().timeIntervalSince(at) < within else { return nil }
         return latestStill(id)
