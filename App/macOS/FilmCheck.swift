@@ -11,11 +11,15 @@ import WoodruffKit
 /// - "own:<film>": the same, played by the app's own player (`FilmPlayer`) instead of Apple's: how long its index
 ///   took (read from Google, or kept on this Mac from the last time), how long it took to start, how often it
 ///   stopped to wait, and what Google was asked for. "ownfresh:<film>" reads the index from Google again first.
-/// - "probe": every film in the library is asked of Google for its first byte, to see which it sends right now and
-///   which it refuses with its daily limit.
+/// - "probe": whether Google sends films right now or refuses them with its daily limit. A few films from across the
+///   library (five at most) are asked for, one after another, until Google sends one. Each is asked for the part the
+///   players ask for (8 MB: a byte or two is answered even while Google is refusing), and only the answer's first
+///   lines are read before the request is dropped. What Google has already sent by then still counts against the
+///   family's daily allowance, so it asks no more than that.
 /// - "ask:<film>": Google is asked for more and more of the film (2 bytes, 64 KB … to the end of the file), by this
 ///   Mac and through each paired TV, and only its answer's first lines are read: how much it will send right now, and
-///   whether it treats the TVs differently.
+///   whether it treats the TVs differently. Each request is dropped once those lines are in, but what Google has
+///   sent by then counts against the family's daily allowance (the larger asks can be most of a film's worth).
 /// - "who": which Google account and client this Mac reads Drive with, and each TV's client.
 /// - "copytest": whether Google lets the app make a copy in its own folder in Drive, tried with the smallest video
 ///   (the copy is removed again).
@@ -212,7 +216,8 @@ enum FilmCheck {
         }
         let after = String(format: "%.0f", Date().timeIntervalSince(began))
         note("\(play.title): \(what) after \(after) s (\(PhonePlayback.errorTrail(item))): \(words); asked Google for \(stream.askedNow())")
-        // Google's daily limit: whether the TVs, with their own sign-ins, are sent the same file right now.
+        // Google's daily limit: whether the TVs, with their own sign-ins, can reach the same file right now (a byte of
+        // it, which Google answers even while it's refusing the film: "ask:<film>" asks them for real parts).
         if stream.overLimitNow() {
             let tvs = await throughTVs(id)
             note("\(play.title), asked for through the TVs: \(tvs)")
@@ -377,7 +382,8 @@ enum FilmCheck {
     // MARK: Through the TVs
 
     /// Drive file [id]'s first byte asked of each paired TV's own stream (the TV asks Google with its sign-in): what
-    /// each answered.
+    /// each answered. A byte is answered even while Google refuses the film, so this shows whether each TV reaches the
+    /// file at all, not whether Google would send it the film.
     private static func throughTVs(_ id: String) async -> String {
         let hubs = Fleet.shared.hubs
         guard !hubs.isEmpty else { return "no TV is paired with this Mac" }
@@ -421,7 +427,8 @@ enum FilmCheck {
     ]
 
     /// Google asked for more and more of the film, by this Mac and through each paired TV (which asks with its own
-    /// sign-in). Only each answer's first lines are read: nothing is downloaded.
+    /// sign-in). Only each answer's first lines are read and the request is then dropped, but what Google sent before
+    /// that still counts against the family's daily allowance.
     private static func ask(_ name: String) async {
         guard let film = await find(name) else { return }
         var mine: [String] = []
@@ -502,37 +509,50 @@ enum FilmCheck {
         return String(first)
     }
 
-    // MARK: Which films Google sends
+    // MARK: Whether Google sends films
 
-    /// Every film's first byte asked of Google, one after another.
+    /// The most films the probe asks Google for.
+    private static let probeFilms = 5
+
+    /// Whether Google sends films right now: a few films from across the library, one after another, until one is
+    /// sent (`GoogleDrive.sends`: the part the players ask for, and only its answer's first lines read). Every ask
+    /// counts against the family's daily allowance at Google, so it never goes through the whole library, and never
+    /// asks the TVs (it asked each for a byte of the refused films, which Google answers even while it's refusing;
+    /// "ask:<film>" asks the TVs for real parts).
     private static func probe() async {
         var all = DriveLibrary.shared.films()
         if all.isEmpty {
             await DriveLibrary.shared.refresh(force: true)
             all = DriveLibrary.shared.films()
         }
-        var sent = 0
-        var refused: [(id: String, title: String)] = [], unknown: [String] = []
-        for film in all {
+        guard !all.isEmpty else { note("probe: there are no films in the library to ask about"); return }
+        var refused: [String] = [], unknown: [String] = []
+        let asked = spread(all, count: probeFilms)
+        for film in asked {
             let answer = await GoogleDrive.sends(film.id)
             if answer == true {
-                sent += 1
-            } else if answer == false {
-                refused.append(film)
-            } else {
-                unknown.append(film.title)
+                var more = ""
+                if !refused.isEmpty { more += "; refused before it with the daily limit: " + refused.joined(separator: " | ") }
+                if !unknown.isEmpty { more += "; couldn’t be asked: " + unknown.joined(separator: " | ") }
+                note("probe: Google sends films right now (\(film.title) was sent, asked \(refused.count + unknown.count + 1) of \(all.count) films)", more: more)
+                return
             }
+            if answer == false { refused.append(film.title) } else { unknown.append(film.title) }
         }
-        let sum = "probe: of \(all.count) films Google sends \(sent) right now, refuses \(refused.count) with its daily limit, and \(unknown.count) couldn’t be asked"
+        let sum = refused.isEmpty
+            ? "probe: Google couldn’t be asked about any of the \(asked.count) films tried (no connection, or another answer)"
+            : "probe: Google refuses films right now: \(refused.count) of the \(asked.count) asked (of \(all.count)) with its daily limit"
+                + (unknown.isEmpty ? "" : ", and \(unknown.count) couldn’t be asked")
         var more = ""
-        if !refused.isEmpty { more += "; refused: " + refused.map { $0.title }.joined(separator: " | ") }
-        if !unknown.isEmpty { more += "; couldn’t be asked: " + unknown.prefix(30).joined(separator: " | ") }
+        if !refused.isEmpty { more += "; refused: " + refused.joined(separator: " | ") }
+        if !unknown.isEmpty { more += "; couldn’t be asked: " + unknown.joined(separator: " | ") }
         note(sum, more: more)
-        // The first few refused films, asked for through the TVs.
-        for film in refused.prefix(3) {
-            let tvs = await throughTVs(film.id)
-            note("\(film.title), asked for through the TVs: \(tvs)")
-        }
+    }
+
+    /// [count] of [all], spread evenly from the first to the last (all of them when there are no more than that).
+    private static func spread<T>(_ all: [T], count: Int) -> [T] {
+        guard all.count > count, count > 1 else { return Array(all.prefix(max(count, 0))) }
+        return (0..<count).map { all[$0 * (all.count - 1) / (count - 1)] }
     }
 
     // MARK: Copies
