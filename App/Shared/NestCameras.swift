@@ -1569,10 +1569,18 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
         return n
     }()
     private var usingNative = false
-    /// The native player didn't work for this camera: the web page from now on (until the app restarts).
-    private var nativeOff = false
+    /// The native player didn't work for this camera: the web page plays it until then (`fallBack`), and the native one
+    /// is tried again after. It was the web page until the app restarted, which has none of the native player's checks
+    /// (that its picture is still coming, how old its frame is) nor its last few seconds for an alert: a first connect
+    /// that failed in a moment's network trouble left the camera without them for the rest of the run.
+    private var webUntil: Date?
+    /// How long the next fall back to the web page lasts: ten minutes, twice that each time the native player fails again
+    /// before it has played (an hour at most).
+    private var webFor: TimeInterval = 600
+    /// On the web page for now.
+    private var nativeOff: Bool { webUntil.map { Date() < $0 } ?? false }
     /// The native player has played this camera live: a failure after that is the network's (the router restarting),
-    /// so it starts again natively, not on the web page for good (which has no check that its picture is still coming).
+    /// so it starts again natively, not on the web page (which has no check that its picture is still coming).
     private var nativeWorked = false
     /// Sound was asked for (the web page needs telling again when it takes over).
     private var soundOn = false
@@ -1657,7 +1665,15 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
         marks = [:]
         stage("start")
         onStatus?(offline ? "Offline" : "Starting…")
-        if Self.nativeEnabled && !nativeOff { startNative(); return }
+        // A connection of the other player's goes first: one that dropped is left open for the next start to close
+        // (`reconnect`), and only the same player's start closes it. (Left open, the page's would also have spoken for
+        // the native player: its "failed" taken for the native one's.)
+        if Self.nativeEnabled && !nativeOff {
+            if !usingNative { madeWeb?.evaluateJavaScript("stop()") }
+            startNative()
+            return
+        }
+        if usingNative { native.sound = false; native.stop() }
         usingNative = false
         show(native: false)
         // The page stays loaded between streams: starting again is a fresh connection in it, not a new page (quicker).
@@ -1695,11 +1711,12 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
         }
     }
 
-    /// The native player gave up on this camera: the web page plays it from now on.
+    /// The native player gave up on this camera: the web page plays it for a while (`webUntil`).
     private func fallBack(_ why: String) {
         guard usingNative else { return }
-        Self.log.notice("\(self.camera.name, privacy: .public): native player off (\(why, privacy: .public)), using the web player")
-        nativeOff = true
+        Self.log.notice("\(self.camera.name, privacy: .public): native player off for \(Int(self.webFor / 60), privacy: .public) min (\(why, privacy: .public)), using the web player")
+        webUntil = Date().addingTimeInterval(webFor)
+        webFor = min(3600, webFor * 2)
         usingNative = false
         nativeWatch?.cancel()
         native.sound = false   // the web page plays it from here (told again once it's live)
@@ -1734,13 +1751,23 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
 
     /// Lets the stream go without a command to Google (it ends by itself within five minutes).
     func pause() {
+        // Dropped and waiting to try again: `reconnect` leaves its connection for the next start to close, and none comes
+        // now. Closed here too, or it stayed open (still gathering, and one only "disconnected" could even come back and
+        // play into a view nobody sees) until the camera next started.
+        let waiting = !running && retry != nil
         retry?.cancel(); retry = nil
         watchdog?.cancel(); watchdog = nil
+        if waiting { closeConnection() }
         guard running else { return }
         running = false
         live = false
         work?.cancel(); renew?.cancel(); nativeWatch?.cancel(); stills?.cancel(); frameWatch?.cancel()
         session = nil
+        closeConnection()
+    }
+
+    /// Closes the connection of the player in use (either close does nothing to one that's closed already).
+    private func closeConnection() {
         if usingNative { native.stop() } else { madeWeb?.evaluateJavaScript("stop()") }
     }
 
@@ -1889,7 +1916,7 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
             if body == "Live" {
                 stage(usingNative ? "live (native)" : "live")
                 reportBreakdown()
-                if usingNative { nativeWorked = true }
+                if usingNative { nativeWorked = true; webFor = 600 }
                 live = true; failures = 0; offline = false; watchdog?.cancel(); nativeWatch?.cancel(); keepStills(); watchFrames()
                 if !usingNative && soundOn { web.evaluateJavaScript("setMuted(false)") }
             }
@@ -1988,6 +2015,15 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 210_000_000_000)   // 3½ minutes, inside Google's five
                 guard let self, self.running, let s = self.session, !Task.isCancelled else { return }
+                // On the web page past its while (`fallBack`): started over on the native player, in place of this
+                // renewal. (A stream that keeps playing never starts over by itself: a camera kept live, as the Mac
+                // Studio keeps them all, would stay on the web page.) Not while it's open large: it's renewed then, and
+                // looked at again next time.
+                if !self.usingNative, Self.nativeEnabled, let until = self.webUntil, Date() >= until, !self.openLarge {
+                    Self.log.notice("\(self.camera.name, privacy: .public): the native player again, after the web player's while")
+                    self.restart()
+                    return
+                }
                 let next = await NestCameras.shared.extend(self.camera, session: s)
                 // Let go meanwhile (a pause, or a restart that has begun a new start): not a failure to start again for.
                 guard !Task.isCancelled else { return }
@@ -1995,6 +2031,9 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
             }
         }
     }
+
+    /// Open in the big view, or filling the Mac's window: someone is watching it.
+    private var openLarge: Bool { CameraStreams.shared.expanded == camera.id || CameraStreams.shared.full == camera.id }
 
     static let page = """
     <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
