@@ -782,8 +782,8 @@ enum RemoteKeys {
     }
 
     /// The first builds whose Woodruff takes "muteon": Google TVs (2.0.N, N its build) and LG TVs (webos-N) count apart.
-    private static let googleMuteOn = WoodruffVersion("2.0.192")!
-    private static let lgMuteOn = WoodruffVersion("2.0.44")!
+    private static let googleMuteOn = WoodruffVersion("2.0.193")!
+    private static let lgMuteOn = WoodruffVersion("2.0.45")!
 
     /// Whether Woodruff on [tv] mutes it for sure ("muteon": muted, never flipped, and one muted already left alone), by
     /// its version: Google TVs from 2.0.192, LG TVs from 2.0.44. A TV whose kind isn't known yet goes by the Google TVs'
