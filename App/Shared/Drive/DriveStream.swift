@@ -24,8 +24,8 @@ private let streamSession: URLSession = {
 
 /// Plays a Drive video in Apple's player straight from Google: the player asks for the parts it needs (where it
 /// starts, wherever it's moved to) and each part is fetched with a current Google token, so a film longer than the
-/// token's hour keeps playing. The start of the file (and its index, wherever it is) can be fetched ahead, when the
-/// title's page opens, so the player has what it needs to begin as soon as Play is pressed.
+/// token's hour keeps playing. The start of the file can be fetched ahead, when the title's page opens, so the
+/// player has it as soon as Play is pressed.
 final class DriveStream: NSObject {
     let fileID: String
     private let loader: Loader
@@ -90,27 +90,13 @@ final class DriveStream: NSObject {
         }
     }
 
-    /// Not used for playing any more: the player fetching from Drive's own address asks Google for everything from
-    /// where it is to the end of the film each time it starts, seeks or reconnects, which the app can't change, and
-    /// the day it was used Google refused the big films for the rest of the day
-    /// (downloadQuotaExceeded). The asset above asks for a piece at a time instead.
-    ///
-    /// Drive's own address with the sign-in in the request's header, for the player to fetch and buffer itself. Nil
-    /// without a kept token lasting at least [minLife] seconds. [expires] is when the sign-in it was given runs out
-    /// (seconds since 1970): the player's requests are refused after that.
-    nonisolated static func directAsset(fileID: String, minLife: Double = 900) -> (asset: AVURLAsset, expires: Double)? {
-        guard let kept = GoogleDrive.cachedTokenUntil(minLife: minLife) else { return nil }
-        let asset = AVURLAsset(url: GoogleDrive.mediaURL(fileID),
-                               options: ["AVURLAssetHTTPHeaderFieldsKey": ["Authorization": "Bearer \(kept.token)"]])
-        return (asset, kept.expires)
-    }
-
     /// Why the last part couldn't be fetched, in the last few seconds: Google's reason or the connection's (the
     /// player passes on only a number, "OSStatus -1001").
     var recentFailure: Error? { loader.failure.recent(within: 20) }
 
-    /// Gets a token that will last the film's start and fetches the file's first part (and its index when that's
-    /// further on), kept for a while for the player. Asked again for the same file, it does nothing.
+    /// Gets a token that will last the film's start and fetches the file's first part, kept for a while for the
+    /// player. Asked again for the same file, it does nothing. (Its index too, when that was further on, until a page
+    /// opened without Play being pressed cost up to 9 MB: nothing more than the start is fetched now.)
     static func prefetch(fileID: String) {
         Task {
             // One that lasts: the film's first minutes then never wait for a new sign-in.
@@ -157,6 +143,11 @@ extension DriveStream: FilmBytes {
     func forgetReads() {
         let l = loader
         streamQueue.async { l.forgetReads() }
+    }
+
+    func done(lane: Int) {
+        let l = loader
+        streamQueue.async { l.done(lane: lane) }
     }
 }
 
@@ -205,37 +196,29 @@ private final class StreamRouter: NSObject, URLSessionDataDelegate {
     }
 }
 
-/// Parts of files fetched ahead of Play (the start, and the index when it's further on), kept for a while. Only
-/// touched on the stream queue.
+/// The start of files fetched ahead of Play, kept for a while. Only touched on the stream queue.
 private enum Prefetch {
-    struct Part { let offset: Int64; let data: Data }
-    struct Entry { var total: Int64; var mime: String?; var parts: [Part]; var at: Date }
+    struct Entry { var total: Int64; var mime: String?; var head: Data; var at: Date }
 
     static var cache: [String: Entry] = [:]
     /// Files being fetched ahead, and what's waiting for them (the player's first requests).
     static var waiting: [String: [() -> Void]] = [:]
 
     static let headBytes: Int64 = 1 << 20
-    static let indexCap: Int64 = 8 << 20
 
     static func start(_ id: String, token: String) {
         if let e = cache[id], Date().timeIntervalSince(e.at) < 1800 { return }
         guard waiting[id] == nil else { return }
         waiting[id] = []
-        // The player never waits longer than this for it.
-        streamQueue.asyncAfter(deadline: .now() + 5) { Prefetch.release(id) }
+        // The player waits for it until it has come or failed (its request gives up after a few seconds without a
+        // word from Google): let go of sooner, after five seconds as it was, the player asked Google for the same
+        // start again whenever Google took longer than that to answer.
         PartFetch.run(id, token: token, from: 0, count: headBytes) { head in
-            guard let head, head.total > 0 else { Prefetch.release(id); return }
-            Prefetch.cache[id] = Entry(total: head.total, mime: head.mime, parts: [Part(offset: 0, data: head.data)], at: Date())
-            Prefetch.trim()
-            guard DriveStream.unplayable(head.mime) == nil, let more = Prefetch.indexRange(head.data, total: head.total) else {
-                Prefetch.release(id)
-                return
+            if let head, head.total > 0 {
+                Prefetch.cache[id] = Entry(total: head.total, mime: head.mime, head: head.data, at: Date())
+                Prefetch.trim()
             }
-            PartFetch.run(id, token: token, from: more.lowerBound, count: more.upperBound - more.lowerBound) { index in
-                if let index { Prefetch.cache[id]?.parts.append(Part(offset: more.lowerBound, data: index.data)) }
-                Prefetch.release(id)
-            }
+            Prefetch.release(id)
         }
     }
 
@@ -251,35 +234,10 @@ private enum Prefetch {
         w.forEach { $0() }
     }
 
-    /// The three most recent files only.
+    /// The eight most recent files only (a megabyte each): going back to a title's page a moment later doesn't
+    /// fetch its start again.
     static func trim() {
-        while cache.count > 3, let oldest = cache.min(by: { $0.value.at < $1.value.at })?.key { cache[oldest] = nil }
-    }
-
-    /// Where an MP4's index (its "moov" box) is when it isn't all in the first part: after the media data, or running
-    /// past the first part. Nil when it's all there already, or the file isn't laid out as boxes.
-    static func indexRange(_ d: Data, total: Int64) -> Range<Int64>? {
-        let b = [UInt8](d)
-        func u32(_ i: Int) -> UInt64 { UInt64(b[i]) << 24 | UInt64(b[i + 1]) << 16 | UInt64(b[i + 2]) << 8 | UInt64(b[i + 3]) }
-        let have = Int64(b.count)
-        var off = 0
-        while off + 8 <= b.count {
-            var size = Int64(u32(off))
-            let type = String(bytes: b[(off + 4)..<(off + 8)], encoding: .ascii) ?? ""
-            if size == 1 {
-                guard off + 16 <= b.count else { return nil }
-                size = Int64(bitPattern: u32(off + 8) << 32 | u32(off + 12))
-            } else if size == 0 {
-                size = total - Int64(off)
-            }
-            guard size >= 8 else { return nil }
-            let end = Int64(off) + size
-            if type == "moov" { return end > have ? have..<min(end, have + indexCap) : nil }
-            if type == "mdat" { return end < total ? end..<min(total, end + indexCap) : nil }
-            guard end < have else { return nil }
-            off = Int(end)
-        }
-        return nil
+        while cache.count > 8, let oldest = cache.min(by: { $0.value.at < $1.value.at })?.key { cache[oldest] = nil }
     }
 }
 
@@ -643,7 +601,8 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
     private var byTask: [Int: Piece] = [:]
     private var wants: [Want] = []
     /// The app's own player's reads still being gathered, and where each of its readers has got to (its picture 0,
-    /// its sound 1, its subtitles 2): places the film is read from, like the player's requests.
+    /// its sound 1, its subtitles 2): places the film is read from, like the player's requests. Not its chapters
+    /// (`FilmLane.chapters`), read once.
     private var reads: [Read] = []
     private var lanes: [Int: Int64] = [:]
     /// The app's own player has the file's index: Apple's reader isn't answered any more (`dropPlayerRequests`).
@@ -771,20 +730,18 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         return overflow ? nil : end
     }
 
-    /// What was fetched ahead of Play (the file's start, and its index when that's further on) becomes pieces like
-    /// any others.
+    /// What was fetched ahead of Play (the file's start) becomes a piece like any other.
     private func adopt() {
         guard !adopted, let e = Prefetch.cache[fileID] else { return }
         adopted = true
         if e.total > 0 { total = e.total; notes.sized(e.total) }
         mime = e.mime
         unplayable = DriveStream.unplayable(e.mime)
-        for part in e.parts where !part.data.isEmpty && piece(holding: part.offset) == nil {
-            let p = Piece(offset: part.offset, asked: Int64(part.data.count), step: 0)
-            p.data = part.data
-            p.fetching = false
-            pieces.append(p)
-        }
+        guard !e.head.isEmpty, piece(holding: 0) == nil, piece(bringing: 0) == nil else { return }
+        let p = Piece(offset: 0, asked: Int64(e.head.count), step: 0)
+        p.data = e.head
+        p.fetching = false
+        pieces.append(p)
     }
 
     /// The piece that holds the byte at [at], and the one being fetched that will.
@@ -810,14 +767,24 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         let read = Read(lane: lane, at: offset, end: offset + Int64(max(0, count)), then: then)
         read.data.reserveCapacity(max(0, count))
         reads.append(read)
-        lanes[lane] = offset
+        if lane != FilmLane.chapters { lanes[lane] = offset }
         pump(read)
     }
 
     /// The app's own player wants nothing it asked for before (it was moved to another place, or closed). What's
-    /// on its way from Google carries on and is kept, as for the player's dropped requests.
+    /// on its way from Google carries on and is kept, as for the player's dropped requests. Where its readers had got
+    /// to is no place the film is read from any more: each says where it reads next. (Kept as places, the old ones
+    /// kept what was around them for the rest of the film, and what the picture had just left went first.)
     func forgetReads() {
         reads = []
+        lanes = [:]
+    }
+
+    /// The app's own player has stopped reading with [lane] (its subtitles turned off, say): what that reader asked
+    /// for and hasn't had is dropped, and where it had got to is no longer a place the film is read from.
+    func done(lane: Int) {
+        reads.removeAll { $0.lane == lane }
+        lanes[lane] = nil
     }
 
     /// Apple's reader has done what it was for (it read the file's index, which the app's own player now keeps):
@@ -846,9 +813,13 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
     }
 
     /// Gathers [read] as far as it can be: from the pieces that are held, else it waits for the one on its way,
-    /// else Google is asked for the piece it needs next.
+    /// else Google is asked for the piece it needs next. The chapters, read once, are asked for no further than the
+    /// read goes, and nothing is fetched after them: a few hundred bytes of names cost a 4 MB piece and an 8 MB one
+    /// ahead of it, every time a film was opened part-way, and that again for each chapter in a film whose names are
+    /// spread through it.
     private func pump(_ read: Read) {
         guard reads.contains(where: { $0 === read }) else { return }
+        let once = read.lane == FilmLane.chapters
         while read.at < read.end {
             // Past the end of the file: what there is.
             if let size = total, read.at >= size { break }
@@ -857,9 +828,9 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
                     coming.used = Date()
                     return
                 }
-                if !ask(from: read.at, upTo: nil, sizeOnly: false, most: mostStep(lane: read.lane, at: read.at)) {
+                if !ask(from: read.at, upTo: once ? read.end : nil, sizeOnly: false, most: mostStep(lane: read.lane, at: read.at)) {
                     fail(read, URLError(.resourceUnavailable))
-                } else if let asked = piece(bringing: read.at) {
+                } else if !once, let asked = piece(bringing: read.at) {
                     // And the piece after it, at the same moment: a film starts with two pieces on their way, not
                     // with the second asked for only once the first has come.
                     ahead(reading: asked, lane: read.lane)
@@ -870,9 +841,11 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
             let lo = piece.data.startIndex + Int(read.at - piece.offset), hi = piece.data.startIndex + Int(upTo - piece.offset)
             read.data.append(piece.data[lo..<hi])
             read.at = upTo
-            lanes[read.lane] = upTo
             piece.used = Date()
-            ahead(reading: piece, lane: read.lane)
+            if !once {
+                lanes[read.lane] = upTo
+                ahead(reading: piece, lane: read.lane)
+            }
         }
         reads.removeAll { $0 === read }
         notes.readerGot(Int64(read.data.count))
@@ -882,8 +855,11 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
     /// The app's own player reading [piece]: the piece after it is asked for at once, so the film never waits for
     /// Google to start sending between pieces. (From a film's first piece on: it reads only where it plays, where
     /// Apple's player looks at many places as it opens a film.) Sound read near the picture leaves that to the
-    /// picture's reader, whose pieces hold both.
+    /// picture's reader, whose pieces hold both. Not for the subtitles or the chapters: read a little at a time, well
+    /// before they're shown, they wait for a piece as well as anything (subtitles stored apart from the picture
+    /// fetched 8 MB ahead of them each time, where a few kilobytes of them were read).
     private func ahead(reading piece: Piece, lane: Int) {
+        guard lane == FilmLane.picture || lane == FilmLane.sound else { return }
         let next = piece.limit
         guard next < (total ?? .max) else { return }
         if lane != 0, let picture = lanes[0], abs(picture - next) < Loader.nearPicture { return }
@@ -997,7 +973,8 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         let piece = Piece(offset: at, asked: length, step: step)
         piece.data.reserveCapacity(Int(length))
         pieces.append(piece)
-        // Too many at once (the player has moved about): the one nobody is waiting for that was used longest ago goes.
+        // Too many at once (the player has moved about): the one nobody is waiting for that was used longest ago stops
+        // being fetched (what has come of it is kept).
         let fetching = pieces.filter { $0.fetching }
         if fetching.count > (lanes.isEmpty ? Loader.fetchingAtMost : Loader.fetchingAtMostOwn),
            let idle = fetching.filter({ p in p !== piece && !wanted(p) }).min(by: { $0.used < $1.used }) {
@@ -1041,8 +1018,18 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
                 streamQueue.async { self.send(piece, token: token) }
             } catch {
                 let ns = error as NSError
-                await MainActor.run { Diagnostics.shared.notePlayback("Drive sign-in couldn’t be renewed (\(ns.domain) \(ns.code))") }
-                streamQueue.async { self.gaveUp(piece, error) }
+                streamQueue.async {
+                    // The connection, not the sign-in (the Wi‑Fi hiccuping as the hour's sign-in runs out): asked again
+                    // in a moment, as a piece is, instead of the film stopping with "No connection".
+                    let passing = (error as? URLError).map { Loader.transient.contains($0.code) || $0.code == .notConnectedToInternet } ?? false
+                    let again = passing && piece.attempts < 3
+                    Task { @MainActor in
+                        Diagnostics.shared.notePlayback("Drive sign-in couldn’t be renewed (\(ns.domain) \(ns.code))" + (again ? ", asked again" : ""))
+                    }
+                    guard again else { self.gaveUp(piece, error); return }
+                    piece.attempts += 1
+                    self.again(piece, after: Double(piece.attempts))
+                }
             }
         }
     }
@@ -1252,7 +1239,8 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         feed()
     }
 
-    /// Lets go of [piece], whatever of it has arrived.
+    /// Stops fetching [piece]. What has arrived of it is kept, as a piece that ends there (Google has sent it: it
+    /// isn't asked for again); with nothing arrived, it goes.
     private func drop(_ piece: Piece) {
         if let t = piece.task {
             byTask[t.taskIdentifier] = nil
@@ -1261,8 +1249,18 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         }
         piece.task = nil
         piece.fetching = false
-        pieces.removeAll { $0 === piece }
-        unfile(piece)
+        guard !piece.data.isEmpty else {
+            pieces.removeAll { $0 === piece }
+            unfile(piece)
+            return
+        }
+        piece.asked = Int64(piece.data.count)
+        // Kept in memory (too small for a file of its own, or none to go to): only what came, not the room set aside
+        // for the whole piece.
+        if !filing || folder == nil || piece.data.count < Loader.worthFiling {
+            piece.data = piece.data.subdata(in: piece.data.startIndex..<piece.data.endIndex)
+        }
+        store(piece)
     }
 
     /// Google refused a piece. Busy (its rate limits, a server error): asked again after a growing pause. A file it

@@ -117,7 +117,13 @@ final class PhonePlayback {
     static func warm(_ a: PlayAction) {
         guard playsHere, canPlay(a), a.key.hasPrefix("drive:"), GoogleDrive.signedIn,
               DriveDownloads.shared.local(a.key) == nil else { return }
-        DriveStream.prefetch(fileID: String(a.key.dropFirst(6)))
+        let id = String(a.key.dropFirst(6))
+        #if os(tvOS)
+        // The Apple TV's own player opens a film from the index kept here, and reads it from where it was left off:
+        // the film's start, fetched ahead, went unused (every page opened, whether or not Play was pressed).
+        if FilmIndex.isKept(id) { return }
+        #endif
+        DriveStream.prefetch(fileID: id)
     }
 
     /// Something that plays one particular file (not "the next episode", which the TV works out).
@@ -479,18 +485,10 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
     private var pendingOffer: (play: PhonePlay, id: String, words: String?)?
     /// Says so when it hasn't started in time.
     private var watchdog: Task<Void, Never>?
-    /// Playing Drive's address directly: its file, when the sign-in it was given runs out (seconds since 1970), and
-    /// the task that renews it before then.
-    private var directID: String?
-    private var directExpires: Double = 0
-    private var renew: Task<Void, Never>?
-    /// The item playing now (it changes when Drive's address fails and the file is read request by request).
+    /// The item playing now.
     private var item: AVPlayerItem?
-    /// The player's title and picture for the film, given to every item that takes over.
+    /// The player's title and picture for the film.
     private var metadata: [AVMetadataItem] = []
-    /// Where an item taking over mid-film (a renewed sign-in, the other way after Drive's address failed) goes on
-    /// from, once it's open.
-    private var resumeAt: CMTime?
     /// How long the start waited for the TV to change its picture mode (for the Macs' log).
     private var switchWait: Double?
     /// The film whose picture and sound formats have been written down.
@@ -608,7 +606,6 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
     /// Start Over, in the player's bar: from the beginning, playing.
     private func startOver() {
         guard begun, let p = player else { return }
-        resumeAt = nil
         p.seek(to: .zero)
         p.play()
     }
@@ -621,56 +618,6 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         under.dismiss(animated: true)
     }
     #endif
-
-    /// A sign-in lasts an hour, and the one Drive's address was given may have had much less left (a fixed 40 minutes
-    /// let a film whose sign-in had 30 left stop, and go on the slower way). Five minutes before it runs out: the same
-    /// place in a fresh item with a fresh one, opened before it takes over (so the picture only pauses a moment), with
-    /// the audio and subtitles picked.
-    private func renewSignIn(_ p: AVPlayer, _ play: PhonePlay) {
-        renew?.cancel()
-        renew = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                let left = (self?.directExpires ?? 0) - Date().timeIntervalSince1970
-                // A minute between tries at the least (Google out of reach near the end: asked again), an hour at most.
-                try? await Task.sleep(nanoseconds: UInt64(min(3600, max(60, left - 300)) * 1_000_000_000))
-                guard !Task.isCancelled, let self, self.player === p, let id = self.directID, let old = p.currentItem else { return }
-                guard (try? await GoogleDrive.token(minLife: 2700)) != nil,
-                      let fresh = DriveStream.directAsset(fileID: id, minLife: 2700),
-                      (try? await fresh.asset.load(.isPlayable)) == true,
-                      self.player === p, self.directID == id, p.currentItem === old else { continue }
-                let next = AVPlayerItem(asset: fresh.asset)
-                next.externalMetadata = self.metadata
-                await Self.keepChoices(from: old, to: next)
-                guard self.player === p, self.directID == id, p.currentItem === old else { continue }
-                let at = p.currentTime()
-                let wasPlaying = p.rate > 0
-                self.resumeAt = at
-                self.directExpires = fresh.expires
-                self.watch(next, p, play)
-                p.replaceCurrentItem(with: next)
-                Self.place(p, at: at)
-                if wasPlaying { p.play() }
-            }
-        }
-    }
-
-    /// [p] to [at] and never past it: from the keyframe up to two seconds before (quick to show). It may be asked
-    /// before the item has opened (it goes there once it has), as the resume point is.
-    private static func place(_ p: AVPlayer, at: CMTime) {
-        p.seek(to: at, toleranceBefore: PhonePlayback.nearEnough, toleranceAfter: .zero)
-    }
-
-    /// The audio and subtitles picked on [old] (another language, subtitles on) picked again on [fresh], which would
-    /// otherwise start with the film's own.
-    private static func keepChoices(from old: AVPlayerItem, to fresh: AVPlayerItem) async {
-        for kind in [AVMediaCharacteristic.audible, .legible] {
-            guard let was = try? await old.asset.loadMediaSelectionGroup(for: kind),
-                  let now = try? await fresh.asset.loadMediaSelectionGroup(for: kind),
-                  let picked = old.currentMediaSelection.selectedMediaOption(in: was),
-                  let i = was.options.firstIndex(of: picked), i < now.options.count else { continue }
-            fresh.select(now.options[i], in: now)
-        }
-    }
 
     func present(_ play: PhonePlay) {
         // One still showing (another Play while it's up, or one in picture in picture): closed first, without it
@@ -781,8 +728,8 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
                 try? await Task.sleep(nanoseconds: 100_000_000)
                 guard let self, self.player === p else { return }
                 if p.timeControlStatus == .playing { PhonePlayback.playing(self.item ?? item); return }
-                // Said why (Drive's address failing isn't: the other way is tried, and waited for here).
-                if (self.item ?? item).status == .failed, self.directID == nil { return }
+                // Said why (`watch`).
+                if (self.item ?? item).status == .failed { return }
             }
             guard let self, self.player === p else { return }
             self.failed(PhonePlayback.slowerThanFilm(self.stream, self.item ?? item) ?? PhonePlayback.tooSlow)
@@ -790,13 +737,9 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         show(c, tries: 0)
     }
 
-    /// The file opening, or failing. Drive's address failing (a file Google labels with no video type, a sign-in it
-    /// turned down, the connection to it lost) isn't said: the same file is read request by request instead, the
-    /// way it always opened.
+    /// The file opening, or failing (said with Google's own reason when it gave one), for as long as it plays.
     private func watch(_ item: AVPlayerItem, _ p: AVPlayer, _ play: PhonePlay) {
         self.item = item
-        // One taking over mid-film (a renewed sign-in, the other way): the same minute ahead at most.
-        if begun { PhonePlayback.playing(item) }
         statusWatch?.invalidate()
         let which = ObjectIdentifier(item)
         statusWatch = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
@@ -807,7 +750,6 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
             Task { @MainActor in
                 guard let self, self.player === p, let now = self.item, ObjectIdentifier(now) == which else { return }
                 if let words {
-                    if let id = self.directID { self.fallBack(p, play, id: id, why: code); return }
                     // Google's own reason when it refused the file, else what the stream heard from Google or the
                     // connection (the player passes on only a number).
                     let refusal = self.stream?.refusalNow()
@@ -837,41 +779,6 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
                     self.ready(p, play)
                 }
             }
-        }
-    }
-
-    /// Drive's address didn't open or stopped: the same file from DriveStream, from where it was.
-    private func fallBack(_ p: AVPlayer, _ play: PhonePlay, id: String, why: String) {
-        Diagnostics.shared.notePlayback("\(play.title): Drive’s address failed (\(why)), read request by request instead")
-        directID = nil
-        renew?.cancel()
-        renew = nil
-        // Where it was: an item that failed while taking over mid-film never got there itself.
-        let at = resumeAt ?? p.currentTime()
-        let old = p.currentItem
-        let s = DriveStream(fileID: id, name: play.title)
-        stream = s
-        let fresh = AVPlayerItem(asset: s.asset())
-        fresh.externalMetadata = metadata
-        PhonePlayback.quickStart(fresh)
-        // Not open until this one is (the player coming on screen meanwhile must wait for it), and not started
-        // early for the item that failed.
-        fileReady = false
-        startAnyway?.cancel()
-        startAnyway = nil
-        watch(fresh, p, play)
-        p.replaceCurrentItem(with: fresh)
-        if begun {
-            // It had been playing: on from the same place (looked at again once it's open), with the audio and
-            // subtitles picked.
-            if at.isValid, at.seconds > 1 {
-                p.seek(to: at, toleranceBefore: PhonePlayback.nearEnough, toleranceAfter: PhonePlayback.nearEnough)
-                resumeAt = at
-            }
-            if let old { Task { @MainActor in await Self.keepChoices(from: old, to: fresh) } }
-            p.play()
-        } else {
-            PhonePlayback.seekAhead(p, play)
         }
     }
 
@@ -911,7 +818,7 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         let dropped = events.reduce(0) { $0 + max(0, $1.numberOfDroppedVideoFrames) }
         let speed = events.last.map { max(0, $0.observedBitrate) / 1_000_000 } ?? 0
         let start = events.first.map { max(0, $0.startupTime) } ?? 0
-        let via = directID != nil ? "Drive’s address" : stream != nil ? "request by request" : "a download or the TV"
+        let via = stream != nil ? "request by request" : "a download or the TV"
         let mode = switchWait.map { String(format: ", %.1f s for the TV’s picture mode", $0) } ?? ""
         Diagnostics.shared.notePlayback("\(play.title) via \(via): started in \(String(format: "%.1f", start)) s\(mode), \(stalls) stalls, \(dropped) dropped frames, \(String(format: "%.0f", speed)) Mb/s" + (asked.map { ", \($0)" } ?? ""))
     }
@@ -921,11 +828,6 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
     /// before the TV switches to the film's 4K or HDR mode) its first seconds stuttered.
     private func ready(_ p: AVPlayer, _ play: PhonePlay) {
         fileReady = true
-        // An item that took over mid-film: at the same place, if the seek asked for before it opened didn't take.
-        if let at = resumeAt {
-            resumeAt = nil
-            if at.isValid, abs(p.currentTime().seconds - at.seconds) > 3 { Self.place(p, at: at) }
-        }
         guard !begun else { return }
         guard onScreen else {
             // The player not reported on screen yet: two seconds, then it plays anyway if it is up (a presentation
@@ -949,7 +851,6 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         startAnyway?.cancel()
         startAnyway = nil
         begun = true
-        if directID != nil { renewSignIn(p, play) }
         #if os(tvOS)
         let c = controller
         #endif
@@ -1253,8 +1154,6 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         player?.replaceCurrentItem(with: nil)
         player = nil
         stream = nil
-        directID = nil
-        directExpires = 0
         item = nil
         metadata = []
         #if os(tvOS)
@@ -1263,10 +1162,7 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         nextUp = nil
         offeringNext = false
         #endif
-        resumeAt = nil
         switchWait = nil
-        renew?.cancel()
-        renew = nil
         current = nil
         controller = nil
         PlayCrumb.clear()
@@ -1332,6 +1228,9 @@ final class MacPlayer: NSObject, NSWindowDelegate {
     private var pointerAt = Date()
     private var current: PhonePlay?
     private var watch: Task<Void, Never>?
+    /// The film has played (its first frame moved): only then is where it got to kept. One that never started (it
+    /// failed to open) would only stamp its old place as the newest, over a TV's newer one.
+    private var begun = false
 
     /// A film is open in its window (Space is its own there, not the TV's: see `SpaceKey`).
     var isOpen: Bool { player != nil }
@@ -1400,9 +1299,11 @@ final class MacPlayer: NSObject, NSWindowDelegate {
         }
         watch = Task { [weak self] in
             // Playing as soon as the file is open; a file Apple's player can't open, the source out of reach, or no
-            // start in time: said over the player.
-            var begun = false
-            for _ in 0..<(PhonePlayback.startLimit * 20) {
+            // start in time: said over the player. Watched for as long as the film is open: one that fails part-way
+            // (Google's daily limit reached, the connection gone) says why too, where it froze without a word.
+            var opened = false
+            var looks = 0
+            while true {
                 guard let self, self.player === p else { return }
                 // What the stream heard from Google or the connection, when it did (the player passes on a number).
                 if item.status == .failed {
@@ -1416,16 +1317,25 @@ final class MacPlayer: NSObject, NSWindowDelegate {
                     self.failed(words)
                     return
                 }
-                if !begun, item.status == .readyToPlay {
-                    begun = true
+                if !opened, item.status == .readyToPlay {
+                    opened = true
                     PhonePlayback.noteFormats(of: item, title: play.title)
                     await PhonePlayback.begin(p, play)
                 }
-                if begun, p.timeControlStatus == .playing { PhonePlayback.playing(item); return }
-                try? await Task.sleep(nanoseconds: 50_000_000)
+                if !self.begun {
+                    if opened, p.timeControlStatus == .playing {
+                        self.begun = true
+                        PhonePlayback.playing(item)
+                    } else {
+                        looks += 1
+                        if looks >= PhonePlayback.startLimit * 20 {
+                            self.failed(PhonePlayback.slowerThanFilm(self.stream, item) ?? PhonePlayback.tooSlow)
+                            return
+                        }
+                    }
+                }
+                try? await Task.sleep(nanoseconds: self.begun ? 500_000_000 : 50_000_000)
             }
-            guard let self, self.player === p else { return }
-            self.failed(PhonePlayback.slowerThanFilm(self.stream, item) ?? PhonePlayback.tooSlow)
         }
     }
 
@@ -1472,7 +1382,7 @@ final class MacPlayer: NSObject, NSWindowDelegate {
     }
 
     private func report() {
-        guard let play = current, let p = player else { return }
+        guard begun, let play = current, let p = player else { return }
         let pos = p.currentTime().seconds, dur = p.currentItem?.duration.seconds ?? 0
         guard pos.isFinite, pos > 0 else { return }
         DriveLibrary.shared.played(play.key, title: play.title, pos: pos * 1000, dur: dur.isFinite ? dur * 1000 : 0)
@@ -1540,6 +1450,7 @@ final class MacPlayer: NSObject, NSWindowDelegate {
         player = nil
         stream = nil
         current = nil
+        begun = false
         // Its place is kept already (written each time the window moved): the name is free for the next film's window.
         _ = window?.setFrameAutosaveName("")
         window?.delegate = nil

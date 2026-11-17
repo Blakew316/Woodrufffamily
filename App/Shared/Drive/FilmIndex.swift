@@ -22,6 +22,13 @@ enum FilmIndex {
         return folder?.appendingPathComponent("\(safe).mp4")
     }
 
+    /// Whether Drive file [id]'s index is kept on this device: the app's own player opens the film from it, with
+    /// nothing of the film fetched first.
+    static func isKept(_ id: String) -> Bool {
+        guard let url = file(id) else { return false }
+        return FileManager.default.fileExists(atPath: url.path)
+    }
+
     /// The index of Drive file [id], whose stream is [stream]. [fresh]: read from Google again whatever is kept.
     static func open(_ stream: DriveStream, id: String, fresh: Bool = false) async throws -> Opened {
         let url = file(id)

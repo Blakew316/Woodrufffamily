@@ -66,6 +66,41 @@ public enum FilmBuffering {
     }
 }
 
+/// How often the app's own player has had to start a decoder afresh (`FilmPlayer`'s mend): a decoder that keeps
+/// giving up stops the film, but one that let go of what it held each time the app was put away and brought back
+/// (minutes apart) never adds up to that. Counted over the whole film, the sixth return from the Home screen in one
+/// viewing stopped it.
+public struct FilmMends: Equatable, Sendable {
+    /// Mends this close together (seconds) are one run of them.
+    public static let within: TimeInterval = 60
+
+    /// Mends in the current run, and when the last one was.
+    public private(set) var inARow = 0
+    public private(set) var last: Date?
+
+    public init() {}
+
+    /// One more mend at [now]: how many there have been in a row, each within a minute of the one before.
+    public mutating func note(at now: Date) -> Int {
+        if let last, now.timeIntervalSince(last) <= Self.within { inARow += 1 } else { inARow = 1 }
+        last = now
+        return inARow
+    }
+}
+
+/// Which of a film's sound tracks takes over when the one playing can't be played after all (the app's own decoder
+/// made nothing of it).
+public enum FilmSounds {
+    /// The tracks to try, by their place in [languages] (each one's language, in the film's own order): those in
+    /// [language], the given-up one's, first, then the others. Without it, the film's first track that played took
+    /// over, whatever its language: another language, or a commentary.
+    public static func order(_ languages: [String?], like language: String?) -> [Int] {
+        let wanted = language?.lowercased()
+        let same = languages.indices.filter { languages[$0]?.lowercased() == wanted }
+        return same + languages.indices.filter { languages[$0]?.lowercased() != wanted }
+    }
+}
+
 /// The words of a film's own subtitles.
 public enum FilmText {
     /// What one sample of a film's subtitle track says: its length in two bytes, then the words (whatever follows

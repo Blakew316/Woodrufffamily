@@ -4,12 +4,29 @@ import CoreMedia
 
 /// Where the app's own player gets a film's bytes from.
 public protocol FilmBytes: AnyObject {
-    /// [count] bytes from [offset]. [lane]: which of the player's readers asks (its picture 0, its sound 1, its
-    /// subtitles 2): each reads straight on from its own place, so what's fetched ahead for one must not be thrown
-    /// away for another. Answers on any thread; with fewer bytes than asked only where the file ends.
+    /// [count] bytes from [offset]. [lane]: which of the player's readers asks (`FilmLane`): each reads straight on
+    /// from its own place, so what's fetched ahead for one must not be thrown away for another; the chapters are read
+    /// once, and nothing needs fetching around them. Answers on any thread; with fewer bytes than asked only where
+    /// the file ends.
     func read(from offset: Int64, count: Int, lane: Int, then: @escaping (Result<Data, Error>) -> Void)
     /// Nothing asked for so far is wanted any more (the film was moved to another place, or closed).
     func forgetReads()
+    /// The reader [lane] reads no more (the subtitles turned off): what it asked for and hasn't had isn't wanted,
+    /// and where it had got to is no place the film is read from.
+    func done(lane: Int)
+}
+
+extension FilmBytes {
+    public func done(lane: Int) {}
+}
+
+/// The app's own player's readers, as it tells `FilmBytes` which one asks.
+public enum FilmLane {
+    public static let picture = 0
+    public static let sound = 1
+    public static let words = 2
+    /// The film's chapters: their names, read once, a run at a time, wherever they are in the file.
+    public static let chapters = 3
 }
 
 /// The app's own film player.
@@ -294,17 +311,24 @@ public final class FilmPlayer: @unchecked Sendable {
     private var waitBegan: Date?
     private var hasWaited = false
     private var lastMend = Date.distantPast
+    /// The decoders started afresh lately, each within a minute of the last (`mend`).
+    private var mends = FilmMends()
     /// The picture in hand was under a second at the last look (`judge`).
     private var pictureWasThin = false
 
-    /// The track the film's chapters are in (their names, each at the time it starts), until they've been read; and
-    /// which try at reading them is the current one (a move to another place drops what was asked for).
+    /// The track the film's chapters are in (their names, each at the time it starts), until they've been read;
+    /// which try at reading them is the current one (a move to another place drops what was asked for); and how many
+    /// tries a part of them couldn't be had in.
     private var chapterTrack: Loaded?
     private var chapterTurn = 0
+    private var chapterFails = 0
 
     private var wordsReader: FilmTrackReader?
     private var wordsReading = false
     private var wordsUpTo = CMTime.invalid
+    /// Subtitle reads that couldn't be had in a row, and when the next may be asked for.
+    private var wordsFails = 0
+    private var wordsNotBefore = Date.distantPast
     private var lines: [(start: Double, end: Double, text: String)] = []
     private var saying: String?
 
@@ -448,7 +472,7 @@ public final class FilmPlayer: @unchecked Sendable {
         try queue.sync {
             if let picture {
                 guard let reader = FilmTrackReader(track: picture.track, shift: picture.shift) else { throw Failure.noIndex }
-                let pipe = Pipe(lane: 0, sound: false, reader: reader, format: picture.format)
+                let pipe = Pipe(lane: FilmLane.picture, sound: false, reader: reader, format: picture.format)
                 if let from = picture.remadeFrom, let to = picture.format {
                     pipe.remade = FilmPictureFormat.Remade(from: from, to: to)
                     pipe.known = FilmPictureFormat.knownSets(from)
@@ -464,7 +488,7 @@ public final class FilmPlayer: @unchecked Sendable {
             }
             if let chosen {
                 guard let reader = FilmTrackReader(track: chosen.track, shift: chosen.shift) else { throw Failure.noIndex }
-                let pipe = Pipe(lane: 1, sound: true, reader: reader, format: chosen.format)
+                let pipe = Pipe(lane: FilmLane.sound, sound: true, reader: reader, format: chosen.format)
                 pipe.decoding = decoding(for: chosen)
                 soundPipe = pipe
             }
@@ -486,27 +510,36 @@ public final class FilmPlayer: @unchecked Sendable {
     }
 
     /// Reads the film's chapters (their names are in the film itself, a few hundred bytes of it): asked for a
-    /// moment after the film has been placed, so they never hold up its start.
-    private func chaptersSoon() {
+    /// moment after the film has been placed ([after] seconds), so they never hold up its start. They're read as
+    /// chapters (`FilmLane.chapters`): the stream asks for those bytes alone, wherever they are.
+    private func chaptersSoon(after delay: Double = 2) {
         guard chapterTrack != nil else { return }
         chapterTurn += 1
         let turn = chapterTurn
-        queue.asyncAfter(deadline: .now() + 2) { [weak self] in
-            guard let self, turn == self.chapterTurn, !self.closed, let from = self.chapterTrack,
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, turn == self.chapterTurn, !self.closed, self.why == nil, let from = self.chapterTrack,
                   let reader = FilmTrackReader(track: from.track, shift: from.shift) else { return }
             var runs: [FilmRun] = []
             while runs.count < 64, let run = reader.next(most: 1 << 20, gap: 64 << 10, limit: 480, seconds: .infinity) {
                 runs.append(run)
             }
-            self.readChapters(runs, at: 0, found: [], turn: turn)
+            self.readChapters(runs, at: 0, found: [], failed: false, turn: turn)
         }
     }
 
-    private func readChapters(_ runs: [FilmRun], at i: Int, found: [Chapter], turn: Int) {
+    private func readChapters(_ runs: [FilmRun], at i: Int, found: [Chapter], failed: Bool, turn: Int) {
         guard turn == chapterTurn, !closed else { return }
         guard i < runs.count else {
-            // All read: they're known from now on.
-            chapterTrack = nil
+            if failed {
+                // A part of them couldn't be had (the connection, say): what was had is shown, and they're read again
+                // in half a minute (or when the film is next moved), three tries in all. Marked as read, as they
+                // were, a hiccup in the film's first seconds left it without its chapters.
+                chapterFails += 1
+                if chapterFails >= 3 { chapterTrack = nil } else { chaptersSoon(after: 30) }
+            } else {
+                // All read: they're known from now on.
+                chapterTrack = nil
+            }
             guard !found.isEmpty else { return }
             lock.lock()
             sharedFilm.chapters = found.sorted { $0.start < $1.start }
@@ -516,13 +549,14 @@ public final class FilmPlayer: @unchecked Sendable {
         }
         let run = runs[i]
         guard run.length > 0 else {
-            readChapters(runs, at: i + 1, found: found, turn: turn)
+            readChapters(runs, at: i + 1, found: found, failed: failed, turn: turn)
             return
         }
-        bytes.read(from: run.offset, count: run.length, lane: 2) { [weak self] result in
+        bytes.read(from: run.offset, count: run.length, lane: FilmLane.chapters) { [weak self] result in
             self?.queue.async {
                 guard let self else { return }
                 var found = found
+                var failed = failed
                 if case .success(let data) = result, data.count >= run.length {
                     for sample in run.samples where sample.size > 0 {
                         let from = Int(sample.offset - run.offset)
@@ -530,8 +564,10 @@ public final class FilmPlayer: @unchecked Sendable {
                         let start = sample.shown.seconds
                         found.append(Chapter(title: FilmText.subtitle(part) ?? "", start: start.isFinite ? max(0, start) : 0))
                     }
+                } else {
+                    failed = true
                 }
-                self.readChapters(runs, at: i + 1, found: found, turn: turn)
+                self.readChapters(runs, at: i + 1, found: found, failed: failed, turn: turn)
             }
         }
     }
@@ -631,8 +667,7 @@ public final class FilmPlayer: @unchecked Sendable {
             self.sharedNotes.newLayers += 1
             self.lock.unlock()
             if self.opened, self.placed, !self.closed, self.why == nil, !self.ended, let pipe = self.showing {
-                // (Where the picture's clock is: the sound's, and the lead the family set.)
-                self.reset(pipe, to: CMTimeAdd(self.clock.currentTime(), self.pictureLead))
+                self.reset(pipe, to: self.clock.currentTime())
                 self.fill(pipe)
             }
             self.judge()
@@ -735,7 +770,7 @@ public final class FilmPlayer: @unchecked Sendable {
     private func take(sound id: CMPersistentTrackID) -> Bool {
         guard let loaded = soundTracks[id], loaded.playable,
               let reader = FilmTrackReader(track: loaded.track, shift: loaded.shift) else { return false }
-        let pipe = Pipe(lane: 1, sound: true, reader: reader, format: loaded.format)
+        let pipe = Pipe(lane: FilmLane.sound, sound: true, reader: reader, format: loaded.format)
         pipe.decoding = decoding(for: loaded)
         // (Sound Apple can't decode never goes to its decoder: with no decoder of the app's, it isn't taken.)
         guard loaded.ours == nil || pipe.decoding != nil else { return false }
@@ -761,8 +796,8 @@ public final class FilmPlayer: @unchecked Sendable {
     private static let giveUpDecodingAfter = 1.5
 
     /// The sound track being decoded here can't be decoded after all (nothing came of `giveUpDecodingAfter` seconds
-    /// of it). It's marked as sound that can't be played, and the film's first sound that can takes over, as it did
-    /// before there was a decoder for this one; with none, the film goes on without sound.
+    /// of it). It's marked as sound that can't be played, and another that can takes over: one in the same language
+    /// first (`FilmSounds.order`), else the film's first; with none, the film goes on without sound.
     private func giveUpDecoding(_ pipe: Pipe) {
         guard pipe === soundPipe else { return }
         lock.lock()
@@ -771,16 +806,19 @@ public final class FilmPlayer: @unchecked Sendable {
         guard let id, let loaded = soundTracks[id] else { return }
         soundTracks[id] = Loaded(track: loaded.track, shift: loaded.shift, format: loaded.format, playable: false, ours: nil)
         lock.lock()
+        let language = sharedFilm.sounds.first { $0.id == id }?.language
         sharedFilm.sounds = sharedFilm.sounds.map {
             $0.id == id ? Sound(id: $0.id, language: $0.language, codec: $0.codec, channels: $0.channels, playable: false, decodedHere: false) : $0
         }
-        let others = sharedFilm.sounds.filter { $0.playable }.map(\.id)
+        let playable = sharedFilm.sounds.filter { $0.playable }
+        let others = FilmSounds.order(playable.map(\.language), like: language).map { playable[$0].id }
         sharedNotes.decodingGaveUp = true
         lock.unlock()
         for other in others where take(sound: other) { return }
         if pipe.requesting { soundRenderer.stopRequestingMediaData() }
         soundRenderer.flush()
         soundPipe = nil
+        bytes.done(lane: FilmLane.sound)
         lock.lock()
         sharedFilm.sound = nil
         lock.unlock()
@@ -792,6 +830,9 @@ public final class FilmPlayer: @unchecked Sendable {
         queue.async {
             guard self.opened, !self.closed else { return }
             self.wordsReader = id.flatMap { self.wordTracks[$0] }.flatMap { FilmTrackReader(track: $0.track, shift: $0.shift) }
+            // None: where they were read is no place the film is read from any more (left as one, it kept the
+            // pieces around it and let what the picture had just left go first).
+            if self.wordsReader == nil { self.bytes.done(lane: FilmLane.words) }
             self.resetWords(to: self.clock.currentTime())
             self.lock.lock()
             self.sharedFilm.showing = self.wordsReader == nil ? nil : id
@@ -849,8 +890,12 @@ public final class FilmPlayer: @unchecked Sendable {
         publish()
     }
 
-    /// [pipe] starts again from [target]: its decoder is emptied, and its reader goes to where decoding can start.
-    private func reset(_ pipe: Pipe, to target: CMTime) {
+    /// [pipe] starts again from the film's time [film]: its decoder is emptied, and its reader goes to where decoding
+    /// can start. The picture starts from where its own clock is then: the sound's, and the lead the family set (Sound
+    /// Timing). Started from the sound's time, a picture behind the sound showed nothing until the film played (the
+    /// paused picture black, after a skip or a return from the Home screen), and one ahead of it started late.
+    private func reset(_ pipe: Pipe, to film: CMTime) {
+        let target = pipe.sound ? film : CMTimeAdd(film, pictureLead)
         if let renderer = renderer(for: pipe) {
             if pipe.requesting { renderer.stopRequestingMediaData() }
             renderer.flush()
@@ -865,7 +910,7 @@ public final class FilmPlayer: @unchecked Sendable {
         pipe.resets += 1
         pipe.showFrom = target
         pipe.dropBefore = .invalid
-        if target.seconds <= 0.05 {
+        if !target.isNumeric || target.seconds <= 0.05 {
             pipe.reader.rewind()
         } else if let from = pipe.reader.seek(to: target, back: pipe.sound ? 2 : 0) {
             if !pipe.sound { pipe.dropBefore = from }
@@ -1288,7 +1333,8 @@ public final class FilmPlayer: @unchecked Sendable {
     }
 
     /// A decoder that has given up, or lost what it held (the app was put away and brought back): it's emptied and
-    /// started again from where the film is. Not more often than every two seconds; after five times, the film stops.
+    /// started again from where the film is. Not more often than every two seconds; after five times in a row (each
+    /// within a minute of the last), the film stops. (Returns from the Home screen, minutes apart, never add up.)
     private func mend(_ now: CMTime) {
         guard Date().timeIntervalSince(lastMend) > 2 else { return }
         var broken: [Pipe] = []
@@ -1307,12 +1353,12 @@ public final class FilmPlayer: @unchecked Sendable {
         }
         guard !broken.isEmpty else { return }
         lastMend = Date()
+        let times = mends.note(at: lastMend)
         lock.lock()
         sharedNotes.mended += 1
         sharedNotes.mendedPicture += picture
         sharedNotes.mendedSound += sound
         if let said { sharedNotes.mendWhy = said }
-        let times = sharedNotes.mended
         lock.unlock()
         guard times <= 5 else {
             fail(pictureRenderer?.error ?? soundRenderer.error ?? Failure.decoder)
@@ -1376,6 +1422,8 @@ public final class FilmPlayer: @unchecked Sendable {
         lines = []
         wordsReading = false
         wordsUpTo = .invalid
+        wordsFails = 0
+        wordsNotBefore = .distantPast
         if let reader = wordsReader {
             if target.seconds <= 0.05 { reader.rewind() } else if reader.seek(to: target) == nil { reader.rewind() }
         }
@@ -1387,7 +1435,7 @@ public final class FilmPlayer: @unchecked Sendable {
     private func words() {
         guard let reader = wordsReader, why == nil else { return }
         let now = clock.currentTime().seconds
-        if !wordsReading, !reader.ended, !(wordsUpTo.isValid && wordsUpTo.seconds > now + 10),
+        if !wordsReading, !reader.ended, !(wordsUpTo.isValid && wordsUpTo.seconds > now + 10), Date() >= wordsNotBefore,
            let run = reader.next(most: 256 << 10, gap: 0, limit: 16, seconds: 30) {
             wordsReading = true
             let turn = generation
@@ -1395,9 +1443,18 @@ public final class FilmPlayer: @unchecked Sendable {
                 self?.queue.async {
                     guard let self, turn == self.generation, !self.closed, reader === self.wordsReader else { return }
                     self.wordsReading = false
+                    guard case .success(let data) = result, data.count >= run.length else {
+                        // Not had (the connection, say): read again from its first line in a moment, a little later
+                        // each time it fails (half a minute at most). It was skipped, and its lines never showed
+                        // until the film was next moved.
+                        if run.starts.isValid { reader.seek(to: run.starts) }
+                        self.wordsFails += 1
+                        self.wordsNotBefore = Date().addingTimeInterval(min(30, 2 * Double(self.wordsFails)))
+                        return
+                    }
+                    self.wordsFails = 0
                     let end = run.ends
                     if end.isValid { self.wordsUpTo = end }
-                    guard case .success(let data) = result, data.count >= run.length else { return }
                     self.lock.lock()
                     self.sharedNotes.reads[2] += 1
                     self.lock.unlock()
@@ -1411,7 +1468,7 @@ public final class FilmPlayer: @unchecked Sendable {
                 }
             }
             if run.length > 0 {
-                bytes.read(from: run.offset, count: run.length, lane: 2, then: take)
+                bytes.read(from: run.offset, count: run.length, lane: FilmLane.words, then: take)
             } else {
                 take(.success(Data()))
             }
