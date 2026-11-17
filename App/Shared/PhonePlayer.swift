@@ -732,6 +732,9 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         let p = AVPlayer(playerItem: item)
         player = p
         current = play
+        // An episode's season, listed as it starts (from Continue Watching it plays without its show's page): the one
+        // after it then goes in Continue Watching as this one ends, on every device (`DriveLibrary.listSeason`).
+        Task { await DriveLibrary.shared.listSeason(of: play.key) }
         // The file starts loading now, while the title's page closes and the player comes up.
         PhonePlayback.seekAhead(p, play)
         watch(item, p, play)
@@ -1329,6 +1332,9 @@ final class MacPlayer: NSObject, NSWindowDelegate {
     func present(_ play: PhonePlay) {
         window?.close()
         current = play
+        // An episode's season, listed as it starts (from Continue Watching it plays without its show's page): the one
+        // after it then goes in Continue Watching as this one ends, on every device (`DriveLibrary.listSeason`).
+        Task { await DriveLibrary.shared.listSeason(of: play.key) }
         let item: AVPlayerItem
         switch play.source {
         case .url(let u):

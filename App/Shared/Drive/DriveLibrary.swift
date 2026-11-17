@@ -445,7 +445,20 @@ final class DriveLibrary: WatchSource {
             saved.gone[key] = nowMS
             saved.watched[key] = nowMS
             saved.unwatched[key] = nil
-            upNext(after: key)
+            // The episode after it, from what's known of this one as it's taken out: started from Continue Watching,
+            // its show's page may never have been opened here. Its season is listed first if it hasn't been yet (it
+            // is as the episode starts: `listSeason`).
+            if seasonLists.values.contains(where: { $0.contains(key) }) {
+                upNext(after: key, s)
+            } else if (context[key] ?? s).kind == "show" {
+                let taken = s
+                Task {
+                    await self.listSeason(of: key, place: taken)
+                    guard self.upNext(after: key, taken) else { return }
+                    self.unsynced = true
+                    self.store()
+                }
+            }
         } else if pos > 0 {
             saved.spots[key] = s
         }
@@ -475,18 +488,52 @@ final class DriveLibrary: WatchSource {
     /// What a play started here is part of (its show, its episode), for Continue Watching.
     @ObservationIgnored private var context: [String: Spot] = [:]
 
-    /// The episode after [key] in its season, as the next one to watch.
-    private func upNext(after key: String) {
-        guard let s = context[key] ?? saved.spots[key], s.kind == "show",
+    /// The episode after [key] in its season, as the next one to watch. [place]: where [key] was left off, as it was
+    /// taken out (all that's known of it when its show's page wasn't opened here). True when it was added.
+    @discardableResult
+    private func upNext(after key: String, _ place: Spot?) -> Bool {
+        guard let s = context[key] ?? place, s.kind == "show",
               let list = seasonLists.first(where: { $0.value.contains(key) })?.value,
-              let i = list.firstIndex(of: key), i + 1 < list.count else { return }
+              let i = list.firstIndex(of: key), i + 1 < list.count else { return false }
         let next = list[i + 1]
-        guard saved.spots[next] == nil, var c = context[next] else { return }
+        guard saved.spots[next] == nil, var c = context[next] else { return false }
         c.pos = 0; c.dur = 0; c.at = nowMS; c.next = true
         saved.spots[next] = c
+        return true
     }
     /// Each season's episodes in order, as last listed.
     @ObservationIgnored private var seasonLists: [String: [String]] = [:]
+
+    /// Lists the season [key] is an episode of, as its show's page does, once since the app opened: the episode after
+    /// it is then known (`upNext`, and the Apple TV's Next Episode). Asked as an episode starts playing, however it was
+    /// started: from Continue Watching it plays without its show's page, so the next one was never added and the show
+    /// left Continue Watching on every device. From the folder the episode is in, as kept from an earlier listing,
+    /// else asked of Drive. [place]: where it was left off, once that's no longer kept (it has just ended).
+    func listSeason(of key: String, place: Spot? = nil) async {
+        guard key.hasPrefix("drive:"), !seasonLists.values.contains(where: { $0.contains(key) }),
+              let s = saved.spots[key] ?? context[key] ?? place, s.kind == "show",
+              let show = s.titleId.flatMap({ entry($0) }), show.kind == "show" else { return }
+        // Asked twice at once (the player starting it, and the Apple TV's player panel): listed once.
+        if let under = listing[key] { await under.value; return }
+        let t = Task {
+            let file = String(key.dropFirst(6))
+            var folder = self.saved.folders.first(where: { $0.value.contains(where: { $0.id == file }) })?.key
+            if folder == nil,
+               let j = try? await GoogleDrive.get(URL(string: "\(GoogleDrive.filesBase)/\(file)?fields=parents&supportsAllDrives=true")!) {
+                folder = (j["parents"] as? [String])?.first
+            }
+            guard let folder else { return }
+            // Episodes kept straight in the show's folder are its one season ("inside").
+            let id = folder == show.id ? "inside" : folder
+            let season = (await self.seasons(of: show)).first(where: { $0.id == id }) ?? SeasonFolder(id: id, name: "", number: nil)
+            _ = try? await self.episodeList(show, season: season)
+        }
+        listing[key] = t
+        await t.value
+        listing[key] = nil
+    }
+    /// The seasons being listed for `listSeason`, by the episode asked about.
+    @ObservationIgnored private var listing: [String: Task<Void, Never>] = [:]
 
     private func progress(_ key: String) -> (pos: Double, dur: Double) {
         let s = saved.spots[key]
@@ -1258,22 +1305,9 @@ extension DriveLibrary {
         if let tm = show.tmdb, let n = TitleNames.episodeNumber(s.title, season: nil), let season = n.season {
             story = await TMDB.shared.season(tm, season)[n.number]?.overview
         }
-        // Its season's episodes in order: as listed since the app opened, else listed now, from the folder the episode
-        // is in (as kept from an earlier listing, else asked of Drive). Listing them is what a title's page does.
-        if !seasonLists.values.contains(where: { $0.contains(key) }) {
-            let file = String(key.dropFirst(6))
-            var folder = saved.folders.first(where: { $0.value.contains(where: { $0.id == file }) })?.key
-            if folder == nil,
-               let j = try? await GoogleDrive.get(URL(string: "\(GoogleDrive.filesBase)/\(file)?fields=parents&supportsAllDrives=true")!) {
-                folder = (j["parents"] as? [String])?.first
-            }
-            if let folder {
-                // Episodes kept straight in the show's folder are its one season ("inside").
-                let id = folder == show.id ? "inside" : folder
-                let season = (await seasons(of: show)).first(where: { $0.id == id }) ?? SeasonFolder(id: id, name: "", number: nil)
-                _ = try? await episodeList(show, season: season)
-            }
-        }
+        // Its season's episodes in order: as listed since the app opened, else listed now (`listSeason`, which every
+        // player asks as an episode starts).
+        await listSeason(of: key)
         guard let list = seasonLists.values.first(where: { $0.contains(key) }), let i = list.firstIndex(of: key),
               i + 1 < list.count, let after = context[list[i + 1]] else { return (story, nil) }
         let next = list[i + 1]
