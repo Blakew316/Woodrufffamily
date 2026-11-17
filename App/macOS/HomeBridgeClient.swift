@@ -270,7 +270,8 @@ struct HomeBridgeStatusView: View {
         case .notInstalled:
             return "Apple Home reaches Woodruff on the Mac through \(HomeBridge.helperName), which isn’t installed on this Mac yet."
         case .needsAccess(let problem):
-            return problem + " Open \(HomeBridge.helperName) and click Allow when the Mac asks."
+            // The helper's own words, which say what to do on the Mac (they said "click Allow" for every problem).
+            return problem
         case .connected(let n):
             return "Apple Home is connected through \(HomeBridge.helperName) (\(n) accessories)."
         case .notAnswering:

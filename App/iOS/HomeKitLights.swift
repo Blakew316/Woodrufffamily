@@ -135,17 +135,27 @@ final class HomeKitLights: NSObject, HMHomeManagerDelegate, HMHomeDelegate, HMAc
     private func noteAccess(_ m: HMHomeManager) {
         let s = m.authorizationStatus
         let problem: String?
+        // The Mac's own words in Woodruff Home Helper (an iPad-style app there): the Mac's Woodruff shows them as they
+        // are, and its button opens the helper.
         if s.contains(.restricted) {
             #if os(tvOS)
             problem = "Apple Home is restricted on this Apple TV. Allow it in Settings and the ecobee shows up here."
+            #elseif targetEnvironment(macCatalyst)
+            problem = "Apple Home is restricted on this Mac (System Settings → Screen Time → Content & Privacy). Allow it and the ecobee shows up in Woodruff."
             #else
             problem = "Apple Home is restricted on this iPhone (Screen Time → Content & Privacy Restrictions). Allow it and the ecobee shows up here."
             #endif
         } else if s.contains(.determined) && !s.contains(.authorized) {
+            #if targetEnvironment(macCatalyst)
+            problem = "Woodruff Home Helper isn’t allowed to use Apple Home. Open it and click Allow when the Mac asks, or turn it on in System Settings → Privacy & Security → HomeKit."
+            #else
             problem = "Woodruff isn’t allowed to use Apple Home. Open Settings and allow it (also under Privacy & Security → HomeKit), and the ecobee shows up here."
+            #endif
         } else if s.contains(.authorized) && m.homes.isEmpty {
             #if os(tvOS)
             problem = "This Apple TV isn’t in a home yet. Add it to your home in Settings → AirPlay and HomeKit, and the ecobee shows up here."
+            #elseif targetEnvironment(macCatalyst)
+            problem = "There’s no home in the Home app on this Mac yet. Set one up there and add the ecobee to it."
             #else
             problem = "There’s no home in the Home app on this iPhone yet. Set one up there and add the ecobee to it."
             #endif
