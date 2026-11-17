@@ -733,13 +733,28 @@ struct AppKey: View {
 @MainActor
 enum RemoteKeys {
     enum Failure: LocalizedError {
-        case powerNeedsPairing(String), unreachable(String)
+        case powerNeedsPairing(String), unreachable(String), cantMute(String)
         var errorDescription: String? {
             switch self {
             case .powerNeedsPairing(let name): return "Turning \(name) on and off needs its remote paired: Settings, TVs, \(name), Remote for Every App."
             case .unreachable(let name): return "\(name) can’t be reached from here."
+            case .cantMute(let name): return "\(name) can’t be muted from here yet."
             }
         }
+    }
+
+    /// Whether [tv] can be muted for sure, staying muted if it already is (Mute All): an LG connected directly, whose
+    /// mute is set, not flipped. Every other way to a TV's mute (an Android TV's remote, its key 164, or Woodruff on
+    /// the TV) only flips it, and none says whether the TV is muted: Mute All leaves those TVs as they are rather than
+    /// unmute one.
+    static func canMute(_ tv: FleetTV, fleet: Fleet) -> Bool {
+        !(fleet.extras[tv.id]?.lgHost ?? "").isEmpty
+    }
+
+    /// Mutes [tv] for Mute All: never a flip, so one that's already muted stays muted (see `canMute`).
+    static func mute(_ tv: FleetTV, fleet: Fleet) async throws {
+        guard let lg = fleet.lg(for: tv) else { throw Failure.cantMute(tv.name) }
+        try await lg.setMute(true)
     }
 
     /// Keys that don't change what's on, so the TV isn't asked again after them.

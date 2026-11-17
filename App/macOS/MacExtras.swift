@@ -256,6 +256,39 @@ enum MacActions {
         }
     }
 
+    /// Mute All (the Command Palette): each of [targets] that can be muted for sure is muted, and one already muted
+    /// stays so (`RemoteKeys.canMute`; it was the mute key, which flips, so a muted TV started playing sound). The
+    /// others are left as they are. Any that didn't go through say why (in one message).
+    static func muteAll(_ targets: [FleetTV], fleet: Fleet) {
+        let mutable = targets.filter { RemoteKeys.canMute($0, fleet: fleet) }
+        guard !mutable.isEmpty else { return }
+        Task {
+            var failed: [String] = []
+            await withTaskGroup(of: String?.self) { group in
+                for tv in mutable {
+                    group.addTask { await MacActions.mute(tv, fleet: fleet) }
+                }
+                for await problem in group {
+                    if let problem { failed.append(problem) }
+                }
+            }
+            guard !failed.isEmpty else { return }
+            fleet.alert(mutable.count == 1 ? "Couldn't do that" : "Didn’t Reach Every TV", failed.joined(separator: "\n"))
+        }
+    }
+
+    /// Mutes [tv] (`RemoteKeys.mute`): nil when it went through, else what went wrong.
+    private static func mute(_ tv: FleetTV, fleet: Fleet) async -> String? {
+        do {
+            try await RemoteKeys.mute(tv, fleet: fleet)
+            return nil
+        } catch let e as RemoteKeys.Failure {
+            return e.localizedDescription
+        } catch {
+            return "\(tv.name): \(error.localizedDescription)"
+        }
+    }
+
     /// The family's Settings, in Woodruff's own window. (⌘, opens this Mac's own Settings window instead.)
     static func openSettings() { open(.settings) }
 
