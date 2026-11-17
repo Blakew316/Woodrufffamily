@@ -72,6 +72,8 @@ struct WoodruffTVApp: App {
                     NestAlerts.shared.start(fleet)
                     // The cameras' alerts, from the Mac Studio, as the pill at the top right.
                     TVAlerts.shared.start()
+                    // Which TV this Apple TV is plugged into, asked once where it isn't chosen yet.
+                    TVScreenQuestion.shared.start(fleet)
                     // Continue Watching kept current with the family's devices, whichever page is open.
                     DriveLibrary.shared.keepSynced()
                     DecoWifi.shared.start()
@@ -112,6 +114,7 @@ struct WoodruffTVApp: App {
                 // Asking the Mac Studio for alerts again (only once the launch has started everything else).
                 if AppWake.wentAway { TVAlerts.shared.start() }
                 TVAlerts.shared.onScreen(true)
+                TVScreenQuestion.shared.start(fleet)
                 // Back on screen: what the other devices played meanwhile, now.
                 DriveLibrary.shared.keepSynced()
                 let woke = AppWake.wentAway
@@ -190,11 +193,13 @@ enum TVFreshness {
 struct TVRoot: View {
     @Environment(Fleet.self) private var fleet
     private let join = TVJoin.shared
+    private let question = TVScreenQuestion.shared
 
     var body: some View {
         // Read here, as the iPhone's root does, so the screen notices the moment either changes.
         let banner = fleet.banner
         let thermostatOpen = ThermostatUI.shared.open
+        let asking = question.showing
         Group {
             if fleet.hubs.isEmpty && !Demo.isOn {
                 ZStack {
@@ -232,6 +237,16 @@ struct TVRoot: View {
             Button("Don’t Allow", role: .cancel) { join.answer(false) }
         } message: {
             Text("\(join.asking ?? "A device") wants to give this Apple TV the family’s TVs, keys and settings.")
+        }
+        // Asked once where it isn't chosen yet (`TVScreenQuestion`): the likeliest TV first, where the remote starts.
+        // Put away without an answer, it's asked again another time.
+        .alert("Which TV is this Apple TV plugged into?", isPresented: Binding(get: { asking }, set: { question.showing = $0 })) {
+            ForEach(question.choices) { c in
+                Button(c.name) { question.answer(c.id) }
+            }
+            Button("None of These", role: .cancel) { question.answer(nil) }
+        } message: {
+            Text("That TV’s own alerts then stay off Woodruff’s screen. You can change it in Settings > Watch.")
         }
     }
 }

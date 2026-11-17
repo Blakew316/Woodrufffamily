@@ -93,34 +93,50 @@ final class TVAlerts {
 
     // MARK: The TV this Apple TV is plugged into
 
-    /// The TV last told that Woodruff is on its screen here (Settings → Watch → This Apple TV's Screen), and when.
-    /// Told every few seconds while it is: the TV's own Woodruff then leaves the cameras' alerts to this pill. Both
-    /// showed, the TV's card over the Apple TV's pill.
+    /// The TV last told that Woodruff is on its screen here (Settings → Watch → This Apple TV's Screen, or the question
+    /// asked once: `TVScreenQuestion`), and when. Told every few seconds while it is: the TV's own Woodruff then leaves
+    /// the cameras' alerts to this pill. Both showed, the TV's card over the Apple TV's pill.
     @ObservationIgnored private var toldScreenID: String?
     @ObservationIgnored private var toldScreenAt = Date.distantPast
+    /// What's said to the TVs, one after another, so a word never overtakes one said before it (an "off" that got
+    /// there first was undone by the "on" before it).
+    @ObservationIgnored private var saying: Task<Void, Never>?
     private static let tellEvery: TimeInterval = 10
     /// How long the TV takes it for (it's told again well before).
     private static let tellFor = 25
 
     /// Tells the TV Woodruff is on its screen here ([on]), at most every few seconds; or, once, that it isn't any more
-    /// (the app put away, the screen saver over it).
+    /// (the app put away, the screen saver over it). Another TV chosen meanwhile, or none: the one told before hears at
+    /// once that it isn't (it went on holding its own alerts for the rest of its 25 seconds).
     private func tellScreen(_ on: Bool) {
         guard !Demo.isOn else { return }
-        let id = on ? (UserDefaults.standard.string(forKey: TVHandOff.screenKey) ?? "") : (toldScreenID ?? "")
-        guard !id.isEmpty else { return }
-        if on, id == toldScreenID, Date().timeIntervalSince(toldScreenAt) < Self.tellEvery { return }
-        // The TV itself, never a hub that reaches it: it's that TV's own alerts that wait.
-        guard let hub = Fleet.shared.hubs.first(where: { $0.id == id }) else { return }
-        if on {
-            toldScreenID = id
-            toldScreenAt = Date()
-        } else {
+        let chosen = on ? (UserDefaults.standard.string(forKey: TVHandOff.screenKey) ?? "") : ""
+        if let told = toldScreenID, told != chosen {
             toldScreenID = nil
             toldScreenAt = .distantPast
+            say(false, to: told)
         }
-        let client = TVClient(hub: hub, routeID: "this")
-        let seconds = Self.tellFor
-        Task.detached(priority: .utility) { try? await client.appleTvOnScreen(on, for: seconds) }
+        guard !chosen.isEmpty else { return }
+        if chosen == toldScreenID, Date().timeIntervalSince(toldScreenAt) < Self.tellEvery { return }
+        // (No way to it yet, its hub not heard from: tried again next time round.)
+        guard say(true, to: chosen) else { return }
+        toldScreenID = chosen
+        toldScreenAt = Date()
+    }
+
+    /// Says [on] to TV [id] once everything said before it has gone (`saying`): straight to it when it's paired here,
+    /// else through the hub it's linked to (`TVScreen.client`). False when there's no way to it.
+    @discardableResult
+    private func say(_ on: Bool, to id: String) -> Bool {
+        guard let client = TVScreen.client(id) else { return false }
+        let before = saying
+        let from = DeviceID.value, name = UIDevice.current.name, seconds = Self.tellFor
+        saying = Task.detached(priority: .utility) {
+            await before?.value
+            // A TV (or hub) from before this answers 404: nothing more to do.
+            try? await client.appleTvSays(on, for: seconds, from: from, name: name)
+        }
+        return true
     }
 
     /// The alerts' pictures from over an hour ago, deleted.
