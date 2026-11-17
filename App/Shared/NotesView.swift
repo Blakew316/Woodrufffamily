@@ -142,6 +142,8 @@ struct NoteEditor: View {
         .familyFormStyle()
         .navigationTitle(note.id.isEmpty ? "New Note" : "Note")
         .inlineTitle()
+        // Something written: only Cancel or Done closes it (a swipe down lost what was being written).
+        .interactiveDismissDisabled(title != note.title || text != note.body)
         .onAppear { title = note.title; text = note.body }
         .toolbar {
             ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }

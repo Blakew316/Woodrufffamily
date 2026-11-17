@@ -1180,22 +1180,31 @@ struct CrashView: View {
             Section {
                 Text((hub.s?.crash ?? "").split(separator: "\n").prefix(14).joined(separator: "\n")).font(.caption2.monospaced()).textSelection(.enabled)
             }
+            #if os(tvOS)
+            // Apple TV: no Copy Report. It has no clipboard, and the button did nothing.
+            Section { clear } footer: { Text("Copy the report from the iPhone or Mac.") }
+            #else
             Section {
                 Button("Copy Report") { copyToClipboard(hub.s?.crash ?? "") }
-                ActionButton(role: .destructive, action: {
-                    try await hub.save({ try await $0.clearCrash() }, on: fleet.hubClient())
-                    // Cleared: back to General, where its row has gone. (In Mac Settings' right-hand side this page
-                    // is the window's own root: `dismiss` there closed the whole window.)
-                    #if os(macOS)
-                    if let panePush { panePush.pop() } else { dismiss() }
-                    #else
-                    dismiss()
-                    #endif
-                }) { Text("Clear") }
+                clear
             }
+            #endif
         }
         .familyFormStyle()
         .navigationTitle("Last Crash").inlineTitle()
+    }
+
+    private var clear: some View {
+        ActionButton(role: .destructive, action: {
+            try await hub.save({ try await $0.clearCrash() }, on: fleet.hubClient())
+            // Cleared: back to General, where its row has gone. (In Mac Settings' right-hand side this page
+            // is the window's own root: `dismiss` there closed the whole window.)
+            #if os(macOS)
+            if let panePush { panePush.pop() } else { dismiss() }
+            #else
+            dismiss()
+            #endif
+        }) { Text("Clear") }
     }
 }
 
@@ -1395,11 +1404,15 @@ struct SyncSettingsView: View {
                     }
                     Button(showCode ? "Hide Code" : "Show Code") { showCode.toggle() }
                     Button("Change Family Code") { changing = true; codeText = "" }
+                    // (Not on Apple TV: it has no clipboard, and the button said Copied with nothing copied. The code
+                    // is read off the screen with Show Code.)
+                    #if !os(tvOS)
                     Button(copied ? "Copied" : "Copy Code") {
                         copyToClipboard(code)
                         copied = true
                         Task { try? await Task.sleep(nanoseconds: 1_500_000_000); copied = false }
                     }
+                    #endif
                 } footer: {
                     Text("Enter it once on a new iPhone or Mac to give it the family's settings.")
                 }

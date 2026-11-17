@@ -58,11 +58,17 @@ final class SettingsSync {
     static let dataKeys = ["smartNames", "smartRooms", "smartExtraRooms", "goveeManualIPs", "extras", "hiddenAlerts", "pushTokens", "diagnostics",
                            "familyPairings", "atvRemote.paired", "smartSceneColors", "sonosRooms",
                            "scenes", "nestCameras", "tvHomeLayout"]
-    /// Plain preferences that travel (property-list values in UserDefaults): alert choices, the remote's click, and
-    /// Now Playing on the Lock Screen.
+    /// Plain preferences that travel (property-list values in UserDefaults): alert choices, the remote's click, Now
+    /// Playing and the appliances on the Lock Screen, Home's away line, and All Devices' Other.
     static let valueKeys = ["watch.source", "nest.alert.person", "nest.alert.motion", "nest.alert.doorbell", "nest.signedOut", "notifyFleet", "liveActivity", "remoteClick", "sonosSeed",
                             "scenes.filled", "vehicle.cameras", "vehicle.test", "vehicle.minConfidence", "vehicle.minChanged",
-                            "vehicle.maxChanged", "watch.cellularDownloads", "camera.native", "cameraShare.hosts"]
+                            "vehicle.maxChanged", "watch.cellularDownloads", "camera.native", "cameraShare.hosts",
+                            "applianceActivity", "home.awayNote", "allDevices.showOther"]
+    /// Preferences that began to travel after the family had set them on its devices, each with the value it comes
+    /// with. On the first look after that update each device's own counts as old, all of them as old as each other,
+    /// and between two the larger text stays ("true" over "false"): one still as it comes (saved anyway, by a switch
+    /// turned off and on again) would have undone a change made on another device. It only fills in (`firstStamp`).
+    static let lateDefaults: [String: String] = ["uv:applianceActivity": "true", "uv:home.awayNote": "true", "uv:allDevices.showOther": "false"]
 
     /// Saved settings kept entry by entry (one TV's name, one light's room, one paired TV), so two devices changing
     /// different entries at the same time both keep their change.
@@ -140,6 +146,14 @@ final class SettingsSync {
     @ObservationIgnored private var unsaved = false
     /// Keys of a sign-in being tried here (see `settling`).
     @ObservationIgnored private var held: Set<String> = []
+    /// Keychain items written here a moment ago for the family (taken in from another device, or put back after a
+    /// sign-in tried here didn't work): what was written, what the item held before, and when. The Keychain is written
+    /// in the background, and a write it doesn't take is forgotten: the item reads back as it was (or as nothing, for a
+    /// new one). That's no change made here, and it never goes out as the newest (`keychainRefused`).
+    @ObservationIgnored private var kcWritten: [String: (value: String, before: Set<String>, at: Date)] = [:]
+    /// Items the Keychain here wouldn't take: until when each isn't taken in again, and how many times in a row.
+    @ObservationIgnored private var kcWait: [String: Date] = [:]
+    @ObservationIgnored private var kcRefusals: [String: Int] = [:]
     /// The TVs paired here at the last look (tells one paired or forgotten here from one that came from the family).
     @ObservationIgnored private var hubsSeen: [String: Hub] = [:]
     /// When the cameras' sign-in was put back after another device removed it (`nestRemoved`).
@@ -167,6 +181,8 @@ final class SettingsSync {
     @ObservationIgnored private var parsed: [String: (Data, String)] = [:]
     @ObservationIgnored private var pushSoon: Task<Void, Never>?
     @ObservationIgnored private var folders: [String: String] = [:]
+    /// Rounds in a row each TV answered that its hidden folder can't be made or read there (`folder`).
+    @ObservationIgnored private var hiddenRefused: [String: Int] = [:]
     /// Rounds in a row each TV couldn't be asked, and rounds its copy was listed but wouldn't come.
     @ObservationIgnored private var misses: [String: Int] = [:]
     @ObservationIgnored private var stuck: [String: Int] = [:]
@@ -181,6 +197,8 @@ final class SettingsSync {
     @ObservationIgnored private var browser: NWBrowser?
     @ObservationIgnored private var browseTry = 0
     @ObservationIgnored private var peers: [String: NWEndpoint] = [:]
+    /// When this device last answered each of the others (by its id): `handle`.
+    @ObservationIgnored private var answered: [String: Date] = [:]
     #if os(iOS) || os(tvOS)
     @ObservationIgnored private var backgroundTasks: [UIBackgroundTaskIdentifier] = []
     #endif
@@ -203,7 +221,7 @@ final class SettingsSync {
         seenGeneration = Keychain.generation
         // Settings from before syncing began count as old: they fill in what's missing elsewhere but never
         // replace anything set on another device (a new device mustn't overwrite the family's names and rooms).
-        for (k, v) in last where stamps[k] == nil && !v.isEmpty { stamps[k] = 1 }
+        for (k, v) in last where stamps[k] == nil && !v.isEmpty { stamps[k] = firstStamp(k, v) }
         saveStamps()
         watch()
         watchSignIns()
@@ -406,7 +424,16 @@ final class SettingsSync {
     }
 
     /// An item's age: its stamp, or never if it has no value and no stamp.
-    private func stamp(_ k: String) -> Double { stamps[k] ?? ((last[k] ?? "").isEmpty ? 0 : 1) }
+    private func stamp(_ k: String) -> Double {
+        if let s = stamps[k] { return s }
+        let v = last[k] ?? ""
+        return v.isEmpty ? 0 : firstStamp(k, v)
+    }
+
+    /// The stamp of a value that was here before it travelled: old (1), so it fills in what's missing elsewhere but
+    /// never replaces a change made on another device; older still (0.5) for one of `lateDefaults` that's as the
+    /// setting comes, which gives way to any device's own choice.
+    private func firstStamp(_ k: String, _ v: String) -> Double { Self.lateDefaults[k] == v ? 0.5 : 1 }
 
     /// A sign-in being tried here right now. Dreo and the Deco keep a new password while they try it and take it
     /// away again if it doesn't work: what they hold meanwhile isn't the family's, so it neither goes out nor
@@ -447,11 +474,14 @@ final class SettingsSync {
             let tried = held.filter { $0.hasPrefix(prefix) && !settling($0) }
             guard tried.contains(where: { (now[$0] ?? "").isEmpty && !(last[$0] ?? "").isEmpty }) else { continue }
             for k in tried {
-                if let old = last[k], now[k] != old { write(k, old); now[k] = old }
+                if let old = last[k], now[k] != old {
+                    noteKeychainWrite(k, old, was: now[k] ?? "")
+                    write(k, old); now[k] = old
+                }
             }
         }
         var changed = false
-        var stamped = false
+        var stamped = keychainRefused(in: now)
         let t = SyncMerge.stampNow()
         // A TV's details the app changed by itself since the last look (`Fleet.adjustExtras`: where the TV answers now,
         // the kind it says it is, the way in that worked) are stamped a moment after they were, not now
@@ -473,7 +503,7 @@ final class SettingsSync {
                 }
                 changed = true
             } else if !v.isEmpty && stamps[k] == nil {
-                stamps[k] = 1   // a key that just started travelling (a newly added TV) counts as old
+                stamps[k] = firstStamp(k, v)   // a key that just started travelling (a newly added TV) counts as old
                 stamped = true
             }
         }
@@ -491,6 +521,46 @@ final class SettingsSync {
             guard !Task.isCancelled else { return }
             await self?.syncTVs()
         }
+    }
+
+    /// Notes a Keychain item written here for the family (`kcWritten`): it held [was] (or, while an earlier write of it
+    /// is still to be known, what that one replaced).
+    private func noteKeychainWrite(_ k: String, _ v: String, was: String) {
+        var before: Set<String> = kcWritten[k].map { $0.before.union([$0.value]) } ?? []
+        before.insert(was)
+        before.remove(v)
+        if before.isEmpty {
+            kcWritten[k] = nil   // written as it was: nothing to tell apart
+        } else {
+            kcWritten[k] = (value: v, before: before, at: Date())
+        }
+    }
+
+    /// The Keychain items written for the family that the Keychain didn't take, as [now] has them (`kcWritten`). Each
+    /// stays as it really is here, as old as can be (stamp 0: it never wins over anything, and nothing of it is new),
+    /// and the family's is taken in again a while later: a minute, twice as long each time after, an hour at most.
+    /// Stamped as a change made here, the sign-in from before went to every device as the newest (and one that wasn't
+    /// here before went as a sign-out). True when there was one.
+    private func keychainRefused(in now: [String: String]) -> Bool {
+        var any = false
+        for (k, w) in kcWritten {
+            guard let v = now[k] else { continue }
+            if v == w.value {
+                // There (a write that doesn't go through is known within moments).
+                if Date().timeIntervalSince(w.at) > 120 { kcWritten[k] = nil; kcRefusals[k] = nil }
+            } else if w.before.contains(v) {
+                kcWritten[k] = nil
+                last[k] = v
+                stamps[k] = 0
+                let times = (kcRefusals[k] ?? 0) + 1
+                kcRefusals[k] = times
+                kcWait[k] = Date().addingTimeInterval(min(3600, 60 * Double(1 << (min(times, 7) - 1))))
+                any = true
+            } else {
+                kcWritten[k] = nil   // changed here since: a change made here, stamped as one
+            }
+        }
+        return any
     }
 
     /// One TV's details as the settings keep them (`Saved`), as text.
@@ -672,21 +742,32 @@ final class SettingsSync {
         var renew: [Hub] = []
         for (id, f) in list where !f.key.isEmpty {
             if let have = fleet.hub(id) {
-                // At the address this device already uses (it may reach the TV another way).
-                if have.connection.key != f.key { renew.append(Hub(id: id, name: have.name, connection: TVConnection(base: have.connection.base, key: f.key))) }
+                // At the address this device already uses (it may reach the TV another way), and otherwise as it was
+                // (when it was paired, which keeps its place among the TVs).
+                if have.connection.key != f.key {
+                    var h = have
+                    h.connection.key = f.key
+                    renew.append(h)
+                }
             } else if let base = URL(string: f.base) {
                 add.append(Hub(id: id, name: f.name, connection: TVConnection(base: base, key: f.key)))
             }
         }
         let gone = fleet.hubs.map(\.id).filter { list[$0] == nil }
-        let selected = fleet.selectedID
         // Never down to no TVs from here: the family's settings are read through them.
-        if !gone.isEmpty && gone.count < fleet.hubs.count + add.count {
-            for id in gone { fleet.unpair(id) }
-        }
+        let forget = !gone.isEmpty && gone.count < fleet.hubs.count + add.count ? gone : []
+        // The remote's TV, and whether it goes with a TV forgotten here (it's that TV, or reached through it).
+        let selected = fleet.selectedID
+        let goesWith = selected.map { s in forget.contains(s) || fleet.tv(s).map { forget.contains($0.hubID) } == true } ?? false
+        for id in forget { fleet.unpair(id) }
+        // A new key: the TV is taken out and put back with it (Fleet has no other way to change one).
         for h in renew { fleet.unpair(h.id) }
         if !add.isEmpty || !renew.isEmpty { fleet.restorePairings(add + renew) }
-        if let selected, fleet.selectedID != selected, fleet.hub(selected) != nil || fleet.tv(selected) != nil { fleet.selectedID = selected }
+        // The remote stays on its TV unless that TV went with one forgotten. One reached through a TV just put back with
+        // its new key is listed again with that TV's first answer, and Fleet keeps it chosen until then. (Taken out with
+        // that TV, it wasn't listed for a moment, and the remote, Now Playing on the Lock Screen with it, moved to
+        // another TV on every device but the one where the TV was linked again.)
+        if let selected, fleet.selectedID != selected, !goesWith || fleet.tv(selected) != nil { fleet.selectedID = selected }
         hubsSeen = Dictionary(fleet.hubs.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         // The new TVs learn this phone or Mac (for announcements to it).
         if !add.isEmpty || !renew.isEmpty { Task { await fleet.sayHelloEverywhere() } }
@@ -694,7 +775,11 @@ final class SettingsSync {
 
     // MARK: Taking newer settings in
 
-    /// Takes whatever is newer in [items]; returns whether ours has anything newer than theirs.
+    /// Takes whatever is newer in [items]; returns whether ours has anything newer than theirs, of what both keep (the
+    /// answer is for the device that sent them: `handle`). A setting here that theirs leaves out is no reason to answer:
+    /// a build that doesn't keep a setting never sends it, and two devices on builds that each kept one the other
+    /// didn't answered each other for ever. One theirs keeps and has never had reaches it through the TVs' copies,
+    /// which carry everything (`syncTVsOnce`).
     /// [checked]: `check` has just run (a TV round looks once, not once per TV).
     @discardableResult
     private func apply(_ items: [String: [String: Any]], checked: Bool = false) -> Bool {
@@ -705,6 +790,7 @@ final class SettingsSync {
         for (k, item) in items where k.hasPrefix("kc:") || k.hasPrefix("ud:") || k.hasPrefix("uv:") {
             guard last[k] != nil || k.hasPrefix("kc:lg.") else { continue }   // not something this version keeps (or can read yet)
             guard !settling(k) else { continue }                               // a sign-in being tried here: once it's over
+            if let until = kcWait[k], until > Date() { continue }              // the Keychain here wouldn't take it: later
             let t = (item["t"] as? NSNumber)?.doubleValue ?? 0
             let v = item["v"] as? String ?? ""
             let local = last[k] ?? ""
@@ -744,13 +830,13 @@ final class SettingsSync {
                         entryStamps[k] = SyncMerge.stampItems(old: local, new: v, stamps: entryStamps[k] ?? [:], now: local.isEmpty ? 1 : t)
                     }
                     write(k, v); last[k] = v; written.insert(k)
+                    if k.hasPrefix("kc:") { noteKeychainWrite(k, v, was: local) }
                 }
                 stamps[k] = t
             } else if v != local {
                 oursNewer = true
             }
         }
-        for (k, v) in last where items[k] == nil && !v.isEmpty { oursNewer = true }
         saveStamps()
         if !written.isEmpty { reload(written, was: before) }
         return oursNewer
@@ -772,6 +858,8 @@ final class SettingsSync {
         }
         nestRestores.append(Date())
         for k in ["kc:nest.refresh", "kc:nest.access", "kc:nest.expires"] {
+            // Put back as a change made here (it goes on to the others), not one taken in (`kcWritten`).
+            kcWritten[k] = nil
             if let old = before[k], !old.isEmpty { write(k, old) }
         }
         dirty = true
@@ -826,7 +914,17 @@ final class SettingsSync {
         if keys.contains("ud:diagnostics") { Diagnostics.shared.writeFamilyLog() }
         #endif
         // What the reloads saved back is the same settings (anything else they changed counts as a change made here).
-        for k in keys { if let v = canonical(k) { last[k] = v } }
+        // A Keychain item that reads back as it was before was turned down by the Keychain already: `check` sees to it.
+        for k in keys {
+            guard let v = canonical(k) else { continue }
+            if var w = kcWritten[k], v != w.value {
+                if w.before.contains(v) { continue }
+                w.before.insert(w.value)
+                w.value = v
+                kcWritten[k] = w
+            }
+            last[k] = v
+        }
         NotificationCenter.default.post(name: .woodruffSettingsSynced, object: nil, userInfo: ["keys": keys.map { String($0.dropFirst(3)) }.sorted()])
 
         // Sign-ins: only a new account or key (not a routine token refresh from another device) restarts a service,
@@ -1090,8 +1188,11 @@ final class SettingsSync {
         var opened: [Data: [String: [String: Any]]] = [:]
         var ours: Set<String> = []
         // (A copy that's the same bytes as last round isn't decrypted, parsed and merged in all over again: this runs
-        // every 12 seconds on the main thread, and nearly every round finds each TV's copy just as it was.)
-        let quiet = !Dreo.shared.busy && !DecoWifi.shared.busy
+        // every 12 seconds on the main thread, and nearly every round finds each TV's copy just as it was.) Once an item
+        // the Keychain here wouldn't take has waited its while (`kcWait`), the copies are merged in again for it.
+        let retry = kcWait.values.contains { $0 <= Date() }
+        var merged = false
+        let quiet = !Dreo.shared.busy && !DecoWifi.shared.busy && !retry
         // Which settings are kept here now (the same number, and the same ones).
         let shape = last.keys.reduce(last.count) { $0 &+ $1.hashValue }
         for hub in hubs {
@@ -1128,11 +1229,13 @@ final class SettingsSync {
             // (its keys are left alone until it's over, then taken in).
             if quiet, let done = mergedBefore[plain], done.changes == changes, done.kept == shape { continue }
             apply(its, checked: true)
+            merged = true
             if mergedBefore.count > 6 { mergedBefore = [:] }
             // (Kept only if taking it in left the settings kept here as they were: otherwise once more next round.)
             let after = last.keys.reduce(last.count) { $0 &+ $1.hashValue }
             mergedBefore[plain] = quiet && after == shape ? (changes: changes, kept: shape) : nil
         }
+        if retry && merged { kcWait = kcWait.filter { $0.value > Date() } }
         // 3. Each TV whose copy is behind gets everything from here (keeping anything this version doesn't know,
         //    and anything the copy has newer), sealed with the family code. A copy sealed with an older family code
         //    than this device's is left alone (this device is given that code).
@@ -1276,18 +1379,65 @@ final class SettingsSync {
         }
     }
 
-    /// Where the copy lives on a TV: a hidden folder at the top of its built-in storage.
+    /// Where the copy lives on a TV: a hidden folder at the top of its built-in storage. "Woodruff Settings" beside it
+    /// only on a TV that has said, three rounds in a row, that the hidden one can't be made or read there. A TV that
+    /// doesn't answer just now (one still waking up) is asked again next round: taken at a moment's silence, the other
+    /// folder stayed this device's for as long as the app ran, and its copy no longer met the other devices' there.
     private func folder(_ c: TVClient, wait: TimeInterval) async -> String? {
-        if let f = folders[c.hub.id] { return f }
+        let id = c.hub.id
+        if let f = folders[id] { return f }
         // Built-in storage, never a USB drive that might be unplugged.
         guard let roots = try? await c.t.get("/api/roots", as: [StorageRoot].self, timeout: wait),
               let root = (roots.first(where: { $0.removable != true }) ?? roots.first)?.path else { return nil }
-        for name in [".woodruff", "Woodruff Settings"] {
-            let f = root.hasSuffix("/") ? root + name : root + "/" + name
-            if (try? await c.t.get("/api/list", ["path": f], as: FolderListing.self, timeout: wait)) == nil { try? await c.mkdir(in: root, name: name) }
-            if (try? await c.t.get("/api/list", ["path": f], as: FolderListing.self, timeout: wait)) != nil { folders[c.hub.id] = f; return f }
+        let hidden = Self.inside(root, ".woodruff")
+        // Nearly always there already.
+        switch await Self.listing(c, hidden, wait) {
+        case .yes: hiddenRefused[id] = nil; folders[id] = hidden; return hidden
+        case .silent: return nil
+        case .no: break
         }
-        return nil
+        // Not there, or it can't be read: the storage itself says which (and that the TV is answering). Made if it
+        // isn't there (one that's there is never made again: the TV would make another beside it).
+        guard let top = try? await c.t.get("/api/list", ["path": root], as: FolderListing.self, timeout: wait) else { return nil }
+        if !top.files.contains(where: { $0.name == ".woodruff" }) {
+            do { try await c.mkdir(in: root, name: ".woodruff") } catch { if !Self.saidNo(error) { return nil } }
+        }
+        switch await Self.listing(c, hidden, wait) {
+        case .yes: hiddenRefused[id] = nil; folders[id] = hidden; return hidden
+        case .silent: return nil
+        case .no: break
+        }
+        let refusals = (hiddenRefused[id] ?? 0) + 1
+        hiddenRefused[id] = refusals
+        guard refusals >= 3 else { return nil }
+        let other = Self.inside(root, "Woodruff Settings")
+        if await Self.listing(c, other, wait) != .yes {
+            if !top.files.contains(where: { $0.name == "Woodruff Settings" }) { try? await c.mkdir(in: root, name: "Woodruff Settings") }
+            guard await Self.listing(c, other, wait) == .yes else { return nil }
+        }
+        folders[id] = other
+        return other
+    }
+
+    private static func inside(_ root: String, _ name: String) -> String { root.hasSuffix("/") ? root + name : root + "/" + name }
+
+    /// Whether a TV lists a folder: it does, it answered that it can't (not there, or not to be read), or it didn't answer.
+    private enum Listed { case yes, no, silent }
+
+    private static func listing(_ c: TVClient, _ f: String, _ wait: TimeInterval) async -> Listed {
+        do {
+            _ = try await c.t.get("/api/list", ["path": f], as: FolderListing.self, timeout: wait)
+            return .yes
+        } catch {
+            return saidNo(error) ? .no : .silent
+        }
+    }
+
+    /// Whether [error] is the TV's own answer that it can't, not silence: no answer, none in time, too busy, a gateway
+    /// on the way, or this device's key turned down say nothing about a folder.
+    private static func saidNo(_ error: Error) -> Bool {
+        guard let s = (error as? TVError)?.status else { return false }
+        return ![401, 403, 408, 429].contains(s) && s < 502
     }
 
     // MARK: 2. Straight across the Wi‑Fi
@@ -1386,7 +1536,10 @@ final class SettingsSync {
         }
     }
 
-    /// Settings from another device, taken only when they're sealed with this device's family code.
+    /// Settings from another device, taken only when they're sealed with this device's family code. When this device
+    /// has something newer than they had, everything from here goes back to that device: to it alone, and at most
+    /// once in ten seconds (`answered`), so no two devices can go on answering each other, whatever their builds
+    /// disagree on. (Answered to every device, each answer was answered by every other, twice as many each round.)
     private func handle(_ data: Data) {
         guard let fam = currentFamily().family,
               let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -1394,8 +1547,13 @@ final class SettingsSync {
               let raw = (o["box"] as? String).flatMap({ Data(base64Encoded: $0) }),
               let plain = Self.open(raw, fam.peerKey),
               let p = try? JSONSerialization.jsonObject(with: plain) as? [String: Any],
-              (p["from"] as? String) != me, let items = p["items"] as? [String: [String: Any]] else { return }
-        if apply(items) { broadcast() }
+              let from = p["from"] as? String, from != me, let items = p["items"] as? [String: [String: Any]] else { return }
+        guard apply(items) else { return }
+        let now = Date()
+        if let at = answered[from], now.timeIntervalSince(at) < 10 { return }
+        answered[from] = now
+        // (Each device is listed by the name it announces itself under, its id: `listen`.)
+        if let ep = peers[from], let data = payload() { send(data, to: ep) }
     }
 
     private func browse() {
