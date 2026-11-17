@@ -34,7 +34,8 @@ final class NestAlerts {
     private var listens = 0, messages = 0, lastBeat = Date()
 
     private var loop: Task<Void, Never>?
-    /// The network coming back (and the Mac waking) is a listen at once (`listenNow`).
+    /// The network coming back (and the Mac waking) is a listen at once (`listenNow`), and a camera stream waiting to try
+    /// again tries then too (`CameraStreams.networkBack`).
     private var network: NWPathMonitor?
     /// Whether the network was there at its last report (nil before the first).
     private var networkUp: Bool?
@@ -119,7 +120,11 @@ final class NestAlerts {
         network = m
         #if os(macOS)
         wakeWatch = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.listenNow() }
+            MainActor.assumeIsolated {
+                self?.listenNow()
+                // The cameras waiting to try again, a few seconds on (once the network is likely back).
+                CameraStreams.shared.networkBack(after: 4)
+            }
         }
         #endif
     }
@@ -127,7 +132,10 @@ final class NestAlerts {
     private func networkChanged(_ up: Bool) {
         let was = networkUp
         networkUp = up
-        if up, was == false { listenNow() }
+        guard up, was == false else { return }
+        listenNow()
+        // And a camera stream that dropped with it, waiting to try again (up to a minute), tries now.
+        CameraStreams.shared.networkBack()
     }
 
     /// One listen (the background refresh on iPhone calls this too). True when it worked.

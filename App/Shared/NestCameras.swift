@@ -773,6 +773,27 @@ final class CameraStreams {
         for k in back { if let p = players[k], p.camera.online, isShown(k) || pinned.contains(k) { p.start() } }
     }
 
+    /// The network came back, or the Mac woke ([after] seconds ago): a stream that dropped and is waiting to try again
+    /// tries now. (Nothing started one sooner: after a Wi‑Fi drop its tile said "Reconnecting…" for up to another minute,
+    /// the wait it was on.) Not on Apple TV, whose pictures come from the Mac Studio and are asked for again within seconds.
+    func networkBack(after seconds: Double = 0) {
+        #if !os(tvOS)
+        Task { [weak self] in
+            if seconds > 0 { try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)) }
+            guard let self else { return }
+            for (k, p) in self.players where p.isRetrying && !self.behindOpenCamera(k) { p.start() }
+        }
+        #endif
+    }
+
+    /// iPhone: [id] is behind a camera that's open (or being opened from an alert), which has the network to itself.
+    private func behindOpenCamera(_ id: String) -> Bool {
+        #if os(iOS)
+        if let f = expanded ?? opening { return f != id }
+        #endif
+        return false
+    }
+
     #if os(macOS)
     /// Far off screen: a camera's picture plays here while no window shows it (a web view in no window plays no video).
     @ObservationIgnored private lazy var grabWindow: NSWindow = {
@@ -817,7 +838,9 @@ final class CameraStreams {
             grabbing.remove(cam.id)
             if borrowed, p.surface.superview === grabWindow.contentView { p.surface.removeFromSuperview() }
             if grabWindow.contentView?.subviews.isEmpty ?? true { grabWindow.orderOut(nil) }
-            if !pinned.contains(cam.id), letGo || (started && expanded != cam.id && full != cam.id && watching == 0) { p.pause() }
+            // Started for this picture: let go again unless something shows this camera. (Any tile on screen kept it, one
+            // of another camera too: it streamed, renewing with Google every 3½ minutes, until Home was left.)
+            if !pinned.contains(cam.id), letGo || (started && expanded != cam.id && full != cam.id && !isShown(cam.id)) { p.pause() }
         }
         let end = Date().addingTimeInterval(timeout)
         // Already playing (on screen, or Vehicle Alerts keeping it): its picture now, no settling needed.
@@ -864,12 +887,12 @@ final class CameraStreams {
         return p
     }
 
-    /// No longer kept playing (its switch went off): let go unless it's on screen.
+    /// No longer kept playing (its switch went off): let go unless it's on screen (this camera, not just any tile).
     func stopKeeping(_ id: String) {
         guard pinned.remove(id) != nil, let p = players[id] else { return }
         if p.surface.superview === grabWindow.contentView { p.surface.removeFromSuperview() }
         if grabWindow.contentView?.subviews.isEmpty ?? true { grabWindow.orderOut(nil) }
-        if letGo || (expanded != id && full != id && watching == 0) { p.pause() }
+        if letGo || (expanded != id && full != id && !isShown(id)) { p.pause() }
     }
     #endif
 
