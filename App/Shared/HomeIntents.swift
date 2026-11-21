@@ -203,9 +203,10 @@ final class BackgroundTime {
 /// [ids] is listed again.
 @MainActor private func settleHome(_ ids: [String], seconds: Double) async {
     let h = SmartHome.shared
-    try? await Task.sleep(nanoseconds: 1_200_000_000)
+    // Until Apple Home has listed its lights (`homeListed`): the lights kept from last time are on the list from the
+    // start, so their being there no longer says it's ready.
     var waited = 0.0
-    while waited < seconds && ids.contains(where: { h.light($0) == nil }) {
+    while waited < seconds + 1.2 && (!HomeStart.homeListed || ids.contains(where: { h.light($0) == nil })) {
         try? await Task.sleep(nanoseconds: 250_000_000)
         waited += 0.25
     }
@@ -223,7 +224,7 @@ private struct LightOutcome {
     let h = SmartHome.shared
     let viaHome = ids.contains { h.light($0)?.isHome == true }
     let viaCync = ids.contains { h.light($0)?.isCync == true }
-    if coldHome && viaHome { await settleHome(ids, seconds: 3) }
+    if viaHome && (coldHome || !HomeStart.homeListed) { await settleHome(ids, seconds: 3) }
     // Cync, only just started, says which of its lights answer once it has listed them.
     if viaCync { await HomeStart.listed(within: 4, home: false) }
     var out = await attempt(ids, turnsOn: turnsOn, apply)
@@ -258,7 +259,10 @@ private struct LightOutcome {
     let cyncListed = HomeStart.cyncListed
     let wasOffline = Set(targets.filter { $0.isOffline && !($0.isCync && !cyncListed) }.map(\.id))
     let before = h.goveeError
-    for l in targets { apply(l) }
+    // Apple Home hasn't listed its lights yet: a change to one would only wait there for it, and could be lost if
+    // Woodruff is put to sleep first. Not sent, and not called done.
+    let homeNotReady = !HomeStart.homeListed
+    for l in targets where !(homeNotReady && l.isHome) { apply(l) }
     // Apple Home and Govee's cloud say no within a second or two (the light then goes back to how it was);
     // a lamp on the Wi‑Fi answers its next ask.
     var said: String?
@@ -268,6 +272,7 @@ private struct LightOutcome {
     }
     for l in targets {
         guard let now = h.light(l.id) else { out.problems.append("\(l.name) can’t be found right now."); continue }
+        if homeNotReady && l.isHome { out.problems.append("\(now.name) didn’t change: Apple Home hasn’t answered yet."); continue }
         if wasOffline.contains(l.id) && now.isOffline { out.problems.append("\(now.name) isn’t answering."); continue }
         if let want = turnsOn, now.on != want { out.problems.append("\(now.name) didn’t turn \(want ? "on" : "off")."); continue }
         out.done.append(now.name)

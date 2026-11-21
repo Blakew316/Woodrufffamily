@@ -292,6 +292,9 @@ struct DeviceDetailView: View {
                 if inSheet { ToolbarItem(placement: .cancellationAction) { Button(role: .close) { dismiss() } } }
             }
             .refreshable { await reread(d) }
+            // Read afresh as its page opens (as an appliance's and the thermostat's already are): a change made
+            // elsewhere that never arrived otherwise stayed until the app was left and opened again.
+            .task(id: d.id) { await reread(d) }
             .onAppear { position = Double(d.position ?? 0) }
             // Moved from elsewhere (or by a tap on its tile): the slider follows, unless it's being dragged.
             .onChange(of: d.position) { _, p in if !sliding { position = Double(p ?? 0) } }

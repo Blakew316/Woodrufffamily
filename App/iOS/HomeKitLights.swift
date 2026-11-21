@@ -26,6 +26,16 @@ final class HomeKitLights: NSObject, HMHomeManagerDelegate, HMHomeDelegate, HMAc
     /// the value, and which write it came from). The accessory's answer replaces them.
     private var showing: [String: [String: (value: Double, stamp: Int)]] = [:]
     private var writes = 0
+    /// Changes asked for before Apple Home had read its homes (the first moments after opening), with when: they're
+    /// carried out as soon as it has.
+    private var early: [(at: Date, run: () -> Void)] = []
+    /// The changes kept in `early` are about to be carried out: one made meanwhile joins them, so it goes after them.
+    private var holding = false
+    /// The change on its way to each accessory: the next one to the same accessory goes after it, so two taps in
+    /// quick succession arrive in the order they were made (they used to interleave, and the first could win).
+    private var chains: [String: Task<Void, Never>] = [:]
+    /// The newest change of each kind asked of each light (by "id kind"), by its number in `writes`.
+    private var newest: [String: Int] = [:]
     /// Apple Home has read its homes since it started, and its lights have gone to SmartHome: before then it lists
     /// nothing, and a change to one of its lights or accessories is turned away. Also true when it never will here
     /// (not allowed, or restricted).
@@ -78,6 +88,15 @@ final class HomeKitLights: NSObject, HMHomeManagerDelegate, HMHomeDelegate, HMAc
         Task { @MainActor in
             self.homesRead = true
             self.load()
+            guard !self.early.isEmpty, !self.holding else { return }
+            // A moment first, for the accessories' own values to come in (which mode the thermostat is in decides
+            // where a temperature is written; whether it's in reach, whether the change is tried at all).
+            self.holding = true
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            let waiting = self.early
+            self.early = []
+            self.holding = false
+            for change in waiting where change.at.timeIntervalSinceNow > -12 { change.run() }
         }
     }
 
@@ -119,15 +138,47 @@ final class HomeKitLights: NSObject, HMHomeManagerDelegate, HMHomeDelegate, HMAc
         // Changed elsewhere (the Home app, Siri, the Cync app): note whether it went to a colour or a white.
         let type = characteristic.characteristicType
         let key = "home:" + accessory.uniqueIdentifier.uuidString
+        let white = type == HMCharacteristicTypeColorTemperature && Self.isWhite(characteristic)
         Task { @MainActor in
-            if type == HMCharacteristicTypeColorTemperature { self.whiteMode[key] = true }
+            if type == HMCharacteristicTypeColorTemperature { if white { self.whiteMode[key] = true } }
             else if type == HMCharacteristicTypeHue || type == HMCharacteristicTypeSaturation { self.whiteMode[key] = false }
             self.publishSoon()
         }
     }
 
     nonisolated func accessoryDidUpdateReachability(_ accessory: HMAccessory) {
-        Task { @MainActor in self.publishSoon() }
+        let key = "home:" + accessory.uniqueIdentifier.uuidString
+        let reachable = accessory.isReachable
+        Task { @MainActor in
+            // Back in reach: whatever changed while it was away never arrived, and it may no longer be telling of its
+            // changes. Asked to again, and read as it is now (it used to keep its old state until the app was left
+            // and opened again).
+            if reachable, let a = self.others[key] ?? self.accessories[key] {
+                for sv in a.services where sv.serviceType != HMServiceTypeAccessoryInformation {
+                    for c in sv.characteristics where c.properties.contains(HMCharacteristicPropertySupportsEventNotification) {
+                        c.enableNotification(true) { @Sendable _ in }
+                    }
+                    self.read(sv)
+                }
+            }
+            self.publishSoon()
+        }
+    }
+
+    /// A colour temperature the light can really show as a white: inside the characteristic's own range and no bluer
+    /// than 10,000 K. (A Cync fixture set to a colour reports the range's floor, 50, which came out as a 20,000 K
+    /// "white": drawn blue-white, with no white and no colour marked.)
+    nonisolated private static func isWhite(_ c: HMCharacteristic) -> Bool {
+        guard let mired = (c.value as? NSNumber)?.doubleValue, mired >= 100 else { return false }
+        if let lo = c.metadata?.minimumValue?.doubleValue, mired < lo { return false }
+        if let hi = c.metadata?.maximumValue?.doubleValue, mired > hi { return false }
+        return true
+    }
+
+    /// Apple Home is refused or restricted here: it will never list anything.
+    private func refused(_ m: HMHomeManager) -> Bool {
+        let s = m.authorizationStatus
+        return s.contains(.restricted) || (s.contains(.determined) && !s.contains(.authorized))
     }
 
     /// Several changes arrive together (permission, then the homes): look through them once.
@@ -160,7 +211,7 @@ final class HomeKitLights: NSObject, HMHomeManagerDelegate, HMHomeDelegate, HMAc
             #else
             problem = "Woodruff isn’t allowed to use Apple Home. Open Settings and allow it (also under Privacy & Security → HomeKit), and the ecobee shows up here."
             #endif
-        } else if s.contains(.authorized) && m.homes.isEmpty {
+        } else if s.contains(.authorized) && m.homes.isEmpty && homesRead {
             #if os(tvOS)
             problem = "This Apple TV isn’t in a home yet. Add it to your home in Settings → AirPlay and HomeKit, and the ecobee shows up here."
             #elseif targetEnvironment(macCatalyst)
@@ -179,6 +230,10 @@ final class HomeKitLights: NSObject, HMHomeManagerDelegate, HMHomeDelegate, HMAc
     private func load() {
         guard let manager else { return }
         noteAccess(manager)
+        // Until Apple Home has read its homes it lists none. That isn't "nothing there": what was kept from last time
+        // stays (it used to be emptied, on screen and in what's kept, whenever permission was reported before the
+        // homes were), unless Apple Home is refused here.
+        guard homesRead || refused(manager) else { return }
         accessories = [:]
         others = [:]
         for home in manager.homes {
@@ -315,6 +370,7 @@ final class HomeKitLights: NSObject, HMHomeManagerDelegate, HMHomeDelegate, HMAc
     }
 
     private func publish() {
+        guard let manager, homesRead || refused(manager) else { return }
         let list = accessories.values.compactMap { a -> GoveeLight? in
             guard let s = bulb(a) else { return nil }
             var l = GoveeLight(id: id(a), sku: a.manufacturer ?? "Apple Home", name: a.name, source: "home", zone: a.room?.name)
@@ -323,8 +379,15 @@ final class HomeKitLights: NSObject, HMHomeManagerDelegate, HMHomeDelegate, HMAc
             l.brightness = max(1, min(100, (value(s, HMCharacteristicTypeBrightness) as? NSNumber)?.intValue ?? 100))
             let sat = (value(s, HMCharacteristicTypeSaturation) as? NSNumber)?.doubleValue
             let hue = (value(s, HMCharacteristicTypeHue) as? NSNumber)?.doubleValue
-            let mired = (value(s, HMCharacteristicTypeColorTemperature) as? NSNumber)?.doubleValue ?? 0
-            let white = whiteMode[l.id] ?? ((sat ?? 0) < 10)
+            let temperature = s.characteristics.first { $0.characteristicType == HMCharacteristicTypeColorTemperature }
+            // Only a white it can show (`isWhite`); else it's on a colour.
+            let mired = temperature.flatMap { Self.isWhite($0) ? ($0.value as? NSNumber)?.doubleValue : nil } ?? 0
+            // The whites it has, as it gives them (warmest to coolest; none bluer than 10,000 K).
+            if let lo = temperature?.metadata?.minimumValue?.doubleValue, let hi = temperature?.metadata?.maximumValue?.doubleValue, lo > 0, hi >= lo {
+                l.kelvinMin = Int((1_000_000 / hi).rounded())
+                l.kelvinMax = Int((1_000_000 / max(lo, 100)).rounded())
+            }
+            let white = (whiteMode[l.id] ?? ((sat ?? 0) < 10)) && mired > 0
             if mired > 0, white || hue == nil {
                 l.kelvin = Int((1_000_000 / mired).rounded())
             } else if let hue, let sat, sat > 0 {
@@ -496,6 +559,12 @@ final class HomeKitLights: NSObject, HMHomeManagerDelegate, HMHomeDelegate, HMAc
 
     private func send(_ d: HomeDevice, _ command: DeviceCommand) {
         let id = d.id
+        guard homesRead, !holding else {
+            // Asked in the first moments after opening, before Apple Home has read its homes (the tiles are from last
+            // time): kept, and carried out as soon as it has. It used to be dropped without a word.
+            if early.count < 40 { early.append((Date(), { [weak self] in self?.send(d, command) })) }
+            return
+        }
         guard let a = others[id] else {
             // Gone from Apple Home since the list was made: look again.
             loadSoon()
@@ -558,10 +627,15 @@ final class HomeKitLights: NSObject, HMHomeManagerDelegate, HMHomeDelegate, HMAc
         showing[id] = shown
         failed[id] = nil
         publish()
-        Task {
+        let before = chains[id]
+        chains[id] = Task {
+            _ = await before?.value
             // One after another, each one awaited, so a failure (a jammed lock, no answer) is said.
             var failure: Error?
             for step in plan {
+                // Replaced by a newer change to the same setting while it waited its turn (the thermostat's + tapped
+                // five times): only the newest is sent, so the last tap isn't kept waiting behind the first four.
+                if let now = self.showing[id]?[step.0]?.stamp, now != stamp { continue }
                 guard let acc = self.others[id], let c = self.characteristic(acc, step.0) else { continue }
                 // Temperatures and levels go in within the accessory's range and steps (HomeKit refuses others).
                 let v: Any = (step.1 as? Double).map { self.aligned(c, $0) } ?? step.1
@@ -582,10 +656,12 @@ final class HomeKitLights: NSObject, HMHomeManagerDelegate, HMHomeDelegate, HMAc
                 self.failed[id] = nil
             }
             self.publishSoon()
-            // The message clears itself once its time is up.
+            // The message clears itself once its time is up (apart from this, so the next change needn't wait for it).
             if failure != nil {
-                try? await Task.sleep(nanoseconds: 8_500_000_000)
-                self.publishSoon()
+                Task {
+                    try? await Task.sleep(nanoseconds: 8_500_000_000)
+                    self.publishSoon()
+                }
             }
         }
     }
@@ -616,7 +692,25 @@ final class HomeKitLights: NSObject, HMHomeManagerDelegate, HMHomeDelegate, HMAc
 
     private func send(_ light: GoveeLight, _ command: LightCommand) {
         let id = light.id, name = light.name
-        Task {
+        guard homesRead, !holding else {
+            if early.count < 40 { early.append((Date(), { [weak self] in self?.send(light, command) })) }
+            return
+        }
+        // Its turn comes after the change before it; one a newer change of the same kind has replaced by then (a
+        // level dragged, colours tried one after another) isn't sent.
+        let kind: String
+        switch command {
+        case .power: kind = "power"
+        case .brightness: kind = "level"
+        case .color, .kelvin: kind = "colour"
+        }
+        writes += 1
+        let stamp = writes
+        newest[id + " " + kind] = stamp
+        let before = chains[id]
+        chains[id] = Task {
+            _ = await before?.value
+            guard self.newest[id + " " + kind] == stamp else { return }
             guard let a = self.accessories[id], let s = self.bulb(a) else {
                 SmartHome.shared.homeControlFailed(id, "\(name) isn’t in Apple Home any more.")
                 self.publish()
@@ -657,6 +751,13 @@ final class HomeKitLights: NSObject, HMHomeManagerDelegate, HMHomeDelegate, HMAc
                     steps.append((HMCharacteristicTypeSaturation, 0.0))
                 }
             }
+            // A colour asked of a light that only has whites used to be skipped and called done: it's said. (A level
+            // or a white asked of a light without one still switches it on, as scenes count on.)
+            if case .color = command, !s.characteristics.contains(where: { $0.characteristicType == HMCharacteristicTypeHue }) {
+                SmartHome.shared.homeControlFailed(id, "\(name) can’t be changed that way.")
+                self.publish()
+                return
+            }
             // One after another, each awaited, so a write that fails is said rather than lost.
             var failure: Error?
             for step in steps {
@@ -678,7 +779,14 @@ final class HomeKitLights: NSObject, HMHomeManagerDelegate, HMHomeDelegate, HMAc
     /// Writes one value and waits for the accessory's answer: nil when it took it, else what went wrong.
     private func write(_ c: HMCharacteristic, _ v: Any) async -> Error? {
         await withCheckedContinuation { (cont: CheckedContinuation<Error?, Never>) in
-            c.writeValue(v) { @Sendable error in cont.resume(returning: error) }
+            let answer = WriteAnswer(cont)
+            c.writeValue(v) { @Sendable error in answer.give(error) }
+            // Apple Home gives up by itself after a while. Should it ever not answer at all, this change is called
+            // failed after half a minute, so the changes waiting behind it for the same accessory still go.
+            Task {
+                try? await Task.sleep(nanoseconds: 30_000_000_000)
+                answer.give(NSError(domain: "WoodruffHome", code: 1, userInfo: [NSLocalizedDescriptionKey: "It didn’t answer."]))
+            }
         }
     }
 
@@ -688,5 +796,19 @@ final class HomeKitLights: NSObject, HMHomeManagerDelegate, HMHomeDelegate, HMAc
     private func id(_ a: HMAccessory) -> String { "home:" + a.uniqueIdentifier.uuidString }
     private func value(_ s: HMService, _ type: String) -> Any? {
         s.characteristics.first { $0.characteristicType == type }?.value
+    }
+}
+
+/// The answer to one write, given once: by the accessory, or by the limit on waiting for it.
+private final class WriteAnswer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cont: CheckedContinuation<Error?, Never>?
+    init(_ cont: CheckedContinuation<Error?, Never>) { self.cont = cont }
+    func give(_ error: Error?) {
+        lock.lock()
+        let c = cont
+        cont = nil
+        lock.unlock()
+        c?.resume(returning: error)
     }
 }

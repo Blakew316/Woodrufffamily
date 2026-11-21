@@ -107,7 +107,9 @@ final class Dreo {
     /// there. No sign-in, key, serial number or address is written.
     private func record(_ sn: String?, _ text: String, asked: Bool = false) {
         let now = Date()
-        DreoLog.write("\(DreoLog.stamp.string(from: now)) \(sn.flatMap { fans[$0]?.name } ?? "Dreo"): \(text)")
+        // Two fans of one name (the family's two are both "Air Circulator") are told apart by their models.
+        let who = sn.flatMap { fans[$0] }.map { f in fans.values.filter { $0.name == f.name }.count > 1 ? "\(f.name) \(f.model)" : f.name }
+        DreoLog.write("\(DreoLog.stamp.string(from: now)) \(who ?? "Dreo"): \(text)")
         guard let sn else { return }
         let line = "\(DreoLog.time.string(from: now)) \(text)"
         lately[sn] = Array(((lately[sn] ?? []) + [(now, line)]).suffix(8))
@@ -130,7 +132,10 @@ final class Dreo {
     /// A state as a line: "poweron=1 windlevel=3" (without what names the fan's hardware or its network).
     private func pairs(_ d: [String: Any], upTo: Int = 400) -> String {
         let keys = d.keys.sorted().filter { k in !["mac", "ssid", "token", "hardware", "firmware", "ota"].contains { k.lowercased().contains($0) } }
-        return String(keys.map { "\($0)=\(d[$0] ?? "")" }.joined(separator: " ").prefix(upTo))
+        // Each line of the record is one line: a value that is itself a list (a timer) is written without its line
+        // breaks.
+        return String(keys.map { "\($0)=\(d[$0] ?? "")" }.joined(separator: " ")
+            .split(whereSeparator: { $0 == " " || $0.isNewline }).joined(separator: " ").prefix(upTo))
     }
 
     func start() {
