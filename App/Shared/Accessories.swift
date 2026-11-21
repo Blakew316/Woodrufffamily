@@ -428,6 +428,8 @@ struct FanControls: View {
     var device: HomeDevice
     @State private var speed: Double = 0
     @State private var editing = false
+    /// A Dreo fan: what the slider was last moved to, on its way to the fan (`dreoSpeed`).
+    @State private var going: Task<Void, Never>?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AmbientResting private var resting: Bool
 
@@ -446,12 +448,14 @@ struct FanControls: View {
             .frame(height: 64)
             if device.speed != nil {
                 VStack(spacing: 6) {
-                    Slider(value: $speed, in: 0...100, step: 1) { e in
+                    Slider(value: dreo ? dreoSpeed : $speed, in: 0...100, step: 1) { e in
                         editing = e
-                        if !e { AccessoryStore.shared.send(device, .speed(Int(speed))) }
+                        if !e && !dreo { AccessoryStore.shared.send(device, .speed(Int(speed))) }
                     }
                     // The arrow keys and VoiceOver move it without a drag: those reach the fan too.
                     .onChange(of: speed) { _, v in
+                        // (A Dreo fan's slider sends for itself: `dreoSpeed`.)
+                        guard !dreo else { return }
                         if !editing && Int(v) != ((AccessoryStore.shared.device(device.id) ?? device).speed ?? 0) {
                             AccessoryStore.shared.send(device, .speed(Int(v)))
                         }
@@ -460,7 +464,16 @@ struct FanControls: View {
                 }
                 HStack(spacing: 10) {
                     ForEach([("Low", 25), ("Medium", 60), ("High", 100)], id: \.0) { p in
-                        Button(p.0) { speed = Double(p.1); AccessoryStore.shared.send(device, .speed(p.1)) }
+                        Button(p.0) {
+                            if dreo {
+                                // Straight to the fan; the slider then shows the speed the fan has for it.
+                                going?.cancel(); going = nil
+                                AccessoryStore.shared.send(device, .speed(p.1))
+                                speed = Double((AccessoryStore.shared.device(device.id) ?? device).speed ?? p.1)
+                            } else {
+                                speed = Double(p.1); AccessoryStore.shared.send(device, .speed(p.1))
+                            }
+                        }
                             .buttonStyle(.glass)
                     }
                 }
@@ -471,7 +484,32 @@ struct FanControls: View {
             }
         }
         .onAppear { speed = Double(device.speed ?? 0) }
-        .onChange(of: device.speed) { _, v in if !editing { speed = Double(v ?? 0) } }
+        .onChange(of: device.speed) { _, v in if (dreo ? going == nil : !editing) { speed = Double(v ?? 0) } }
+    }
+
+    private var dreo: Bool { device.source == "dreo" }
+
+    /// A Dreo fan's slider. Whatever moves it by hand (a drag, the arrow keys, VoiceOver) sets it through this, and
+    /// that goes to the fan once, a moment after it stops moving. It doesn't wait for the slider to say a drag has
+    /// ended (iOS 26 doesn't say so reliably for a slider with steps), and the speed the fan reports, which is put on
+    /// the slider directly, is never taken for a move and sent back to the fan.
+    private var dreoSpeed: Binding<Double> {
+        Binding(get: { speed }, set: { v in
+            guard v != speed else { return }
+            speed = v
+            going?.cancel()
+            going = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                guard !Task.isCancelled else { return }
+                AccessoryStore.shared.send(device, .speed(Int(v.rounded())))
+                // It stays where it was put a moment longer (a finger may still be on it), then shows the speed the
+                // fan has for it.
+                try? await Task.sleep(nanoseconds: 700_000_000)
+                guard !Task.isCancelled else { return }
+                going = nil
+                speed = Double((AccessoryStore.shared.device(device.id) ?? device).speed ?? 0)
+            }
+        })
     }
 }
 

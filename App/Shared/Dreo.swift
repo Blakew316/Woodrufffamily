@@ -48,6 +48,16 @@ final class Dreo {
     private var socketFailures = 0
     private var loop: Task<Void, Never>?
     private var keepalive: Task<Void, Never>?
+    /// The socket of the moment is open: something has gone through on it or come in (until then it's still connecting).
+    @ObservationIgnored private var socketOpen = false
+    /// A socket has been open since the app started: the next one to open is a reconnect.
+    @ObservationIgnored private var hadSocket = false
+    /// When the socket last carried anything from Dreo (a fan's report, or the answer to a ping).
+    @ObservationIgnored private var heardAt = Date.distantPast
+    /// Dreo's server has answered a ping: only then does one going unanswered mean the socket is dead.
+    @ObservationIgnored private var answersPings = false
+    /// When the fans' states were last read.
+    @ObservationIgnored private var readAt = Date.distantPast
     /// The fans have been read since the app opened (until then Home shows the ones kept from last time).
     @ObservationIgnored private var published = false
 
@@ -99,6 +109,9 @@ final class Dreo {
         for t in confirms.values { t.cancel() }
         confirms = [:]
         sentAt = [:]
+        wanted = [:]
+        socketOpen = false
+        hadSocket = false
         AccessoryStore.shared.fromDreo = []
     }
 
@@ -233,13 +246,14 @@ final class Dreo {
                 // A change sent while this was being read (or just before, Dreo's cloud still catching up) mustn't
                 // be undone by it: the fan's own report, and the check a few seconds after the change, say how it is.
                 if let sent = sentAt[sn], sent > asked.addingTimeInterval(-5) { continue }
-                apply(sn, mixed.mapValues { ($0 as? [String: Any])?["state"] ?? $0 }, initial: true)
+                apply(sn, mixed.mapValues { ($0 as? [String: Any])?["state"] ?? $0 }, initial: true, held: true)
             }
             if token.isEmpty { try await login() }   // a 401 on a state read: sign in again for the socket and next time
             // Not one fan could be read (Dreo's cloud or the network down): said, as SmartThings does, rather than the
             // last states shown as current with the error cleared (the wake's tries again then passed Dreo by).
             if let lastFailure, failures == fans.count { throw lastFailure }
             if error != nil { error = nil }
+            readAt = Date()
             publish()
         } catch {
             self.error = error.localizedDescription
@@ -258,20 +272,46 @@ final class Dreo {
         }
     }
 
-    /// Takes a fan's state (from a full read, or a live report).
-    private func apply(_ sn: String, _ s: [String: Any], initial: Bool = false) {
+    /// Takes a fan's state (from a full read, or a live report). [held]: it's Dreo's word, so what the fan was just
+    /// asked for stands against it until that change's own check (`Wanted`).
+    private func apply(_ sn: String, _ s: [String: Any], initial: Bool = false, held: Bool = false) {
         guard var f = fans[sn] else { return }
         if initial {
             // Ceiling fans with a light switch the fan with "fanon" ("poweron" is the whole unit there).
             f.powerKey = s["fanon"] != nil ? "fanon" : "poweron"
             f.swingKey = Self.swingKeys.first { s[$0] != nil } ?? f.swingKey
         }
+        if f.swingKey == nil { f.swingKey = Self.swingKeys.first { s[$0] != nil } }
+        var s = s
+        if held, var w = wanted[sn] {
+            if w.at.timeIntervalSinceNow < -Self.holdAtMost {
+                wanted[sn] = nil
+            } else {
+                for (k, want) in w.params {
+                    guard let got = s[k] else { continue }
+                    if same(got, want) {
+                        w.said = true
+                        w.changed = false
+                    } else {
+                        s[k] = nil
+                        if w.said { w.changed = true }
+                    }
+                }
+                wanted[sn] = w
+            }
+        }
         if let v = s["connected"], !(v is NSNull) { f.online = bool(v) }
         if let v = s[f.powerKey] { f.on = bool(v) }
         if let v = s["windlevel"] as? NSNumber { f.level = max(1, min(f.maxSpeed, v.intValue)) }
-        if f.swingKey == nil { f.swingKey = Self.swingKeys.first { s[$0] != nil } }
         if let k = f.swingKey, let v = s[k] { f.swing = bool(v) }
         fans[sn] = f
+    }
+
+    /// What Dreo says of something is what was asked for.
+    private func same(_ got: Any, _ want: Any) -> Bool {
+        if let w = want as? Bool { return bool(got) == w }
+        if let w = want as? Int { return (got as? NSNumber)?.intValue == w }
+        return false
     }
 
     private func bool(_ v: Any) -> Bool {
@@ -307,11 +347,24 @@ final class Dreo {
     private func openSocket() {
         socket?.cancel(with: .goingAway, reason: nil)
         socket = nil
+        socketOpen = false
         guard !token.isEmpty, let url = URL(string: "wss://wsb-\(server).dreo-tech.com/websocket?accessToken=\(token)&timestamp=\(Int(Date().timeIntervalSince1970 * 1000))") else { return }
         let ws = URLSession.shared.webSocketTask(with: url)
         socket = ws
         ws.resume()
         listen(ws)
+        // The server's answer to a ping is the first sign that it's open (anything else that gets through counts too).
+        ws.sendPing { [weak self] error in
+            guard error == nil else { return }
+            Task { @MainActor in
+                guard let self else { return }
+                self.answersPings = true
+                if self.socket === ws {
+                    self.heardAt = Date()
+                    self.opened()
+                }
+            }
+        }
         // Dreo's server drops a quiet socket: say "2" every 15 s (as the Dreo app does). If that can't be
         // sent, the socket is dead; ending it makes the listener reconnect.
         keepalive?.cancel()
@@ -319,14 +372,68 @@ final class Dreo {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 15_000_000_000)
                 guard let self, self.socket === ws, !Task.isCancelled else { return }
-                do { try await ws.send(.string("2")) } catch {
+                do { try await self.put("2", on: ws) } catch {
                     if self.socket === ws { ws.cancel(with: .abnormalClosure, reason: nil) }
                     return
                 }
+                guard self.socket === ws else { return }
+                // It has held for a quarter of a minute: the next drop reconnects at once again.
+                if self.socketFailures != 0 { self.socketFailures = 0 }
+                self.ping(ws)
             }
         }
         // Anything waiting for the socket goes now (sends wait for the handshake).
         flush()
+    }
+
+    /// Sends on the socket, giving it ten seconds. One that hasn't gone through by then (the connection never
+    /// finished opening, or died with its buffer full) fails here and ends the socket, so the listener reconnects:
+    /// it would otherwise wait for the system to give up, over a minute later, with every change behind it.
+    private func put(_ text: String, on ws: URLSessionWebSocketTask) async throws {
+        let once = Once()
+        try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
+            ws.send(.string(text)) { error in
+                guard once.take() else { return }
+                if let error { done.resume(throwing: error) } else { done.resume() }
+            }
+            Task {
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
+                guard once.take() else { return }
+                ws.cancel(with: .abnormalClosure, reason: nil)
+                done.resume(throwing: URLError(.timedOut))
+            }
+        }
+        if socket === ws { opened() }
+    }
+
+    /// The socket of the moment is open. After a reconnect the fans are read again, unless they've only just been:
+    /// what they reported while it was down never arrived.
+    private func opened() {
+        guard !socketOpen else { return }
+        socketOpen = true
+        let again = hadSocket
+        hadSocket = true
+        if again, refreshing == nil, readAt.timeIntervalSinceNow < -20 { Task { await self.refresh(full: false) } }
+    }
+
+    /// Asks Dreo's server to answer. A socket that died without saying so (the Wi‑Fi changed, the phone slept) still
+    /// takes what's sent and drops it, so only an answer shows it's alive: with none in ten seconds it's ended, and
+    /// the listener reconnects. (Only once the server has answered a ping at all.)
+    private func ping(_ ws: URLSessionWebSocketTask) {
+        let asked = Date()
+        ws.sendPing { [weak self] error in
+            guard error == nil else { return }
+            Task { @MainActor in
+                guard let self else { return }
+                self.answersPings = true
+                if self.socket === ws { self.heardAt = Date() }
+            }
+        }
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            guard let self, self.socket === ws, self.answersPings, self.heardAt < asked else { return }
+            ws.cancel(with: .abnormalClosure, reason: nil)
+        }
     }
 
     private func listen(_ ws: URLSessionWebSocketTask) {
@@ -335,7 +442,8 @@ final class Dreo {
                 guard let self, self.socket === ws else { return }
                 switch result {
                 case .success(let m):
-                    if self.socketFailures != 0 { self.socketFailures = 0 }
+                    self.heardAt = Date()
+                    self.opened()
                     var text: String?
                     switch m {
                     case .string(let t): text = t
@@ -344,19 +452,34 @@ final class Dreo {
                     }
                     if let text, let d = text.data(using: .utf8),
                        let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
-                       let sn = o["devicesn"] as? String, let reported = o["reported"] as? [String: Any] {
-                        self.apply(sn, reported)
-                        self.publish()
+                       let sn = o["devicesn"] as? String {
+                        // A fan's own message: the socket works, so the next drop reconnects at once again.
+                        if self.socketFailures != 0 { self.socketFailures = 0 }
+                        let method = o["method"] as? String
+                        if method == "device-offline" {
+                            // The fan dropped off its Wi‑Fi (Dreo says so with nothing else in the message).
+                            if self.fans[sn]?.online == true {
+                                self.fans[sn]?.online = false
+                                self.publish()
+                            }
+                        } else if let reported = o["reported"] as? [String: Any] {
+                            // Back on it: Dreo sends the fan's whole state with that.
+                            if method == "device-online" { self.fans[sn]?.online = true }
+                            self.apply(sn, reported, held: true)
+                            self.publish()
+                        }
                     }
                     self.listen(ws)
                 case .failure:
-                    // Dropped: open again, waiting longer each time it keeps failing (5 s up to 5 min). The
-                    // saved sign-in is reused; it's only renewed every few failures in case it ran out.
+                    // Dropped: open again, waiting longer each time it keeps failing (a second up to a minute; Dreo
+                    // drops sockets as a matter of course, and one that had held reconnects at once). The saved
+                    // sign-in is reused; it's only renewed every few failures in case it ran out.
                     // A command waiting to go doesn't wait for the back-off: it reopens straight away.
                     self.socket = nil
+                    self.socketOpen = false
                     self.keepalive?.cancel(); self.keepalive = nil
                     self.socketFailures += 1
-                    let wait = self.pending.isEmpty ? min(300, 5 * pow(2, Double(min(self.socketFailures - 1, 6)))) : 1
+                    let wait = self.pending.isEmpty ? min(60, pow(2, Double(min(self.socketFailures - 1, 6)))) : 1
                     try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
                     guard self.connected, self.socket == nil else { return }
                     if self.socketFailures % 3 == 0 || self.token.isEmpty { _ = try? await self.login() }
@@ -409,6 +532,14 @@ final class Dreo {
         publish()
         error = nil
         sentAt[sn] = Date()
+        var w = wanted[sn] ?? Wanted(params: [:], at: Date())
+        w.params.merge(params) { _, new in new }
+        w.at = Date()
+        w.said = false
+        w.changed = false
+        w.again = false
+        w.rechecked = false
+        wanted[sn] = w
         confirmSoon(sn)
         if let i = pending.firstIndex(where: { $0.sn == sn }) {
             pending[i].params.merge(params) { _, new in new }
@@ -423,19 +554,73 @@ final class Dreo {
     @ObservationIgnored private var sentAt: [String: Date] = [:]
     @ObservationIgnored private var confirms: [String: Task<Void, Never>] = [:]
 
+    /// What a fan was last asked for. Until the check a few seconds after it went, nothing else Dreo says of that
+    /// fan's speed or power shows in its place: a report that was already on its way, one for an earlier change, the
+    /// fan coming on at the speed it remembers. (Each used to show as it came, so a fan set to 75% could show 50,
+    /// then 100, then 75.)
+    private struct Wanted {
+        var params: [String: Any]
+        /// When it went (or was asked for, while it waits for the socket).
+        var at: Date
+        /// Dreo has since said the same of the fan: the change arrived.
+        var said = false
+        /// And after that, something else: the fan has been changed again (at the fan itself, or by the Dreo app).
+        var changed = false
+        /// It has been sent a second time.
+        var again = false
+        /// Its check has been put off once (see `confirmSoon`).
+        var rechecked = false
+    }
+    @ObservationIgnored private var wanted: [String: Wanted] = [:]
+    /// The longest a change stands against Dreo's word (its own check ends that about six seconds after it went).
+    private static let holdAtMost: Double = 15
+
     /// Reads the fan's state a few seconds after the last change to it, so one Dreo didn't carry out (the fan
     /// dropped off its Wi‑Fi, the command was lost) shows as it really is in moments, not at the next minute's
-    /// refresh. The fan's own live report usually confirms it sooner.
+    /// refresh. Until then the fan shows as it was asked to be.
     private func confirmSoon(_ sn: String) {
         confirms[sn]?.cancel()
         confirms[sn] = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 6_000_000_000)
             guard let self, !Task.isCancelled else { return }
-            self.confirms[sn] = nil
-            guard let mixed = (try? await self.request("GET", "/api/user-device/device/state", query: ["deviceSn": sn]))?["mixed"] as? [String: Any] else { return }
+            // Still waiting for the socket: its check comes once it has gone.
+            guard !self.pending.contains(where: { $0.sn == sn }) else { self.confirms[sn] = nil; return }
+            let read = try? await self.request("GET", "/api/user-device/device/state", query: ["deviceSn": sn])
             // Changed again meanwhile: that change's own check looks later.
-            guard (self.sentAt[sn] ?? .distantPast) < Date().addingTimeInterval(-5) else { return }
-            self.apply(sn, mixed.mapValues { ($0 as? [String: Any])?["state"] ?? $0 })
+            guard !Task.isCancelled, (self.sentAt[sn] ?? .distantPast) < Date().addingTimeInterval(-5) else { return }
+            self.confirms[sn] = nil
+            guard let mixed = read?["mixed"] as? [String: Any] else {
+                // Dreo couldn't be asked: the fan's own reports show again.
+                self.wanted[sn] = nil
+                return
+            }
+            let state = mixed.mapValues { ($0 as? [String: Any])?["state"] ?? $0 }
+            if let w = self.wanted[sn], state["connected"].map({ $0 is NSNull || self.bool($0) }) ?? true,
+               w.params.contains(where: { k, want in state[k].map { !self.same($0, want) } ?? false }) {
+                // Dreo's cloud doesn't have the fan as it was asked to be.
+                if !w.said {
+                    if !w.again, w.at.timeIntervalSinceNow > -12 {
+                        // And nothing since has said it changed: the change was lost on the way (a socket that had
+                        // died without saying so takes what's sent and drops it). Once more, on a new socket; that
+                        // one's check then shows the fan as it is. (Not when this check ran late, the app having
+                        // been away: the fan may have been changed by hand since.)
+                        self.wanted[sn]?.again = true
+                        self.pending.append(Command(sn: sn, params: w.params, at: Date()))
+                        self.openSocket()
+                        self.flush()
+                        return
+                    }
+                } else if !w.changed, !w.rechecked {
+                    // But the fan itself said it changed, and nothing else since: the cloud is behind the fan.
+                    // It's asked once more in a few seconds, rather than the old speed shown in between.
+                    self.wanted[sn]?.rechecked = true
+                    self.wanted[sn]?.at = Date()
+                    self.confirmSoon(sn)
+                    return
+                }
+            }
+            self.wanted[sn] = nil
+            self.apply(sn, state)
             self.publish()
         }
     }
@@ -461,9 +646,12 @@ final class Dreo {
                 guard let data = try? JSONSerialization.data(withJSONObject: ["devicesn": c.sn, "method": "control", "params": c.params, "timestamp": Int(Date().timeIntervalSince1970 * 1000)]),
                       let text = String(data: data, encoding: .utf8) else { pending.removeFirst(); continue }
                 do {
-                    try await ws.send(.string(text))
+                    try await put(text, on: ws)
                     // A change that waited for the socket counts from now: the fan only just got it.
                     sentAt[c.sn] = Date()
+                    var w = wanted[c.sn] ?? Wanted(params: c.params, at: Date())
+                    w.at = Date()
+                    wanted[c.sn] = w
                     confirmSoon(c.sn)
                     // Changed again while it was going: it stays, and the loop sends the newer one.
                     if let i = pending.firstIndex(where: { $0.sn == c.sn }), pending[i].at == c.at { pending.remove(at: i) }
@@ -476,6 +664,19 @@ final class Dreo {
                 }
             }
         }
+    }
+}
+
+/// Done once, by whichever of two gets there first (a send going through, or its time running out).
+private final class Once: @unchecked Sendable {
+    private let lock = NSLock()
+    private var taken = false
+    func take() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if taken { return false }
+        taken = true
+        return true
     }
 }
 
