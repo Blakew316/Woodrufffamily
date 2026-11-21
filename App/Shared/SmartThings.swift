@@ -39,8 +39,9 @@ final class SmartThings {
     // - The Mac that sends the family's alerts does a round every ten minutes around the clock. Every other device
     //   does one as the app comes into use (two minutes apart at the least) and every ten minutes while it stays in
     //   use; none while it isn't.
-    // - A washer, dryer, dishwasher or oven in a cycle is read on its own every minute until it stops, so "done"
-    //   comes on time: on the Mac that sends the alerts always, elsewhere while the app is in use.
+    // - A washer, dryer, dishwasher or oven in a cycle is read on its own until it stops: every minute on the Mac
+    //   that sends the alerts, so "done" comes on time. Elsewhere, while the app is in use, every five minutes and
+    //   every minute as its end nears; its time left counts down in between from what it last said (`countDown`).
     // - A device's open page reads it at most every 30 seconds (every five minutes once it has been open for ten).
     // - When SmartThings says to wait (429) or that this app's access has stopped (402), nothing is asked until the
     //   wait is over, and what's shown stays as it was.
@@ -122,34 +123,64 @@ final class SmartThings {
         let inUse = self.inUse, sender = PushRelay.shared.isSender
         let cameIntoUse = inUse && !wasInUse
         wasInUse = inUse
+        if inUse, now.timeIntervalSince(countedAt ?? .distantPast) >= 30 {
+            countedAt = now
+            countDown()
+        }
         guard resting(now) == nil, inUse || sender else { return }
         let since = roundAt.map { now.timeIntervalSince($0) } ?? .infinity
-        // A round that couldn't read anything is tried again sooner.
-        if since >= (error == nil ? Self.roundEvery : Self.wakeGap) || (cameIntoUse && since >= Self.wakeGap) {
+        // A round that couldn't read anything is tried again sooner: after two minutes, then four, eight… up to an
+        // hour (something wrong for days isn't asked about every two minutes of them).
+        let retry = min(Self.slowEvery, Self.wakeGap * pow(2, Double(min(max(roundsFailed, 1), 6) - 1)))
+        if since >= (error == nil ? Self.roundEvery : retry) || (cameIntoUse && since >= Self.wakeGap) {
             await refresh(full: false)
             return
         }
-        for id in cyclesDue(now) { _ = await look(id) }
+        for id in cyclesDue(now, everyMinute: sender) { _ = await look(id) }
+    }
+
+    @ObservationIgnored private var countedAt: Date?
+    /// How many rounds running couldn't read anything.
+    @ObservationIgnored private var roundsFailed = 0
+
+    /// The time left on a machine in a cycle counts down between reads, from what it last said: no call is made.
+    private func countDown() {
+        var list = AccessoryStore.shared.fromSmartThings
+        var changed = false
+        for (i, d) in list.enumerated() where d.machineState == "run" && d.reachable && d.endsAt != nil {
+            let id = String(d.id.dropFirst(3))
+            // (Not while a command owns its tile.)
+            guard !pending.contains(d.id), holdUntil[d.id].map({ $0 <= Date() }) ?? true, let status = raw[d.id],
+                  let dev = devices.first(where: { ($0["deviceId"] as? String) == id }),
+                  let again = make(dev, status, health: healthKept[d.id]), again.machineState == "run", again.status != d.status else { continue }
+            list[i].status = again.status
+            changed = true
+        }
+        if changed { AccessoryStore.shared.fromSmartThings = list }
     }
 
     /// When each machine's cycle (or its pause) was first seen.
     @ObservationIgnored private var cycle: [String: (state: String, since: Date)] = [:]
 
-    /// The machines in a cycle that are due their minute's read. Not for ever: a machine that says it's running long
-    /// after it was due to end (it dropped off the Wi‑Fi mid-cycle, and its last word stands), or one left paused,
-    /// goes back to being read with the rounds.
-    private func cyclesDue(_ now: Date) -> [String] {
+    /// The machines in a cycle that are due a read of their own: [everyMinute] (the Mac that sends the alerts), or
+    /// every five minutes and every minute from five before the cycle is due to end. Not for ever: a machine that
+    /// says it's running long after it was due to end (it dropped off the Wi‑Fi mid-cycle, and its last word
+    /// stands), or one left paused, goes back to being read with the rounds.
+    private func cyclesDue(_ now: Date, everyMinute: Bool) -> [String] {
         AccessoryStore.shared.fromSmartThings.compactMap { d -> String? in
             guard let c = cycle[d.id], d.machineState == c.state, d.reachable, !twins.contains(String(d.id.dropFirst(3))) else { return nil }
-            if let at = lastAsked(d.id), now.timeIntervalSince(at) < Self.cycleEvery { return nil }
             let lasted = now.timeIntervalSince(c.since)
+            var gap = Self.cycleEvery
             if c.state == "pause" {
                 guard lasted < 600 else { return nil }
             } else {
                 // Until half an hour past when it's due to end; with no end known, for four hours.
-                let end = d.endsAt.flatMap { $0 > c.since ? $0 : nil } ?? c.since.addingTimeInterval(4 * 3600)
+                let known = d.endsAt.flatMap { $0 > c.since ? $0 : nil }
+                let end = known ?? c.since.addingTimeInterval(4 * 3600)
                 guard now < end.addingTimeInterval(1800), lasted < 12 * 3600 else { return nil }
+                if !everyMinute, known == nil || now < end.addingTimeInterval(-300) { gap = 300 }
             }
+            if let at = lastAsked(d.id), now.timeIntervalSince(at) < gap { return nil }
             return String(d.id.dropFirst(3))
         }
     }
@@ -242,6 +273,7 @@ final class SmartThings {
         statusAt = [:]
         healthAt = [:]
         triedAt = [:]
+        roundsFailed = 0
         healthKept = [:]
         sitting = [:]
         twins = []
@@ -529,8 +561,8 @@ final class SmartThings {
         // Read a moment ago (the app's own look as it comes to the front, then Home's, then the clock's): what's
         // shown is as new as SmartThings has. Longer where each device is a call of its own. One that couldn't read
         // anything is tried again as soon as it's asked for.
-        if refreshing == nil, let at = roundAt {
-            let gap = full ? 10 : error != nil ? 0 : wholeList(now) ? Self.pageEvery : Self.wakeGap
+        if refreshing == nil, error == nil, let at = roundAt {
+            let gap = full ? 10 : wholeList(now) ? Self.pageEvery : Self.wakeGap
             if now.timeIntervalSince(at) < gap { return }
         }
         if let running = refreshing {
@@ -682,8 +714,9 @@ final class SmartThings {
         if dormant(key, now) { return (statusAge >= Self.slowEvery, healthAge >= 6 * 3600) }
         // Health once an hour while someone may be looking. With nobody looking it's only asked of a machine that has
         // reported nothing for days, to learn whether it's gone.
-        let quiet = raw[key].flatMap { Self.newestDate($0) }.map { now.timeIntervalSince($0) > Self.longGone } ?? false
-        return (true, (inUse || quiet) && healthAge >= Self.slowEvery)
+        guard healthAge >= Self.slowEvery else { return (true, false) }
+        let quiet = inUse ? false : raw[key].flatMap { Self.newestDate($0) }.map { now.timeIntervalSince($0) > Self.longGone } ?? false
+        return (true, inUse || quiet)
     }
 
     private func load(full: Bool) async {
@@ -734,6 +767,7 @@ final class SmartThings {
                 guard resting() == nil else { return }
                 let failure = error.localizedDescription
                 if self.error != failure { self.error = failure }
+                roundsFailed += 1
                 // Nothing read yet since the app opened: the appliances kept from last time don't show as they
                 // were then (a washer still "Running", a door still "Locked"), but as not responding until SmartThings
                 // answers (their pages say why). Otherwise they stay as they last read, and it's tried again soon.
@@ -851,6 +885,7 @@ final class SmartThings {
         if !waiting {
             let problem = failures > 0 && failures == read ? lastFailure : nil
             if error != problem { error = problem }
+            roundsFailed = problem == nil ? 0 : roundsFailed + 1
         }
         // Only a real change reaches Home (most rounds change nothing).
         if AccessoryStore.shared.fromSmartThings != out { AccessoryStore.shared.fromSmartThings = out }
