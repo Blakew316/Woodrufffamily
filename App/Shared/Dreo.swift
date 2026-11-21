@@ -61,6 +61,49 @@ final class Dreo {
     /// The fans have been read since the app opened (until then Home shows the ones kept from last time).
     @ObservationIgnored private var published = false
 
+    // MARK: Record
+
+    /// What each fan last showed as ("on 75% (speed 3 of 4)"), to note when it changes.
+    @ObservationIgnored private var lastShown: [String: String] = [:]
+    /// Each fan's last few lines of the record, and the burst being gathered for the family's diagnostics log.
+    @ObservationIgnored private var lately: [String: [(at: Date, line: String)]] = [:]
+    @ObservationIgnored private var burst: [String: [String]] = [:]
+    @ObservationIgnored private var burstAt: [String: Date] = [:]
+    @ObservationIgnored private var firstRead: Set<String> = []
+
+    /// Writes a line of the record: what Dreo said of a fan, what went to it, what was shown for it, and how the
+    /// connection is doing (`DreoLog`: on a Mac, ~/Library/Logs/Woodruff Family/dreo.log). So a fan that changes
+    /// without being asked can be looked into afterwards: whether the fan reported it, how, and whether anything
+    /// was sent from here. [notable]: something changed or went out; where the app is in use, those few seconds
+    /// also go as one line to the family's diagnostics log, which every Mac keeps (so what an iPhone saw can be
+    /// read too), at most one for a fan every two minutes. No sign-in, key or serial number is written.
+    private func record(_ sn: String?, _ text: String, notable: Bool = false) {
+        let now = Date()
+        DreoLog.write("\(DreoLog.stamp.string(from: now)) \(sn.flatMap { fans[$0]?.name } ?? "Dreo"): \(text)")
+        guard let sn else { return }
+        let line = "\(DreoLog.time.string(from: now)) \(text)"
+        lately[sn] = Array(((lately[sn] ?? []) + [(now, line)]).suffix(8))
+        if burst[sn] != nil {
+            burst[sn]?.append(line)
+        } else if notable, Fleet.shared.isActive, (burstAt[sn] ?? .distantPast) < now.addingTimeInterval(-120) {
+            // With what led up to it (the report that changed it comes just before).
+            burstAt[sn] = now
+            burst[sn] = (lately[sn] ?? []).filter { $0.at > now.addingTimeInterval(-3) }.map(\.line)
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 6_000_000_000)
+                guard let self, let lines = self.burst[sn] else { return }
+                self.burst[sn] = nil
+                let name = self.fans[sn]?.name ?? "A fan"
+                Diagnostics.shared.noteTiming(String("Dreo, \(name): \(lines.joined(separator: "; "))".prefix(560)))
+            }
+        }
+    }
+
+    /// A state as a line: "poweron=1 windlevel=3".
+    private func pairs(_ d: [String: Any]) -> String {
+        String(d.keys.sorted().map { "\($0)=\(d[$0] ?? "")" }.joined(separator: " ").prefix(400))
+    }
+
     func start() {
         guard connected, loop == nil, !Demo.isOn else { return }
         loop = Task { [weak self] in
@@ -112,6 +155,11 @@ final class Dreo {
         wanted = [:]
         socketOpen = false
         hadSocket = false
+        lastShown = [:]
+        lately = [:]
+        burst = [:]
+        burstAt = [:]
+        firstRead = []
         AccessoryStore.shared.fromDreo = []
     }
 
@@ -246,7 +294,14 @@ final class Dreo {
                 // A change sent while this was being read (or just before, Dreo's cloud still catching up) mustn't
                 // be undone by it: the fan's own report, and the check a few seconds after the change, say how it is.
                 if let sent = sentAt[sn], sent > asked.addingTimeInterval(-5) { continue }
-                apply(sn, mixed.mapValues { ($0 as? [String: Any])?["state"] ?? $0 }, initial: true, held: true)
+                let read = mixed.mapValues { ($0 as? [String: Any])?["state"] ?? $0 }
+                let was = fans[sn].map { "\($0.on) \($0.level) \($0.online)" }
+                apply(sn, read, initial: true, held: true)
+                if firstRead.insert(sn).inserted {
+                    record(sn, "first read: \(pairs(read))")
+                } else if fans[sn].map({ "\($0.on) \($0.level) \($0.online)" }) != was {
+                    record(sn, "read: \(pairs(read))")
+                }
             }
             if token.isEmpty { try await login() }   // a 401 on a state read: sign in again for the socket and next time
             // Not one fan could be read (Dreo's cloud or the network down): said, as SmartThings does, rather than the
@@ -287,6 +342,7 @@ final class Dreo {
             if w.at.timeIntervalSinceNow < -Self.holdAtMost {
                 wanted[sn] = nil
             } else {
+                var kept: [String] = []
                 for (k, want) in w.params {
                     guard let got = s[k] else { continue }
                     if same(got, want) {
@@ -295,9 +351,11 @@ final class Dreo {
                     } else {
                         s[k] = nil
                         if w.said { w.changed = true }
+                        kept.append("\(k)=\(got) (asked for \(want))")
                     }
                 }
                 wanted[sn] = w
+                if !kept.isEmpty { record(sn, "not shown: \(kept.sorted().joined(separator: " "))") }
             }
         }
         if let v = s["connected"], !(v is NSNull) { f.online = bool(v) }
@@ -340,6 +398,11 @@ final class Dreo {
         // Only a real change reaches Home: most of the fans' live reports and each minute's read change nothing.
         if AccessoryStore.shared.fromDreo != list { AccessoryStore.shared.fromDreo = list }
         published = true
+        for f in fans.values {
+            let shown = !f.online ? "offline" : f.on ? "on, speed \(f.level) of \(f.maxSpeed)" : "off"
+            if let was = lastShown[f.sn], was != shown { record(f.sn, "shows \(shown) (was \(was))", notable: true) }
+            lastShown[f.sn] = shown
+        }
     }
 
     // MARK: Live connection
@@ -353,6 +416,7 @@ final class Dreo {
         socket = ws
         ws.resume()
         listen(ws)
+        record(nil, "socket opening")
         // The server's answer to a ping is the first sign that it's open (anything else that gets through counts too).
         ws.sendPing { [weak self] error in
             guard error == nil else { return }
@@ -399,6 +463,7 @@ final class Dreo {
             Task {
                 try? await Task.sleep(nanoseconds: 10_000_000_000)
                 guard once.take() else { return }
+                self.record(nil, "socket ended: a send didn't go through in ten seconds")
                 ws.cancel(with: .abnormalClosure, reason: nil)
                 done.resume(throwing: URLError(.timedOut))
             }
@@ -413,6 +478,7 @@ final class Dreo {
         socketOpen = true
         let again = hadSocket
         hadSocket = true
+        record(nil, again ? "socket open again" : "socket open")
         if again, refreshing == nil, readAt.timeIntervalSinceNow < -20 { Task { await self.refresh(full: false) } }
     }
 
@@ -432,6 +498,7 @@ final class Dreo {
         Task { [weak self] in
             try? await Task.sleep(nanoseconds: 10_000_000_000)
             guard let self, self.socket === ws, self.answersPings, self.heardAt < asked else { return }
+            self.record(nil, "socket ended: no answer to a ping in ten seconds")
             ws.cancel(with: .abnormalClosure, reason: nil)
         }
     }
@@ -456,6 +523,7 @@ final class Dreo {
                         // A fan's own message: the socket works, so the next drop reconnects at once again.
                         if self.socketFailures != 0 { self.socketFailures = 0 }
                         let method = o["method"] as? String
+                        self.record(sn, "heard \(method ?? "?"): \(self.pairs(o["reported"] as? [String: Any] ?? [:]))")
                         if method == "device-offline" {
                             // The fan dropped off its Wi‑Fi (Dreo says so with nothing else in the message).
                             if self.fans[sn]?.online == true {
@@ -480,6 +548,7 @@ final class Dreo {
                     self.keepalive?.cancel(); self.keepalive = nil
                     self.socketFailures += 1
                     let wait = self.pending.isEmpty ? min(60, pow(2, Double(min(self.socketFailures - 1, 6)))) : 1
+                    self.record(nil, "socket dropped (\(self.socketFailures) in a row), opening again in \(Int(wait)) s")
                     try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
                     guard self.connected, self.socket == nil else { return }
                     if self.socketFailures % 3 == 0 || self.token.isEmpty { _ = try? await self.login() }
@@ -528,6 +597,7 @@ final class Dreo {
         default: return
         }
         // Show it straight away; Dreo's report confirms it.
+        record(sn, "asked from here: \(pairs(params))", notable: true)
         apply(sn, params)
         publish()
         error = nil
@@ -592,9 +662,11 @@ final class Dreo {
             guard let mixed = read?["mixed"] as? [String: Any] else {
                 // Dreo couldn't be asked: the fan's own reports show again.
                 self.wanted[sn] = nil
+                self.record(sn, "check: Dreo couldn't be asked")
                 return
             }
             let state = mixed.mapValues { ($0 as? [String: Any])?["state"] ?? $0 }
+            self.record(sn, "check: \(self.pairs(state.filter { ["poweron", "fanon", "windlevel", "connected", "mode", "windtype"].contains($0.key) }))")
             if let w = self.wanted[sn], state["connected"].map({ $0 is NSNull || self.bool($0) }) ?? true,
                w.params.contains(where: { k, want in state[k].map { !self.same($0, want) } ?? false }) {
                 // Dreo's cloud doesn't have the fan as it was asked to be.
@@ -605,6 +677,7 @@ final class Dreo {
                         // one's check then shows the fan as it is. (Not when this check ran late, the app having
                         // been away: the fan may have been changed by hand since.)
                         self.wanted[sn]?.again = true
+                        self.record(sn, "not carried out and nothing said of it: sending once more", notable: true)
                         self.pending.append(Command(sn: sn, params: w.params, at: Date()))
                         self.openSocket()
                         self.flush()
@@ -615,6 +688,7 @@ final class Dreo {
                     // It's asked once more in a few seconds, rather than the old speed shown in between.
                     self.wanted[sn]?.rechecked = true
                     self.wanted[sn]?.at = Date()
+                    self.record(sn, "Dreo's cloud is behind the fan: checking once more")
                     self.confirmSoon(sn)
                     return
                 }
@@ -647,6 +721,7 @@ final class Dreo {
                       let text = String(data: data, encoding: .utf8) else { pending.removeFirst(); continue }
                 do {
                     try await put(text, on: ws)
+                    record(c.sn, "sent \(pairs(c.params))")
                     // A change that waited for the socket counts from now: the fan only just got it.
                     sentAt[c.sn] = Date()
                     var w = wanted[c.sn] ?? Wanted(params: c.params, at: Date())
@@ -662,6 +737,46 @@ final class Dreo {
                     ws.cancel(with: .abnormalClosure, reason: nil)
                     return
                 }
+            }
+        }
+    }
+}
+
+/// The file the Dreo record is kept in: on a Mac next to the updater's logs (~/Library/Logs/Woodruff Family/dreo.log),
+/// elsewhere in the app's caches. Started again once it's past a megabyte.
+private enum DreoLog {
+    static let stamp: DateFormatter = formatter("yyyy-MM-dd HH:mm:ss.SSS")
+    static let time: DateFormatter = formatter("HH:mm:ss.S")
+    private static let queue = DispatchQueue(label: "com.woodruff.family.dreo-log", qos: .utility)
+
+    private static func formatter(_ format: String) -> DateFormatter {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = format
+        return f
+    }
+
+    private static let file: URL? = {
+        #if os(macOS)
+        guard let lib = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first else { return nil }
+        let dir = lib.appendingPathComponent("Logs/Woodruff Family", isDirectory: true)
+        #else
+        guard let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
+        #endif
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("dreo.log")
+    }()
+
+    static func write(_ line: String) {
+        queue.async {
+            guard let file else { return }
+            let data = Data((line + "\n").utf8)
+            if let h = try? FileHandle(forWritingTo: file) {
+                defer { try? h.close() }
+                if let size = try? h.seekToEnd(), size > 1 << 20 { try? h.truncate(atOffset: 0) }
+                try? h.write(contentsOf: data)
+            } else {
+                try? data.write(to: file)
             }
         }
     }
