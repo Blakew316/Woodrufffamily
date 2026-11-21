@@ -241,7 +241,7 @@ struct DeviceDetailView: View {
     var body: some View {
         // Samsung appliances have their own page; a thermostat through SmartThings (the ecobee on the Mac) gets the
         // thermostat's controls here, like the Apple Home one (the appliance page has none for it).
-        if let d = store.device(deviceID), d.source == "smartthings", d.kind != .thermostat {
+        if let d = store.device(deviceID), d.source == "smartthings", d.kind != .thermostat, d.kind != .lock {
             ApplianceView(device: d, inSheet: inSheet)
         } else if let d = store.device(deviceID) {
             ScrollView {
@@ -265,6 +265,10 @@ struct DeviceDetailView: View {
                     .glass(RoundedRectangle(cornerRadius: 28, style: .continuous), interactive: false)
 
                     if d.source == "dreo", let e = Dreo.shared.error {
+                        Text(e).font(.footnote).foregroundStyle(Palette.attention).multilineTextAlignment(.center)
+                    }
+                    // A SmartThings lock's page is this one: why a change to it didn't go through.
+                    if d.source == "smartthings", d.kind == .lock, let e = SmartThings.shared.commandError[d.id] {
                         Text(e).font(.footnote).foregroundStyle(Palette.attention).multilineTextAlignment(.center)
                     }
 

@@ -351,7 +351,9 @@ final class SmartThings {
                 }
             }
         }
-        let known = devices
+        // A phone SmartThings follows for presence isn't one of the house's devices: not read, not listed.
+        let known = devices.filter { !Self.isPhone($0) }
+        if full { for phone in devices where Self.isPhone(phone) { record(phone, nil) } }
         var out: [HomeDevice] = []
         var readAt: [String: Date] = [:]
         var failures = 0
@@ -369,6 +371,7 @@ final class SmartThings {
             let caps = allCaps(dev)
             if capabilities[key] != caps { capabilities[key] = caps }
             readAt[key] = r.at
+            if full { record(dev, r) }
             let online = r.online
             guard let status = r.status else {
                 // Couldn't read it this time: keep what it last said (never a false "done" or "Idle"),
@@ -412,6 +415,8 @@ final class SmartThings {
         /// When the reads began (a command's re-read after this keeps its newer word).
         var at: Date
         var online: Bool?
+        /// SmartThings' whole answer about its health (its state, and since when), for the device log.
+        var health: [String: Any]?
         var status: [String: Any]?
         /// Why the status couldn't be read.
         var failure: String?
@@ -420,12 +425,14 @@ final class SmartThings {
     /// Reads one appliance's health and status at the same time.
     private func reading(_ id: String) async -> Reading {
         let at = Date()
-        async let reachable = health(id)
+        async let asked = healthAnswer(id)
         do {
             let status = try await call("GET", "/devices/\(id)/status")
-            return Reading(at: at, online: await reachable, status: status, failure: nil)
+            let health = await asked
+            return Reading(at: at, online: Self.online(health), health: health, status: status, failure: nil)
         } catch {
-            return Reading(at: at, online: await reachable, status: nil, failure: error.localizedDescription)
+            let health = await asked
+            return Reading(at: at, online: Self.online(health), health: health, status: nil, failure: error.localizedDescription)
         }
     }
 
@@ -457,12 +464,78 @@ final class SmartThings {
 
     /// Whether SmartThings can reach the appliance right now (nil when it can't say).
     private func health(_ id: String) async -> Bool? {
-        guard let h = try? await call("GET", "/devices/\(id)/health"), let s = h["state"] as? String else { return nil }
-        switch s.uppercased() {
+        Self.online(await healthAnswer(id))
+    }
+
+    /// SmartThings' answer about a device's health: its state and when that last changed.
+    private func healthAnswer(_ id: String) async -> [String: Any]? {
+        try? await call("GET", "/devices/\(id)/health")
+    }
+
+    private static func online(_ health: [String: Any]?) -> Bool? {
+        switch (health?["state"] as? String)?.uppercased() {
         case "ONLINE": return true
         case "OFFLINE": return false
         default: return nil
         }
+    }
+
+    /// A phone or watch SmartThings follows to know who's home ("iPhone"): not one of the house's devices.
+    private static func isPhone(_ dev: [String: Any]) -> Bool {
+        let type = (dev["type"] as? String ?? "").uppercased()
+        if type == "MOBILE" || type == "WATCH" { return true }
+        let comps = dev["components"] as? [[String: Any]] ?? []
+        let caps = Set(comps.flatMap { ($0["capabilities"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String } })
+        return caps.contains("presenceSensor") && caps.isSubset(of: ["presenceSensor", "occupancySensor", "healthCheck", "refresh"])
+    }
+
+    /// A device as SmartThings itself describes it, for the device log (`DeviceLog`): what kind of thing it says it
+    /// is, every capability of every part, whether SmartThings can reach it and since when, when it last reported
+    /// anything, and what Woodruff shows for it.
+    private func record(_ dev: [String: Any], _ r: Reading?) {
+        guard let id = dev["deviceId"] as? String else { return }
+        let name = (dev["label"] as? String) ?? (dev["name"] as? String) ?? "?"
+        var says: [String] = []
+        for k in ["type", "deviceTypeName", "name", "manufacturerName"] {
+            if let v = dev[k] as? String, !v.isEmpty { says.append("\(k)=\(v)") }
+        }
+        let ocf = dev["ocf"] as? [String: Any]
+        if let t = ocf?["ocfDeviceType"] as? String { says.append("ocf=\(t)") }
+        if let m = ocf?["modelNumber"] as? String { says.append("model=\(m.prefix(40))") }
+        let parts = (dev["components"] as? [[String: Any]] ?? []).map { comp -> String in
+            let caps = (comp["capabilities"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+            return "\(comp["id"] as? String ?? "?")[\(caps.joined(separator: ","))]"
+        }.joined(separator: " ")
+        guard let r else {
+            DeviceLog.note("SmartThings", id, steady: "\(name) | \(says.joined(separator: " ")) | \(parts) | not listed: a phone SmartThings follows")
+            return
+        }
+        let state = r.health?["state"] as? String ?? "not answered"
+        var shown = "status not read (\(r.failure ?? "?"))"
+        var words = ""
+        if let st = r.status, let d = make(dev, st, online: r.online) {
+            shown = "shows as \(d.kind.rawValue)" + (d.reachable ? "" : ", not reachable")
+            words = " | says \"\(d.status)\""
+        }
+        let since = r.health?["lastUpdatedDate"] as? String ?? "?"
+        let last = r.status.flatMap { Self.newest($0) } ?? "?"
+        DeviceLog.note("SmartThings", id, steady: "\(name) | \(says.joined(separator: " ")) | \(parts) | health \(state) | \(shown)",
+                       now: "health since \(since) | last value \(last)\(words)")
+    }
+
+    /// The latest time any value in a status was reported.
+    private static func newest(_ status: Any) -> String? {
+        var best: String?
+        func walk(_ v: Any) {
+            if let d = v as? [String: Any] {
+                if let t = d["timestamp"] as? String, t > (best ?? "") { best = t }
+                for x in d.values { walk(x) }
+            } else if let a = v as? [Any] {
+                for x in a { walk(x) }
+            }
+        }
+        walk(status)
+        return best
     }
 
     /// An appliance that has dropped off: nothing it last said about a cycle still holds.
@@ -498,7 +571,7 @@ final class SmartThings {
     @discardableResult
     func reread(_ id: String, expect: Expect = .nothing, last: Bool = true) async -> Bool {
         let key = "st:" + id
-        guard let dev = devices.first(where: { ($0["deviceId"] as? String) == id }) else { return false }
+        guard let dev = devices.first(where: { ($0["deviceId"] as? String) == id }), !Self.isPhone(dev) else { return false }
         // Its health asked alongside its status (the tile waited for one, then the other).
         async let reachable = health(id)
         guard let status = try? await call("GET", "/devices/\(id)/status") else { return false }
@@ -739,6 +812,16 @@ final class SmartThings {
             d.action = operating?.lowercased()
             d.humidity = (value(st, "relativeHumidityMeasurement", "humidity") as? NSNumber)?.intValue
             d.status = thermostatStatus(d)
+        } else if c.contains("lock") {
+            // A door lock (a Yale or Schlage added to SmartThings), in Apple Home's words for one.
+            d.kind = .lock
+            switch (value(st, "lock", "lock") as? String)?.lowercased() {
+            case "locked": d.locked = true; d.status = "Locked"
+            case "unlocked", "unlocked with timeout": d.locked = false; d.status = "Unlocked"
+            case "not fully locked": d.status = "Jammed"; d.alert = true
+            default: d.status = "Unknown"
+            }
+            if (value(st, "contactSensor", "contact") as? String) == "open" { d.status += " · Door Open" }
         } else if c.contains("airPurifierFanMode") {
             d.kind = .fan
             d.status = d.isOn == true ? ((value(st, "airPurifierFanMode", "airPurifierFanMode") as? String).map { Self.jobWords($0) } ?? "On") : "Off"
@@ -894,6 +977,10 @@ final class SmartThings {
         case .heatTo(let t): setpoint(d, heating: true, t)
         case .coolTo(let t): setpoint(d, heating: false, t)
         case .target(let t): setpoint(d, heating: d.thermostatMode != "cool", t)
+        case .lock(let lock) where has(d.id, "lock"):
+            // It shows as locked or unlocked only once the lock says so (a bolt takes a few seconds, and may jam).
+            if d.reachable { updateLocal(d.id) { $0.status = lock ? "Locking…" : "Unlocking…" } }
+            command(d, "lock", lock ? "lock" : "unlock", sets: "lock", to: lock ? "locked" : "unlocked")
         case .lock, .position, .door, .speed, .swing:
             // Nothing from SmartThings offers these here; say so rather than doing nothing.
             commandError[d.id] = "\(d.name) can’t be changed that way from Woodruff yet. Use the SmartThings app."

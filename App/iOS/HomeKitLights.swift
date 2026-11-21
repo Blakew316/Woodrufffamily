@@ -209,6 +209,91 @@ final class HomeKitLights: NSObject, HMHomeManagerDelegate, HMHomeDelegate, HMAc
         }
         // With the values just asked for (shown once, rather than first without them and again as they arrive).
         publishSoon()
+        recordSoon()
+    }
+
+    private var recording: Task<Void, Never>?
+
+    /// A few seconds after Apple Home is looked through (its values have been read by then), every accessory goes to
+    /// the device log (`DeviceLog`) as Apple Home itself describes it: each service and each characteristic, with its
+    /// value, its range and whether it can be set, and what Woodruff shows for it (or that it shows nothing). So an
+    /// accessory whose page doesn't offer what it can do, or that has no page at all, can be seen for what it is.
+    private func recordSoon() {
+        recording?.cancel()
+        recording = Task {
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            guard !Task.isCancelled, let manager, homesRead else { return }
+            var lines: [String] = [], shapes: [String] = []
+            for home in manager.homes {
+                for a in home.accessories.sorted(by: { $0.name < $1.name }) {
+                    let described = describe(a)
+                    lines.append(described.line)
+                    shapes.append(described.shape)
+                }
+            }
+            DeviceLog.inventory("Apple Home", lines, shapes: shapes)
+        }
+    }
+
+    /// One accessory in Apple Home's own terms. Services and characteristics go by Apple's short codes ("4A" is a
+    /// thermostat, "11" its current temperature): `code=value[lowest-highest/step](allowed values)w`, w for one that
+    /// can be set. [shape] is the same without the values.
+    private func describe(_ a: HMAccessory) -> (line: String, shape: String) {
+        func code(_ uuid: String) -> String {
+            let u = uuid.uppercased()
+            guard u.hasSuffix("-0000-1000-8000-0026BB765291") else { return String(u.prefix(8)) }
+            let short = String(u.prefix(8).drop(while: { $0 == "0" }))
+            return short.isEmpty ? "0" : short
+        }
+        func text(_ v: Any?) -> String {
+            guard let v else { return "?" }
+            if let n = v as? NSNumber {
+                let d = n.doubleValue
+                return d == d.rounded() ? String(Int(d)) : String(format: "%.2f", d)
+            }
+            if let s = v as? String { return "\"\(s.prefix(24))\"" }
+            return "…"
+        }
+        let shown: String
+        if bulb(a) != nil {
+            shown = a.manufacturer?.localizedCaseInsensitiveContains("govee") == true ? "a Govee light, left to Govee" : "shown as a light"
+        } else if let d = device(a) {
+            shown = "shown as \(d.kind.rawValue)"
+        } else {
+            shown = "not shown"
+        }
+        var head = [a.name, a.room?.name ?? "no room", [a.manufacturer, a.model].compactMap { $0 }.joined(separator: " "),
+                    a.category.localizedDescription, a.isReachable ? "reachable" : "not reachable"]
+        if a.isBridged { head.append("bridged") }
+        head.append(shown)
+        var services: [String] = [], serviceShapes: [String] = []
+        for s in a.services where s.serviceType != HMServiceTypeAccessoryInformation {
+            var parts: [String] = [], partShapes: [String] = []
+            var own = 0
+            for c in s.characteristics {
+                // The maker's own characteristics are only counted, and the name says nothing new.
+                guard c.characteristicType.uppercased().hasSuffix("-0000-1000-8000-0026BB765291") else { own += 1; continue }
+                guard c.characteristicType != HMCharacteristicTypeName else { continue }
+                var shape = code(c.characteristicType)
+                var range = ""
+                if let m = c.metadata {
+                    if let low = m.minimumValue, let high = m.maximumValue {
+                        range += "[\(text(low))-\(text(high))\(m.stepValue.map { "/" + text($0) } ?? "")]"
+                    }
+                    if let valid = m.validValues, !valid.isEmpty { range += "(\(valid.map { text($0) }.joined(separator: ",")))" }
+                }
+                if c.properties.contains(HMCharacteristicPropertyWritable) { range += "w" }
+                shape += range
+                partShapes.append(shape)
+                parts.append("\(code(c.characteristicType))=\(text(c.value))\(range)")
+            }
+            let lead = code(s.serviceType) + (s.isPrimaryService ? "*" : "")
+            let tail = own > 0 ? " +\(own) own" : ""
+            services.append("\(lead){\(parts.joined(separator: " "))\(tail)}")
+            serviceShapes.append("\(lead){\(partShapes.joined(separator: " "))\(tail)}")
+        }
+        let front = head.joined(separator: " | ")
+        return (front + " | " + services.joined(separator: " "), front + " | " + serviceShapes.joined(separator: " "))
     }
 
     private func read(_ s: HMService) {

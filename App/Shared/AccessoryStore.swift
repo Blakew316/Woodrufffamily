@@ -99,9 +99,16 @@ final class AccessoryStore {
     }
 
     private func make(_ names: [String: String]) {
-        // An ecobee linked to both Apple Home and SmartThings shows once (the Apple Home one).
-        let homeThermostats = Set(fromHome.filter { $0.kind == .thermostat }.map { $0.name.lowercased() })
-        let st = fromSmartThings.filter { !($0.kind == .thermostat && homeThermostats.contains($0.name.lowercased())) }
+        // An ecobee linked to both Apple Home and SmartThings shows once (the Apple Home one): the one of the same
+        // name, or, with one thermostat in each, that one (the two apps rarely give it the same name: "Woodruff Home"
+        // in one, "My Ecobee Thermostat" in the other).
+        // Only while Apple Home's is responding: when it isn't (away from home with no home hub), the SmartThings one
+        // still works, and hiding it left no thermostat to use.
+        let responding = fromHome.filter { $0.kind == .thermostat && $0.reachable }
+        let homeThermostats = Set(responding.map { $0.name.lowercased() })
+        let oneEach = responding.count == 1 && fromHome.filter { $0.kind == .thermostat }.count == 1
+            && fromSmartThings.filter { $0.kind == .thermostat }.count == 1
+        let st = fromSmartThings.filter { !($0.kind == .thermostat && (oneEach || homeThermostats.contains($0.name.lowercased()))) }
         let list = (fromHome + st + fromDreo).map { d -> HomeDevice in
             var d = d
             if let n = names[d.id], !n.isEmpty { d.name = n }

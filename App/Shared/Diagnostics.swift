@@ -44,6 +44,11 @@ final class Diagnostics: NSObject {
         }
         // A film the app was ended in the middle of last time (the Apple TV reports that nowhere else).
         PlayCrumb.reportLast()
+        #if os(iOS)
+        // What this iPhone's Apple Home lists, as Apple Home describes it (`DeviceLog`): the Macs can't see an
+        // iPhone's own, so it travels to their log with the rest.
+        DeviceLog.relay = { source, lines in Diagnostics.shared.noteDevices(source, lines) }
+        #endif
         #if !os(tvOS)
         MXMetricManager.shared.add(self)
         // What was delivered while the app wasn't running: fetched and read off the main thread.
@@ -111,6 +116,27 @@ final class Diagnostics: NSObject {
         // (Not from a picture run's sample data: its lines went into the family's log under a made-up device.)
         guard !Demo.isOn else { return }
         add([Report(at: Date().timeIntervalSince1970, kind: "Playback", build: AppBuild.label, detail: detail)])
+    }
+
+    /// A source's devices as it describes them (`DeviceLog`), in pieces of a line each (at most ten).
+    func noteDevices(_ source: String, _ lines: [String]) {
+        guard !Demo.isOn else { return }
+        var pieces: [String] = []
+        var piece = ""
+        for line in lines {
+            if !piece.isEmpty, piece.count + line.count > 800 {
+                pieces.append(piece)
+                piece = ""
+            }
+            if !piece.isEmpty { piece += " ;; " }
+            piece += String(line.prefix(800))
+        }
+        if !piece.isEmpty { pieces.append(piece) }
+        let now = Date().timeIntervalSince1970
+        let count = min(pieces.count, 10)
+        add(pieces.prefix(count).enumerated().map { i, text in
+            Report(at: now + Double(i) / 100, kind: "Timing", build: AppBuild.label, detail: "Devices, \(source) \(i + 1)/\(count): \(text)")
+        })
     }
 
     /// A timing worth reading from the Macs (the first camera each launch, step by step).
