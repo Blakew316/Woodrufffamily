@@ -442,6 +442,30 @@ struct SetLightBrightnessIntent: AppIntent {
     return h.speaker(e.id) ?? h.speakers.first { spokenKey($0.name) == spokenKey(e.name) }
 }
 
+/// Asks the room how it is; when nothing answers at the address known for it, the family's speakers are looked for
+/// again (for a few seconds) and it's asked where it is now. The router gives a speaker a new address now and then:
+/// Play or Pause and What's Playing asked the old one and said it wasn't answering, until Woodruff was next opened.
+/// nil when it doesn't answer anywhere.
+@MainActor private func answering(_ r0: SonosRoom) async -> SonosPoll? {
+    let p = await Sonos.poll(r0, leader: true)
+    if p.answered || p.transportAnswered { return p }
+    // Away from home nothing on the network is the family's.
+    guard !Fleet.shared.probablyAway else { return nil }
+    func moved() -> SonosRoom? {
+        guard let now = SmartHome.shared.speaker(r0.id), now.host != r0.host || now.coordinatorHost != r0.coordinatorHost else { return nil }
+        return now
+    }
+    Task { await SmartHome.shared.lookForSpeakers() }
+    var waited = 0.0
+    while waited < 6, moved() == nil {
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        waited += 0.3
+    }
+    guard let now = moved() else { return nil }
+    let again = await Sonos.poll(now, leader: true)
+    return again.answered || again.transportAnswered ? again : nil
+}
+
 struct SonosPlayPauseIntent: AppIntent {
     static let title: LocalizedStringResource = "Play or Pause Sonos"
     static let description = IntentDescription("Plays or pauses a Sonos room (the last one used if none is named).")
@@ -449,8 +473,7 @@ struct SonosPlayPauseIntent: AppIntent {
 
     @MainActor func perform() async throws -> some IntentResult & ProvidesDialog {
         guard let r0 = await findSpeaker(speaker) else { return .result(dialog: "I can’t find a Sonos speaker.") }
-        let p = await Sonos.poll(r0, leader: true)
-        guard p.answered || p.transportAnswered else { return .result(dialog: "\(r0.name) isn’t answering.") }
+        guard let p = await answering(r0) else { return .result(dialog: "\(r0.name) isn’t answering.") }
         var r = p.room
         r.unreachableSince = nil   // it just answered
         let playing = r.isPlaying
@@ -496,8 +519,7 @@ struct SonosWhatsPlayingIntent: AppIntent {
 
     @MainActor func perform() async throws -> some IntentResult & ProvidesDialog {
         guard let r0 = await findSpeaker(speaker) else { return .result(dialog: "I can’t find a Sonos speaker.") }
-        let p = await Sonos.poll(r0, leader: true)
-        guard p.answered || p.transportAnswered else { return .result(dialog: "\(r0.name) isn’t answering.") }
+        guard let p = await answering(r0) else { return .result(dialog: "\(r0.name) isn’t answering.") }
         var r = p.room
         r.unreachableSince = nil   // it just answered
         if r.isTV { return .result(dialog: "\(r.name) is playing the TV’s sound\(r.isPlaying ? "" : ", paused").") }

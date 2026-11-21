@@ -400,7 +400,9 @@ struct AllDevicesView: View {
             return Facts(name: tv.name, state: state, on: tv.online, reachable: true,
                          look: .tv(playing: p?.isPlaying == true), tint: .blue)
         case .speaker(let s):
-            let state = s.isOffline ? "Offline" : s.isPlaying ? (s.title ?? "Playing") : "Paused"
+            // A tap that didn't work says so here for a moment, as the speaker's tile on Home does (it was said
+            // nowhere on this tab: the tile lit up and went back).
+            let state = home.speakerErrors[s.id] ?? (s.isOffline ? "Offline" : s.isPlaying ? (s.title ?? "Playing") : "Paused")
             return Facts(name: s.name, state: state, on: s.isPlaying, reachable: !s.isOffline, look: .speaker(bar: Self.isSoundbar(s)), tint: .teal)
         case .light(let l):
             let state = l.isOffline ? "Offline" : l.isLit ? (l.inScene ? "Scene · \(l.brightness)%" : "\(l.brightness)%") : "Off"
@@ -469,6 +471,8 @@ struct AllDevicesView: View {
         case .speaker(let s):
             guard !s.isOffline else { open(item); return }
             let playing = s.isPlaying
+            // Nothing loaded that Play could start (an empty queue): its controls, not a Play the speaker turns down.
+            guard playing || s.canPlay else { open(item); return }
             Task {
                 await home.sonos(s, expect: playing ? "PAUSED_PLAYBACK" : "PLAYING") { r in
                     if playing { try await Sonos.pause(r) } else { try await Sonos.play(r) }

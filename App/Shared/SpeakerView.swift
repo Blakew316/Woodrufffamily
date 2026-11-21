@@ -39,16 +39,19 @@ struct SpeakerDetailView: View {
                     ToolbarItem(placement: .cancellationAction) { Button(role: .close) { dismiss() } }
                 }
             }
-            // Asked again when the speaker comes back after being offline.
-            .task(id: "\(r.id)|\(r.isOffline)") {
+            // Asked again when the speaker comes back after being offline, and when it's found at another address
+            // (asked at the one it had left, nothing was read).
+            .task(id: "\(r.id)|\(r.isOffline)|\(r.host)") {
                 guard !r.isOffline else { return }
                 sound = await Sonos.sound(r)
                 withAnimation(.smooth) { loaded = true }
             }
             .onAppear { volume = Double(r.volume) }
             .onChange(of: r.volume) { _, v in if !dragging { volume = Double(v) } }
+            // Pulled down: the room is looked for again (it may be at another address) and asked how it is, shown
+            // Offline or not. (A room shown Offline wasn't asked at all: pulling down did nothing.)
             .refreshable {
-                await home.refreshSpeakers()
+                await home.lookForSpeakers()
                 if let now = home.speaker(r.id), !now.isOffline { sound = await Sonos.sound(now) }
             }
         } else {
@@ -292,28 +295,34 @@ struct SurroundCard: View {
                 #endif
                 if p.id != room.parts.last?.id { Divider() }
             }
-            if room.parts.contains(where: { $0.role == .leftRear || $0.role == .rightRear }) {
+            // Only what the speaker said (as Sound, below, does). Before it had answered, when a read failed and
+            // while it's Offline, these showed "on" and a level of 0 that nobody had read.
+            if room.parts.contains(where: { $0.role == .leftRear || $0.role == .rightRear }), let surrounds = sound.surroundOn {
                 Divider()
-                Toggle("Surrounds", isOn: Binding(get: { sound.surroundOn ?? true }, set: { on in
+                Toggle("Surrounds", isOn: Binding(get: { surrounds }, set: { on in
                     sound.surroundOn = on
                     apply { try await Sonos.setEQ($0, "SurroundEnable", on ? 1 : 0) }
                 }))
-                if sound.surroundOn ?? true {
-                    LevelRow(title: "TV Surround Level", range: -15...15, value: sound.surroundLevel) { v in
-                        sound.surroundLevel = v; apply { try await Sonos.setEQ($0, "SurroundLevel", v) }
+                if surrounds {
+                    if sound.surroundLevel != nil {
+                        LevelRow(title: "TV Surround Level", range: -15...15, value: sound.surroundLevel) { v in
+                            sound.surroundLevel = v; apply { try await Sonos.setEQ($0, "SurroundLevel", v) }
+                        }
                     }
-                    LevelRow(title: "Music Surround Level", range: -15...15, value: sound.musicSurroundLevel) { v in
-                        sound.musicSurroundLevel = v; apply { try await Sonos.setEQ($0, "MusicSurroundLevel", v) }
+                    if sound.musicSurroundLevel != nil {
+                        LevelRow(title: "Music Surround Level", range: -15...15, value: sound.musicSurroundLevel) { v in
+                            sound.musicSurroundLevel = v; apply { try await Sonos.setEQ($0, "MusicSurroundLevel", v) }
+                        }
                     }
                 }
             }
-            if room.parts.contains(where: { $0.role == .sub }) {
+            if room.parts.contains(where: { $0.role == .sub }), let sub = sound.subOn {
                 Divider()
-                Toggle("Sub", isOn: Binding(get: { sound.subOn ?? true }, set: { on in
+                Toggle("Sub", isOn: Binding(get: { sub }, set: { on in
                     sound.subOn = on
                     apply { try await Sonos.setEQ($0, "SubEnable", on ? 1 : 0) }
                 }))
-                if sound.subOn ?? true {
+                if sub, sound.subLevel != nil {
                     LevelRow(title: "Sub Level", range: -15...15, value: sound.subLevel) { v in
                         sound.subLevel = v; apply { try await Sonos.setEQ($0, "SubGain", v) }
                     }

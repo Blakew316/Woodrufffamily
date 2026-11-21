@@ -419,6 +419,32 @@ struct LightSheet: View {
         return abs(lk - (l.isHome ? k : l.clampKelvin(k))) < 80
     }
 
+    /// Whether the colour a light shows ([shown]) is this one: the same hue and depth, however bright each is (both
+    /// scaled until their strongest of red, green and blue is 255, then each of the three within 8). Apple Home keeps
+    /// a colour as a hue and how deep it is, not how bright: one read back from it comes at full brightness and
+    /// rounded, never the exact red, green and blue that were sent, so compared exactly the colour chosen for an
+    /// Apple Home light was never ringed.
+    static func isColor(_ shown: LightColor?, _ c: LightColor) -> Bool {
+        guard let shown else { return false }
+        func full(_ c: LightColor) -> [Double] {
+            let top = Double(max(c.r, c.g, c.b))
+            guard top > 0 else { return [0, 0, 0] }
+            return [Double(c.r), Double(c.g), Double(c.b)].map { $0 * 255 / top }
+        }
+        return zip(full(shown), full(c)).allSatisfy { abs($0 - $1) <= 8 }
+    }
+
+    /// An Apple Home light is read again as its controls or its page open (on the Mac, through the helper), as other
+    /// Apple Home devices are when theirs do: a change Apple Home didn't pass on stays wrong until it's asked.
+    @MainActor static func reread(_ l: GoveeLight) {
+        guard l.isHome else { return }
+        #if os(iOS) || os(tvOS)
+        HomeKitLights.shared.refresh(device: l.id)
+        #else
+        HomeBridgeClient.shared.refresh(device: l.id)
+        #endif
+    }
+
     /// Why an unreachable light might be, in a line. (On the main actor: the Mac asks whether Apple Home can be
     /// reached at all.)
     @MainActor static func offlineHint(_ l: GoveeLight) -> String {
@@ -477,7 +503,7 @@ struct LightSheet: View {
                         .buttonStyle(.glass)
                     VStack(alignment: .leading, spacing: 10) {
                         Text("Colour").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
-                        swatches(Self.colors.enumerated().map { i, c in (c.color, !light.inScene && light.color == c, Self.colorNames[i], { home.setColor(light, c) }) })
+                        swatches(Self.colors.enumerated().map { i, c in (c.color, !light.inScene && Self.isColor(light.color, c), Self.colorNames[i], { home.setColor(light, c) }) })
                         Text("White").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary).padding(.top, 4)
                         swatches(Self.whites.map { k in (LightColor.kelvin(k), !light.inScene && Self.isWhite(light, k), Self.whiteName(k), { home.setWhite(light, kelvin: k) }) })
                     }
@@ -501,6 +527,7 @@ struct LightSheet: View {
             .frame(minWidth: 340, idealWidth: 380)
             .onAppear { level = Double(light.brightness); name = light.name }
             .onChange(of: light.brightness) { _, v in if !dragging { level = Double(v) } }
+            .task(id: light.id) { Self.reread(light) }
             .presentationDetents([.large])
             // iPhone and iPad: the sheet's own background (not a material of the app's choosing over it).
             #if !os(iOS)
@@ -615,7 +642,10 @@ struct SpeakersListView: View {
         .familyFormStyle()
         .navigationTitle("Speakers")
         .inlineTitle()
-        .refreshable { await home.findSonos(); await home.refreshSpeakers() }
+        // Pulled down: the rooms are looked for again across the home network, and every one asked how it is, the
+        // ones shown Offline too (those weren't asked). With none of them answering, the speakers found are taken as
+        // the family's: a whole new Sonos system.
+        .refreshable { await home.lookForSpeakers(anew: true) }
     }
 
     private func status(_ r: SonosRoom) -> String {
@@ -805,7 +835,7 @@ struct LightDetailView: View {
                                     }
                                 Image(systemName: "sun.max.fill").foregroundStyle(.secondary)
                             }
-                            swatches(LightSheet.colors.enumerated().map { i, c in (c.color, !l.inScene && l.color == c, LightSheet.colorNames[i], { home.setColor(l, c) }) })
+                            swatches(LightSheet.colors.enumerated().map { i, c in (c.color, !l.inScene && LightSheet.isColor(l.color, c), LightSheet.colorNames[i], { home.setColor(l, c) }) })
                             swatches(LightSheet.whites.map { k in (LightColor.kelvin(k), !l.inScene && LightSheet.isWhite(l, k), LightSheet.whiteName(k), { home.setWhite(l, kelvin: k) }) })
                             if l.inScene && l.isLit { SceneColorPicker(light: l) }
                         }
@@ -842,6 +872,7 @@ struct LightDetailView: View {
             .inlineTitle()
             .onAppear { level = Double(l.brightness) }
             .onChange(of: l.brightness) { _, v in if !dragging { level = Double(v) } }
+            .task(id: l.id) { LightSheet.reread(l) }
         } else {
             ContentUnavailableView("Light Not Found", systemImage: "lightbulb")
         }
