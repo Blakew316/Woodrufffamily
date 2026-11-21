@@ -15,7 +15,16 @@ final class Dreo {
     private static let himei = "463299817f794e52a228868167df3f34"
     private static let ua = "dreo/2.8.1 (iPhone; iOS 18.0.0; Scale/3.00)"
     private static let fanPrefixes = ["DR-HTF", "DR-HAF", "DR-HPF", "DR-HCF", "DR-HAP"]
-    private static let fallbackMaxSpeed = ["DR-HPF004S": 9, "DR-HPF007S": 9, "DR-HPF008S": 9, "DR-HTF024S": 9]
+    /// How many speeds a model has, for when Dreo's list doesn't say (for the pedestal and floor circulators it
+    /// only names a template): from homebridge-dreo and, the later ones, the Home Assistant Dreo integration, which
+    /// keep these by model. A model in neither is taken to have 4. (A 9-speed DR-HPF022S taken for a 4-speed one
+    /// went no higher than its speed 4 at "100%", and showed 100% for every speed above that.)
+    private static let fallbackMaxSpeed = [
+        "DR-HPF004S": 9, "DR-HPF007S": 9, "DR-HPF008S": 9, "DR-HTF024S": 9,
+        "DR-HPF005S": 10, "DR-HPF015S": 12, "DR-HPF017S": 12, "DR-HPF020S": 9, "DR-HPF022S": 9, "DR-HPF025S": 9,
+        "DR-HAF008S": 9, "DR-HTF011S": 9, "DR-HTF018S": 9, "DR-HTF021S": 12, "DR-HTF021AS": 12, "DR-HTF518S": 9,
+        "DR-HCF001S": 12, "DR-HCF002S": 12, "DR-HCF007S": 12, "DR-HCF008S": 12, "DR-HCF010S": 12, "DR-HCF521S": 12,
+    ]
 
     private(set) var error: String?
     private(set) var busy = false
@@ -35,6 +44,25 @@ final class Dreo {
         var swing = false
         /// Dreo's cloud can reach it (state "connected"); off the Wi‑Fi or unplugged, it can't.
         var online = true
+        /// The key its mode is under ("mode"; "windtype" on the tower fans without it) and the mode it's in:
+        /// 1 is Normal; see `autoMode`.
+        var modeKey: String?
+        var mode: Int?
+    }
+
+    /// The number a model gives its Auto mode, where it has one known for sure. In Auto the fan picks its own speed
+    /// from the room's temperature, and goes back to that speed moments after one is set by hand: a room sitting at
+    /// the line between two speeds has it speeding up and slowing down again every few minutes.
+    /// (Ceiling fans' 4 is reverse and purifiers' modes are words; two pedestal models are listed either way round
+    /// by those who've worked Dreo's numbers out, so they're left alone.)
+    private static func autoMode(_ model: String) -> Int? {
+        if model.hasPrefix("DR-HCF") || model.hasPrefix("DR-HAP") || model == "DR-HPF017S" || model == "DR-HPF025S" { return nil }
+        return 4
+    }
+
+    private func inAuto(_ f: Fan) -> Bool {
+        guard let mode = f.mode else { return false }
+        return mode == Self.autoMode(f.model)
     }
 
     /// The keys that swing a fan, in the order they're preferred when a fan reports more than one: tower fans
@@ -74,10 +102,10 @@ final class Dreo {
     /// Writes a line of the record: what Dreo said of a fan, what went to it, what was shown for it, and how the
     /// connection is doing (`DreoLog`: on a Mac, ~/Library/Logs/Woodruff Family/dreo.log). So a fan that changes
     /// without being asked can be looked into afterwards: whether the fan reported it, how, and whether anything
-    /// was sent from here. [notable]: something changed or went out; where the app is in use, those few seconds
-    /// also go as one line to the family's diagnostics log, which every Mac keeps (so what an iPhone saw can be
-    /// read too), at most one for a fan every two minutes. No sign-in, key or serial number is written.
-    private func record(_ sn: String?, _ text: String, notable: Bool = false) {
+    /// was sent from here. [asked]: a change went from this device; those few seconds also go as one line to the
+    /// family's diagnostics log, which every Mac keeps, so which device sent a change (an iPhone too) can be read
+    /// there. No sign-in, key, serial number or address is written.
+    private func record(_ sn: String?, _ text: String, asked: Bool = false) {
         let now = Date()
         DreoLog.write("\(DreoLog.stamp.string(from: now)) \(sn.flatMap { fans[$0]?.name } ?? "Dreo"): \(text)")
         guard let sn else { return }
@@ -85,7 +113,7 @@ final class Dreo {
         lately[sn] = Array(((lately[sn] ?? []) + [(now, line)]).suffix(8))
         if burst[sn] != nil {
             burst[sn]?.append(line)
-        } else if notable, Fleet.shared.isActive, (burstAt[sn] ?? .distantPast) < now.addingTimeInterval(-120) {
+        } else if asked, (burstAt[sn] ?? .distantPast) < now.addingTimeInterval(-20) {
             // With what led up to it (the report that changed it comes just before).
             burstAt[sn] = now
             burst[sn] = (lately[sn] ?? []).filter { $0.at > now.addingTimeInterval(-3) }.map(\.line)
@@ -99,9 +127,10 @@ final class Dreo {
         }
     }
 
-    /// A state as a line: "poweron=1 windlevel=3".
-    private func pairs(_ d: [String: Any]) -> String {
-        String(d.keys.sorted().map { "\($0)=\(d[$0] ?? "")" }.joined(separator: " ").prefix(400))
+    /// A state as a line: "poweron=1 windlevel=3" (without what names the fan's hardware or its network).
+    private func pairs(_ d: [String: Any], upTo: Int = 400) -> String {
+        let keys = d.keys.sorted().filter { k in !["mac", "ssid", "token", "hardware", "firmware", "ota"].contains { k.lowercased().contains($0) } }
+        return String(keys.map { "\($0)=\(d[$0] ?? "")" }.joined(separator: " ").prefix(upTo))
     }
 
     func start() {
@@ -268,6 +297,10 @@ final class Dreo {
                     let speedConf = ((d["controlsConf"] as? [String: Any])?["control"] as? [[String: Any]])?.first { ($0["type"] as? String) == "Speed" }
                     let maxText = ((speedConf?["items"] as? [[String: Any]])?.dropFirst().first?["text"]).map { "\($0)" }
                     let max = maxText.flatMap(Int.init) ?? Self.fallbackMaxSpeed[model] ?? 4
+                    if fans[sn] == nil {
+                        let from = maxText.flatMap(Int.init) != nil ? "as Dreo lists it" : Self.fallbackMaxSpeed[model] != nil ? "not in Dreo's list: this model's" : "not in Dreo's list: assumed"
+                        DreoLog.write("\(DreoLog.stamp.string(from: Date())) \(d["deviceName"] as? String ?? "A fan"): model \(model), \(max) speeds (\(from))")
+                    }
                     var f = fans[sn] ?? Fan(sn: sn, name: d["deviceName"] as? String ?? "Dreo Fan", model: model, maxSpeed: max)
                     f.name = d["deviceName"] as? String ?? f.name
                     f.room = (d["roomName"] as? String).flatMap { $0.isEmpty ? nil : $0 }
@@ -298,7 +331,7 @@ final class Dreo {
                 let was = fans[sn].map { "\($0.on) \($0.level) \($0.online)" }
                 apply(sn, read, initial: true, held: true)
                 if firstRead.insert(sn).inserted {
-                    record(sn, "first read: \(pairs(read))")
+                    record(sn, "first read: \(pairs(read, upTo: 1500))")
                 } else if fans[sn].map({ "\($0.on) \($0.level) \($0.online)" }) != was {
                     record(sn, "read: \(pairs(read))")
                 }
@@ -335,6 +368,7 @@ final class Dreo {
             // Ceiling fans with a light switch the fan with "fanon" ("poweron" is the whole unit there).
             f.powerKey = s["fanon"] != nil ? "fanon" : "poweron"
             f.swingKey = Self.swingKeys.first { s[$0] != nil } ?? f.swingKey
+            f.modeKey = ["mode", "windtype"].first { s[$0] != nil } ?? f.modeKey
         }
         if f.swingKey == nil { f.swingKey = Self.swingKeys.first { s[$0] != nil } }
         var s = s
@@ -362,6 +396,7 @@ final class Dreo {
         if let v = s[f.powerKey] { f.on = bool(v) }
         if let v = s["windlevel"] as? NSNumber { f.level = max(1, min(f.maxSpeed, v.intValue)) }
         if let k = f.swingKey, let v = s[k] { f.swing = bool(v) }
+        if let k = f.modeKey, let v = s[k] as? NSNumber { f.mode = v.intValue }
         fans[sn] = f
     }
 
@@ -387,7 +422,8 @@ final class Dreo {
             d.speed = Int((Double(f.level) * 100 / Double(max(1, f.maxSpeed))).rounded())
             d.swing = f.swingKey == nil ? nil : f.swing
             d.reachable = f.online
-            d.status = !f.online ? "Offline" : f.on ? "Speed \(f.level) of \(f.maxSpeed)" + (f.swing ? " · Oscillating" : "") : "Off"
+            d.status = !f.online ? "Offline" : !f.on ? "Off"
+                : "Speed \(f.level) of \(f.maxSpeed)" + (inAuto(f) ? " · Auto" : "") + (f.swing ? " · Oscillating" : "")
             return d
         }
         // By name (two of the same name in a steady order, so the list doesn't seem to change when it hasn't).
@@ -399,8 +435,8 @@ final class Dreo {
         if AccessoryStore.shared.fromDreo != list { AccessoryStore.shared.fromDreo = list }
         published = true
         for f in fans.values {
-            let shown = !f.online ? "offline" : f.on ? "on, speed \(f.level) of \(f.maxSpeed)" : "off"
-            if let was = lastShown[f.sn], was != shown { record(f.sn, "shows \(shown) (was \(was))", notable: true) }
+            let shown = !f.online ? "offline" : f.on ? "on, speed \(f.level) of \(f.maxSpeed)" + (inAuto(f) ? ", in Auto" : "") : "off"
+            if let was = lastShown[f.sn], was != shown { record(f.sn, "shows \(shown) (was \(was))") }
             lastShown[f.sn] = shown
         }
     }
@@ -565,6 +601,8 @@ final class Dreo {
         var sn: String
         var params: [String: Any]
         var at: Date
+        /// What goes first, as its own message: leaving Auto, before the speed that's then to hold.
+        var first: [String: Any]?
     }
     private var pending: [Command] = []
     private var flushing = false
@@ -583,6 +621,7 @@ final class Dreo {
         }
         guard f.online else { error = "\(f.name) is offline. Check it’s plugged in and on the Wi‑Fi."; return }
         var params: [String: Any] = [:]
+        var first: [String: Any]?
         switch cmd {
         case .power(let on): params[f.powerKey] = on
         case .speed(let pct):
@@ -590,6 +629,13 @@ final class Dreo {
             else {
                 params[f.powerKey] = true
                 params["windlevel"] = max(1, min(f.maxSpeed, Int((Double(pct) * Double(f.maxSpeed) / 100).rounded())))
+                // In Auto the fan would go back to its own speed moments later: a speed set by hand takes it out of
+                // Auto (to Normal), so it holds. On, that goes first as its own message and the speed after it. Off,
+                // it goes in one with the power: a fan coming on returns to the mode it remembers, and only what
+                // comes with the power-on stands against that.
+                if inAuto(f), let k = f.modeKey {
+                    if f.on { first = [k: 1] } else { params[k] = 1 }
+                }
             }
         case .swing(let on):
             guard let k = f.swingKey else { return }
@@ -597,13 +643,15 @@ final class Dreo {
         default: return
         }
         // Show it straight away; Dreo's report confirms it.
-        record(sn, "asked from here: \(pairs(params))", notable: true)
-        apply(sn, params)
+        let all = params.merging(first ?? [:]) { speed, _ in speed }
+        record(sn, "asked from here\(Fleet.shared.isActive ? "" : " (app not in use)"): \(pairs(all))", asked: true)
+        apply(sn, all)
         publish()
         error = nil
         sentAt[sn] = Date()
         var w = wanted[sn] ?? Wanted(params: [:], at: Date())
-        w.params.merge(params) { _, new in new }
+        w.params.merge(all) { _, new in new }
+        if let first { w.first = first }
         w.at = Date()
         w.said = false
         w.changed = false
@@ -614,8 +662,9 @@ final class Dreo {
         if let i = pending.firstIndex(where: { $0.sn == sn }) {
             pending[i].params.merge(params) { _, new in new }
             pending[i].at = Date()
+            if let first { pending[i].first = first }
         } else {
-            pending.append(Command(sn: sn, params: params, at: Date()))
+            pending.append(Command(sn: sn, params: params, at: Date(), first: first))
         }
         flush()
     }
@@ -640,6 +689,8 @@ final class Dreo {
         var again = false
         /// Its check has been put off once (see `confirmSoon`).
         var rechecked = false
+        /// The part of it that went first, as its own message (`Command.first`).
+        var first: [String: Any]?
     }
     @ObservationIgnored private var wanted: [String: Wanted] = [:]
     /// The longest a change stands against Dreo's word (its own check ends that about six seconds after it went).
@@ -677,8 +728,10 @@ final class Dreo {
                         // one's check then shows the fan as it is. (Not when this check ran late, the app having
                         // been away: the fan may have been changed by hand since.)
                         self.wanted[sn]?.again = true
-                        self.record(sn, "not carried out and nothing said of it: sending once more", notable: true)
-                        self.pending.append(Command(sn: sn, params: w.params, at: Date()))
+                        self.record(sn, "not carried out and nothing said of it: sending once more", asked: true)
+                        var params = w.params
+                        for k in (w.first ?? [:]).keys { params[k] = nil }
+                        self.pending.append(Command(sn: sn, params: params, at: Date(), first: w.first))
                         self.openSocket()
                         self.flush()
                         return
@@ -702,6 +755,12 @@ final class Dreo {
     /// Sends what's waiting, opening the socket (and signing in) first if it's down. A send that fails ends the
     /// socket; the listener reopens it and the command goes then, so nothing is dropped. Changes more than two
     /// minutes old are let go (a fan shouldn't come on long after it was asked).
+    /// A change as Dreo's socket takes it.
+    private func message(_ sn: String, _ params: [String: Any]) -> String? {
+        guard let data = try? JSONSerialization.data(withJSONObject: ["devicesn": sn, "method": "control", "params": params, "timestamp": Int(Date().timeIntervalSince1970 * 1000)]) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
     private func flush() {
         guard !flushing, !pending.isEmpty, connected else { return }
         flushing = true
@@ -717,9 +776,17 @@ final class Dreo {
             while let c = pending.first {
                 // The socket of the moment (refresh may have replaced it meanwhile).
                 guard let ws = socket else { return }
-                guard let data = try? JSONSerialization.data(withJSONObject: ["devicesn": c.sn, "method": "control", "params": c.params, "timestamp": Int(Date().timeIntervalSince1970 * 1000)]),
-                      let text = String(data: data, encoding: .utf8) else { pending.removeFirst(); continue }
+                // Grown old while this waited (the app was put to sleep in the middle of it): let go here too.
+                guard c.at.timeIntervalSinceNow > -120 else { pending.removeFirst(); continue }
+                guard let text = message(c.sn, c.params) else { pending.removeFirst(); continue }
                 do {
+                    if let first = c.first, let lead = message(c.sn, first) {
+                        try await put(lead, on: ws)
+                        record(c.sn, "sent \(pairs(first)) (out of Auto first)")
+                        if let i = pending.firstIndex(where: { $0.sn == c.sn }) { pending[i].first = nil }
+                        // The fan takes one thing at a time: the speed a moment after it.
+                        try? await Task.sleep(nanoseconds: 300_000_000)
+                    }
                     try await put(text, on: ws)
                     record(c.sn, "sent \(pairs(c.params))")
                     // A change that waited for the socket counts from now: the fan only just got it.
