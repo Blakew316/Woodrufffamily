@@ -258,9 +258,11 @@ final class NestCameras {
             // Google's own hiccups ("Internal error encountered", unavailable): try again, quietly.
             if code >= 500 { throw Busy() }
             let msg = ((json["error"] as? [String: Any])?["message"] as? String) ?? "Google answered \(code)."
-            // A stream asked of a camera that's off or off the Wi‑Fi.
+            // A stream asked of a camera that's off or off the Wi‑Fi. Google's own words for it are "The camera is not
+            // available for streaming." (its list of errors), which none of the others here matched: such a camera
+            // said "Reconnecting…" over a spinner for good, never "Offline".
             let lower = msg.lowercased()
-            if path.hasSuffix(":executeCommand"), lower.contains("offline") || lower.contains("not online") || lower.contains("unavailable") || lower.contains("not reachable") || lower.contains("unreachable") {
+            if path.hasSuffix(":executeCommand"), lower.contains("offline") || lower.contains("not online") || lower.contains("unavailable") || lower.contains("not available") || lower.contains("not reachable") || lower.contains("unreachable") {
                 throw Offline()
             }
             throw OAuthRelay.Failure.refused(code == 403 ? "Google refused access: \(msg)" : msg)
@@ -307,6 +309,13 @@ final class NestCameras {
             .sorted { ($0.doorbell ? 0 : 1, $0.name) < ($1.doorbell ? 0 : 1, $1.name) }
             // Signed out while Google answered: nothing comes back.
             guard connected else { return }
+            // The cameras Google lists without event snapshots aren't asked for them (`keepNoSnapshots`).
+            CameraEventMedia.keepNoSnapshots(devices.compactMap { d -> String? in
+                guard let name = d["name"] as? String, let traits = d["traits"] as? [String: Any],
+                      traits["sdm.devices.traits.CameraLiveStream"] != nil,
+                      traits["sdm.devices.traits.CameraEventImage"] == nil else { return nil }
+                return name
+            }.sorted())
             // Only a real change reaches Home (and is kept for the next launch); most looks find the same cameras.
             if found != cameras {
                 cameras = found

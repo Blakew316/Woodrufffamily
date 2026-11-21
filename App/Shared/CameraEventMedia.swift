@@ -393,11 +393,36 @@ enum CameraEventMedia {
         if let clipURL, !clipURL.isEmpty, let u = URL(string: clipURL) {
             jobs.append { await clip(u, key: key, folder: f, using: using, deadline: deadline) }
         }
-        if kept == nil, let eventID, !eventID.isEmpty {
+        if kept == nil, let eventID, !eventID.isEmpty, makesSnapshots(camera) {
             jobs.append { await snapshot(camera: camera, eventID: eventID, key: key, folder: f, using: using, deadline: deadline) }
         }
         guard !jobs.isEmpty else { return kept }
         return await FirstOf<URL>(jobs.count).run(jobs, deadline: deadline) ?? kept
+    }
+
+    /// The cameras that make no snapshots of their events, as Google's own list of what each can do says (none that
+    /// streams over WebRTC does: all six of the family's). One was still asked for every alert's snapshot, twice, by
+    /// the Mac, by each iPhone's notification step and again by each open app: always refused, and each asking one of
+    /// the ten camera commands Google allows the family a minute, so a camera opened just after an alert waited on
+    /// "Starting…" behind them. Kept where the notification step can read it; a camera not on the list (or before
+    /// the list has been read) is asked as before.
+    static func keepNoSnapshots(_ cameras: [String]) {
+        let d = snapshotStore
+        if d?.stringArray(forKey: "noSnapshots") != cameras { d?.set(cameras, forKey: "noSnapshots") }
+    }
+
+    private static func makesSnapshots(_ camera: String) -> Bool {
+        !(snapshotStore?.stringArray(forKey: "noSnapshots") ?? []).contains(camera)
+    }
+
+    /// The app group on an iPhone, iPad or Apple TV (the notification step reads it); the Mac app isn't in that
+    /// group, so its own settings there.
+    private static var snapshotStore: UserDefaults? {
+        #if os(macOS)
+        return UserDefaults.standard
+        #else
+        return store
+        #endif
     }
 
     /// Waits before asking Google again: [pause] seconds, never past [deadline].
