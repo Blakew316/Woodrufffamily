@@ -37,8 +37,8 @@ final class SmartThings {
     //   SmartThings has had offline for days, and, with nobody looking, only the machines that can finish a cycle.
     //   Those are still read once an hour, and health is asked once an hour rather than at every round.
     // - The Mac that sends the family's alerts does a round every ten minutes around the clock. Every other device
-    //   does one as the app comes into use (two minutes apart at the least) and every ten minutes while it stays in
-    //   use; none while it isn't.
+    //   does one as the app comes into use (two minutes apart at the least) and, while it stays in use, every two
+    //   minutes where a round is one call and every ten where each device is asked on its own; none while it isn't.
     // - A washer, dryer, dishwasher or oven in a cycle is read on its own until it stops: every minute on the Mac
     //   that sends the alerts, so "done" comes on time. Elsewhere, while the app is in use, every five minutes and
     //   every minute as its end nears; its time left counts down in between from what it last said (`countDown`).
@@ -132,7 +132,11 @@ final class SmartThings {
         // A round that couldn't read anything is tried again sooner: after two minutes, then four, eight… up to an
         // hour (something wrong for days isn't asked about every two minutes of them).
         let retry = min(Self.slowEvery, Self.wakeGap * pow(2, Double(min(max(roundsFailed, 1), 6) - 1)))
-        if since >= (error == nil ? Self.roundEvery : retry) || (cameIntoUse && since >= Self.wakeGap) {
+        // While someone may be looking and a round is a single call (`wholeList`), every two minutes rather than ten:
+        // a door locked by hand, or a washer started at the machine, shows within two minutes. (About 40,000 calls
+        // a month for the family at that rate. Each device asked on its own, a round is a dozen calls: every ten.)
+        let every = inUse && wholeList(now) ? Self.wakeGap : Self.roundEvery
+        if since >= (error == nil ? every : retry) || (cameIntoUse && since >= Self.wakeGap) {
             await refresh(full: false)
             return
         }
