@@ -50,6 +50,12 @@ final class Cync {
         var kelvin: Int?
         var color: LightColor?
         var online = true
+        /// Cync's number for the kind of light it is, and its firmware when the list gives it (`refresh`; neither is
+        /// known for a light only kept from last time).
+        var type: Int?
+        var firmware: String?
+        /// When Cync last said how it is. Nil until it has since the app opened: it shows as Home saved it (`asSaved`).
+        var heardAt: Date?
     }
 
     private var lights: [String: Light] = [:]
@@ -78,6 +84,10 @@ final class Cync {
     @ObservationIgnored private var passedOver: [Int: Set<Int>] = [:]
     /// When each home's lights were last asked again which of them is on the Wi‑Fi (`lookAgain`).
     @ObservationIgnored private var probedAt: [Int: Date] = [:]
+    /// Each home's oldest ask of how its lights are that nothing has answered yet, and how many checks running
+    /// found one still unanswered (`readAgain`).
+    @ObservationIgnored private var unanswered: [Int: Date] = [:]
+    @ObservationIgnored private var silent: [Int: Int] = [:]
     private var password = ""
     private var loop: Task<Void, Never>?
     private var connection: NWConnection?
@@ -127,6 +137,20 @@ final class Cync {
     private var waitingCheck: Task<Void, Never>?
     /// On and off not yet seen to have happened: sent once more if the light doesn't say it changed.
     private var unconfirmed: [String: Bool] = [:]
+
+    /// A change sent to a light and not yet seen to have happened (`sayUndone`): the newest asked for each of its
+    /// settings, how Cync had the light when the first of them went, and the light they went through.
+    private struct Asked {
+        var name: String
+        var via: Int
+        var was: Light
+        var at = Date()
+        var on: Bool?
+        var brightness: Int?
+        var kelvin: Int?
+        var color: LightColor?
+    }
+    @ObservationIgnored private var asked: [String: Asked] = [:]
     /// Packets written and not yet taken by the network, and on and off changes still being checked (`confirm`): what
     /// `settle` waits for.
     @ObservationIgnored private var writing = 0
@@ -213,6 +237,7 @@ final class Cync {
         loop?.cancel(); loop = nil
         reconnecting?.cancel(); reconnecting = nil; reconnectWait = Self.firstWait
         waitingCheck?.cancel(); waitingCheck = nil; waiting = []; unconfirmed = [:]; takenAt = nil
+        showAgain?.cancel(); showAgain = nil; asked = [:]
         disconnect()
         UserDefaults.standard.removeObject(forKey: Self.keptKey)
         for k in ["cync.access", "cync.refresh", "cync.authorize", "cync.user", "cync.expires"] { Keychain.set(nil, for: k) }
@@ -381,11 +406,25 @@ final class Cync {
                   let mesh = r["mesh"] as? Int, let name = r["name"] as? String else { continue }
             var l = Light(id: id, deviceID: device, home: home, mesh: mesh, name: name)
             l.room = r["room"] as? String
-            found[id] = l
+            found[id] = asSaved(l)
         }
         guard !found.isEmpty else { return }
         lights = found
         index()
+    }
+
+    /// A light just made here, as Home saved it last time (on or off, its brightness, its white or colour) until Cync
+    /// says how it is. A new one starts as off, at full brightness, in warm white, and the first list after every
+    /// launch put that on Home in place of what was saved, for every light Cync hadn't been heard from about yet.
+    /// (Taken once, as the light is made: Home's own copy shows a change the moment it's asked for.)
+    private func asSaved(_ new: Light) -> Light {
+        guard new.heardAt == nil, let saved = SmartHome.shared.light(new.id), saved.isCync else { return new }
+        var l = new
+        l.on = saved.on
+        l.brightness = saved.brightness
+        l.color = saved.color
+        l.kelvin = saved.color == nil ? saved.kelvin : nil
+        return l
     }
 
     /// The homes, their lights and Cync's rooms; then the connection for their states and commands. True when the
@@ -416,11 +455,14 @@ final class Cync {
                           devices.contains(where: { int($0["id"]) == switchID }) else { continue }
                     let mesh = homeID > 0 ? raw % homeID : raw
                     let id = "cync-\(homeID)-\(mesh)"
-                    var l = lights[id] ?? Light(id: id, deviceID: switchID, home: homeID, mesh: mesh,
-                                                name: (b["displayName"] as? String) ?? "Cync Light")
+                    var l = lights[id] ?? asSaved(Light(id: id, deviceID: switchID, home: homeID, mesh: mesh,
+                                                        name: (b["displayName"] as? String) ?? "Cync Light"))
                     l.deviceID = switchID
                     l.name = (b["displayName"] as? String) ?? l.name
                     l.room = roomOf[mesh]
+                    l.type = type
+                    // (A number in some lists, text in others; "Unknown" for part of a larger device.)
+                    l.firmware = (b["firmwareVersion"] as? String) ?? (b["firmwareVersion"] as? NSNumber)?.stringValue
                     found[id] = l
                 }
             }
@@ -458,6 +500,43 @@ final class Cync {
             return g
         }
         SmartHome.shared.setCyncLights(list)
+        record()
+    }
+
+    /// What each light is, in Cync's own words, for the record of the house's devices (`DeviceLog`): its name, Cync's
+    /// number for its kind (and pycync's name for that), its firmware, its Cync room, and whether Cync has said it's
+    /// online since the app opened. A line each once the list has been read, and again when any of that changes (how
+    /// it is just now goes with the line, and doesn't count as a change). No account, sign-in or address.
+    private func record() {
+        for l in lights.values {
+            guard let type = l.type else { continue }
+            var parts = [l.name, "type \(type) (\(Self.kind(type)))"]
+            if let f = l.firmware, !f.isEmpty { parts.append("firmware \(f.prefix(24))") }
+            parts.append("room \(l.room ?? "none")")
+            parts.append(l.heardAt == nil ? "not heard from yet" : l.online ? "online" : "offline")
+            let state = l.color.map { "colour \($0.r) \($0.g) \($0.b)" } ?? l.kelvin.map { "\($0) K" } ?? "white"
+            let now = l.heardAt == nil ? "" : l.on ? "on, \(l.brightness)%, \(state)" : "off"
+            DeviceLog.note("Cync", l.id, steady: parts.joined(separator: ", "), now: now)
+        }
+    }
+
+    /// What pycync calls a kind of light (its `DeviceType`), and for the under-cabinet fixtures the Cync app's own
+    /// name for the model as well (pycync's `device_types.py`, taken from the Cync app).
+    private static func kind(_ type: Int) -> String {
+        switch type {
+        case 41: return "UndercabinetFixtures, SingleChipFullColorUnderCabinetBarFixture12InchGen1"
+        case 42: return "UndercabinetFixtures, SingleChipFullColorUnderCabinetBarFixture18InchGen1"
+        case 43: return "UndercabinetFixtures, SingleChipFullColorUnderCabinetBarFixture24InchGen1"
+        case 44: return "UndercabinetFixtures, SingleChipFullColorUnderCabinetPuckFixtureGen1"
+        case 8, 23, 34, 35, 71, 72, 110, 123, 133, 139, 158: return "IndoorLightStrip"
+        case 141, 159: return "OutdoorLightStrip"
+        case 166, 167: return "NeonLightStrip"
+        case 73, 74: return "OutdoorNeonLightStrip"
+        case 75, 76: return "CafeStringLights"
+        case 46, 47, 142, 143, 144, 145, 161, 162, 163, 164, 165, 169, 170, 174, 175, 177, 180, 181: return "Downlight"
+        case 168: return "LightTile"
+        default: return "Light"
+        }
     }
 
     // MARK: The command server
@@ -545,6 +624,9 @@ final class Cync {
         // The hubs are found again by the next sign-in's probes.
         hubs = [:]
         probedAt = [:]
+        // Nor is anything asked through this one still waiting for its answer.
+        unanswered = [:]
+        silent = [:]
     }
 
     /// The connection went. [taken]: Cync closed it after signing it in, which is what it does when another of the
@@ -653,6 +735,7 @@ final class Cync {
                         return
                     }
                     self.write(Data([0xd3, 0, 0, 0, 0]))
+                    self.readAgain()
                 }
             }
             // Which lights are on the Wi‑Fi (one per home carries the commands), then everyone's state.
@@ -667,6 +750,7 @@ final class Cync {
         case 10:  // a light answered the probe
             guard version != 0, body.count >= 4 else { return }
             let device = be32(body, 0)
+            if let home = homeOfDevice[device] { silent[home] = nil }
             if let home = homeOfDevice[device], hubs[home] == nil {
                 hubs[home] = device
                 passedOver[home]?.remove(device)
@@ -680,6 +764,7 @@ final class Cync {
             let device = be32(body, 0)
             guard body[4] == 1, body[5] == 1, body[6] == 6,
                   let home = homeOfDevice[device] else { return }
+            silent[home] = nil
             var rest = Array(body[7...])
             var changed = false
             while rest.count > 3 {
@@ -705,16 +790,30 @@ final class Cync {
             guard sum == Int(f[f.count - 1]) else { return }
             let data = Array(f[4..<(4 + length)])
             guard data.count >= 6 else { return }
+            // The home answered: nothing is waiting on it any more (`readAgain`).
+            unanswered[home] = nil
+            silent[home] = nil
             let count = Int(data[4]) | Int(data[5]) << 8
             var changed = false
             var at = 6
+            var listed = Set<Int>(), read = 0
             for _ in 0..<count {
                 guard data.count >= at + 24 else { break }
                 let d = Array(data[at..<(at + 24)])
-                changed = apply(home: home, mesh: Int(d[0]) | Int(d[1]) << 8, on: d[8] != 0, brightness: Int(d[12]),
+                let mesh = Int(d[0]) | Int(d[1]) << 8
+                listed.insert(mesh)
+                read += 1
+                changed = apply(home: home, mesh: mesh, on: d[8] != 0, brightness: Int(d[12]),
                                 mode: Int(d[16]), rgb: (d[20], d[21], d[22]), online: d[3] != 0) || changed
                 at += 24
             }
+            // A light the answer leaves out is one the mesh has lost: offline, as pycync has it (it used to stay as
+            // it last was, online). Only when the answer is all of the home's lights: it comes in pages, and it says
+            // how many lights there are, where this page starts and how many are in it (5, 0, 5 in pycync's own
+            // capture); a page of a longer answer, a cut-off one or an empty one says nothing about the rest.
+            let total = Int(data[0]) | Int(data[1]) << 8, start = Int(data[2]) | Int(data[3]) << 8
+            let whole = count > 0 && read == count && total == count && start == 0
+            if whole { changed = leftOut(of: home, listed, answeredBy: device) || changed }
             if changed { publish() }
         case 14:  // Cync closed the session (another device signed in to the account)
             lost(taken: true)
@@ -725,7 +824,9 @@ final class Cync {
     /// A light's state as Cync reports it; true when it changed.
     private func apply(home: Int, mesh: Int, on: Bool, brightness: Int, mode: Int, rgb: (UInt8, UInt8, UInt8), online: Bool?) -> Bool {
         guard let id = lightAt[home]?[mesh], var l = lights[id] else { return false }
-        let before = (l.on, l.brightness, l.kelvin, l.color, l.online)
+        // (The first word of a light since the app opened counts as a change: until then it showed as saved.)
+        let before = (l.on, l.brightness, l.kelvin, l.color, l.online, l.heardAt != nil)
+        l.heardAt = Date()
         if unconfirmed[id] == on { unconfirmed[id] = nil }
         l.on = on
         l.brightness = max(0, min(100, brightness))
@@ -742,7 +843,20 @@ final class Cync {
             if !online, hubs[home] == l.deviceID { lookAgain(home, passing: l.deviceID) }
         }
         lights[id] = l
-        return before != (l.on, l.brightness, l.kelvin, l.color, l.online)
+        return before != (l.on, l.brightness, l.kelvin, l.color, l.online, true)
+    }
+
+    /// The lights of [home] that a whole answer about it (`handle`) left out are offline; true when one of them
+    /// wasn't before. (Not the light that sent the answer: it's plainly there.)
+    private func leftOut(of home: Int, _ listed: Set<Int>, answeredBy device: Int) -> Bool {
+        var changed = false
+        for (mesh, id) in lightAt[home] ?? [:] where !listed.contains(mesh) {
+            guard var l = lights[id], l.online, l.deviceID != device else { continue }
+            l.online = false
+            lights[id] = l
+            changed = true
+        }
+        return changed
     }
 
     private func queryStates() {
@@ -750,7 +864,42 @@ final class Cync {
         for home in firstDevice.keys {
             guard let hub = hub(home) else { continue }
             write(pipePacket(hub, inner(0x52, [0, 0, 0xff, 0xff, 0, 0], second: false)))
+            if unanswered[home] == nil { unanswered[home] = Date() }
         }
+    }
+
+    /// How long an ask of how a home's lights are may go unanswered before the light it went through is taken for
+    /// gone, and how many checks running with nothing at all from a home before its lights are shown offline.
+    private static let answerWait: Double = 10
+    private static let silentChecks = 3
+
+    /// Every twenty seconds while this device holds the connection (with the ping, `handle`): each home's lights are
+    /// asked again how they are and which of them is online. They used to be asked only after something happened
+    /// (signing in, a change sent from here), so a change Cync didn't push was never put right, and a light shown
+    /// offline stayed so until the app was left and opened again. (Home Assistant asks every thirty seconds.)
+    ///
+    /// An ask that went unanswered: the light it went through is taken for gone, and the home's lights are asked
+    /// again which of them is on the Wi‑Fi (`lookAgain`), so the next ask goes through one that is there. Nothing at
+    /// all from a home for three checks running, while Cync itself answers: none of its lights can be reached, and
+    /// they show offline until one answers again.
+    private func readAgain() {
+        guard loggedIn else { return }
+        let cyncAnswers = Date().timeIntervalSince(lastHeard) < 45
+        var changed = false
+        for home in firstDevice.keys {
+            guard let since = unanswered[home], Date().timeIntervalSince(since) >= Self.answerWait else { continue }
+            unanswered[home] = nil
+            guard cyncAnswers else { continue }
+            silent[home, default: 0] += 1
+            if let via = hub(home) { lookAgain(home, passing: via) }
+            guard silent[home, default: 0] >= Self.silentChecks else { continue }
+            for l in lights.values where l.home == home && l.online {
+                lights[l.id]?.online = false
+                changed = true
+            }
+        }
+        if changed { publish() }
+        queryStates()
     }
 
     /// The device commands for a home go through: one that answered on the Wi‑Fi, else any of its lights (its first,
@@ -800,17 +949,21 @@ final class Cync {
         guard let frame = self.packet(l, c) else { return }
         write(pipePacket(hub, frame))
         if case .power(let on) = c { confirm(l.id, on, via: hub) }
+        asking(l, g.name, c, via: hub)
         // Cync pushes the new state; ask too, in case the push doesn't come (once for a burst of changes: turning on
         // and setting the brightness, or a whole room).
         queryStatesSoon(after: 1.5)
         // Home shows the change at once and holds it six seconds. A light that didn't take it (off the mesh, the packet
         // lost) says nothing new, so once that's over the lights go back on Home as Cync last said they are (once for a
-        // burst); a change that happened is already there.
+        // burst), and the ones that didn't change are said (`sayUndone`); a change that happened is already there.
         showAgain?.cancel()
+        let due = Date().addingTimeInterval(7)
         showAgain = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 7_000_000_000)
-            guard let self, !Task.isCancelled, self.shown else { return }
-            self.publish()
+            guard let self, !Task.isCancelled else { return }
+            // (Long after it was due, the app was asleep meanwhile: nothing is said of changes that old.)
+            self.sayUndone(late: Date().timeIntervalSince(due) > 10)
+            if self.shown { self.publish() }
         }
         // On a device not in use (a Mac's widget or menu bar), the connection opened for this is given up after.
         if !inUse {
@@ -858,7 +1011,8 @@ final class Cync {
         try? await Task.sleep(nanoseconds: 900_000_000)
         guard unconfirmed[id] == on, let l = lights[id] else { return }
         unconfirmed[id] = nil
-        guard l.on != on, loggedIn else { return }
+        // (A light not heard from since the app opened shows as Home saved it: that it's as asked there says nothing.)
+        guard l.on != on || l.heardAt == nil, loggedIn else { return }
         lookAgain(l.home, passing: via)
         // A moment for a light on the Wi‑Fi to answer, else it goes through another of the home's lights.
         var waited = 0.0
@@ -866,9 +1020,92 @@ final class Cync {
             try? await Task.sleep(nanoseconds: 100_000_000)
             waited += 0.1
         }
-        guard loggedIn, lights[id]?.on != on, let hub = hub(l.home), let again = packet(l, .power(on)) else { return }
+        guard loggedIn, let now = lights[id], now.on != on || now.heardAt == nil, let hub = hub(l.home),
+              let again = packet(l, .power(on)) else { return }
         write(pipePacket(hub, again))
+        asked[id]?.via = hub
         queryStatesSoon(after: 1)
+    }
+
+    /// [c] went to [l] through [hub]: kept until it's seen whether it happened (`sayUndone`). A newer change to the
+    /// same setting takes the older one's place (a slider's steps), and the light as it was before the first of them
+    /// stays.
+    private func asking(_ l: Light, _ name: String, _ c: LightCommand, via hub: Int) {
+        var a = asked[l.id] ?? Asked(name: name, via: hub, was: l)
+        a.name = name
+        a.via = hub
+        a.at = Date()
+        switch c {
+        case .power(let on): a.on = on
+        case .brightness(let b): a.brightness = max(0, min(100, b))
+        case .kelvin(let k): a.kelvin = k; a.color = nil
+        case .color(let col): a.color = col; a.kelvin = nil
+        }
+        asked[l.id] = a
+    }
+
+    /// How a change that was sent went, as far as Cync has said since.
+    private enum Went { case done, undone, away, unheard }
+
+    private static func went(_ a: Asked, _ l: Light) -> Went {
+        // Offline: the mesh has lost it (switched off at the wall, as a rule).
+        if !l.online { return .away }
+        // Not a word of it since the change went: Cync isn't answering for it.
+        guard let heard = l.heardAt, heard >= a.at else { return .unheard }
+        if let on = a.on, l.on != on { return .undone }
+        guard l.on else {
+            // Off, and not asked to be: its brightness or colour was set (Home shows it lit) and it didn't light.
+            return a.on == nil && (a.brightness != nil || a.kelvin != nil || a.color != nil) ? .undone : .done
+        }
+        // A setting still where it was before, which isn't where it was asked to be. (One that moved, but not quite
+        // to what was asked — a light rounds, and has a least brightness — shows as Cync says it is, without a word.)
+        if let b = a.brightness, l.brightness != b, l.brightness == a.was.brightness { return .undone }
+        let unmoved = l.kelvin == a.was.kelvin && l.color == a.was.color
+        if let k = a.kelvin, unmoved, l.color != nil || abs((l.kelvin ?? 0) - k) > 100 { return .undone }
+        if let c = a.color, unmoved {
+            guard let now = l.color, abs(now.r - c.r) <= 8, abs(now.g - c.g) <= 8, abs(now.b - c.b) <= 8 else { return .undone }
+        }
+        return .done
+    }
+
+    /// Says which of the changes sent didn't happen, once Home has stopped holding them (`send`). They used to go
+    /// back on Home to how they were without a word: only on and off were looked at again, and only to send them
+    /// once more.
+    private func sayUndone(late: Bool) {
+        let sent = asked
+        asked = [:]
+        guard !late else { return }
+        var away: [String] = [], undone: [String] = [], unheard: [String] = []
+        for (id, a) in sent {
+            guard let l = lights[id] else { continue }
+            switch Self.went(a, l) {
+            case .done: break
+            case .undone: undone.append(id)
+            case .away: away.append(id)
+            case .unheard:
+                unheard.append(id)
+                // The light it went through is taken for gone, so the next try goes through one that answers.
+                if loggedIn { lookAgain(l.home, passing: a.via) }
+            }
+        }
+        let failed = away + undone + unheard
+        guard !failed.isEmpty else { return }
+        let said = Self.undoneMessage(away: away.compactMap { sent[$0]?.name }, undone: undone.compactMap { sent[$0]?.name })
+        // (Home lets go of what was asked, and shows the lights as Cync says they are.)
+        for id in failed { SmartHome.shared.cyncControlFailed(id, said) }
+    }
+
+    /// What's said of changes that didn't happen: the lights Cync has lost, else the ones that stayed as they were,
+    /// else (no word of them at all since) that Cync isn't answering.
+    static func undoneMessage(away: [String], undone: [String]) -> String {
+        func list(_ names: [String]) -> String {
+            let n = names.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+            return n.count < 2 ? n.first ?? "" : n.dropLast().joined(separator: ", ") + " and " + n[n.count - 1]
+        }
+        if away.count == 1 { return "\(away[0]) isn’t answering in Cync. Check it’s switched on at the wall." }
+        if !away.isEmpty { return "\(list(away)) aren’t answering in Cync. Check they’re switched on at the wall." }
+        if !undone.isEmpty { return "\(list(undone)) didn’t change; try again in a moment." }
+        return notAnswering
     }
 
     /// Which of a light's settings a command changes (a newer one for the same setting replaces one still waiting).

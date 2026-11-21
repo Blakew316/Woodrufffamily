@@ -24,20 +24,145 @@ final class SmartThings {
     private var roomNames: [String: String] = [:]
     private var loop: Task<Void, Never>?
     private var lastMachine: [String: String] = [:]
-    private var listedAt: Date?
+
+    // MARK: How often SmartThings is asked
+    //
+    // SmartThings counts every call: 100,000 a month for the whole family on its developer plan (keys with no plan stop
+    // working after 15 December 2026), and 12 a minute for any one device. Every Mac, iPhone, iPad and Apple TV used
+    // to ask about every device's status and health every 30 seconds: about two million calls a month. So:
+    //
+    // - A round is one call where SmartThings allows it: the device list with every device's status and health in
+    //   it (`wholeList`). Where its answer leaves the statuses out, each device is asked on its own, and then only
+    //   the ones worth asking (`plan(for:)`): not a thermostat or room sensor Apple Home already supplies, not one
+    //   SmartThings has had offline for days, and, with nobody looking, only the machines that can finish a cycle.
+    //   Those are still read once an hour, and health is asked once an hour rather than at every round.
+    // - The Mac that sends the family's alerts does a round every ten minutes around the clock. Every other device
+    //   does one as the app comes into use (two minutes apart at the least) and every ten minutes while it stays in
+    //   use; none while it isn't.
+    // - A washer, dryer, dishwasher or oven in a cycle is read on its own every minute until it stops, so "done"
+    //   comes on time: on the Mac that sends the alerts always, elsewhere while the app is in use.
+    // - A device's open page reads it at most every 30 seconds (every five minutes once it has been open for ten).
+    // - When SmartThings says to wait (429) or that this app's access has stopped (402), nothing is asked until the
+    //   wait is over, and what's shown stays as it was.
+    // - Every call is counted, and the count is written to the device log each hour (`noteCalls`).
+
+    /// Between rounds, on the Mac that sends the alerts and wherever the app is in use.
+    static let roundEvery: TimeInterval = 600
+    /// Between a round and the next one made because the app came into use.
+    static let wakeGap: TimeInterval = 120
+    /// Between looks at what is asked slowly: the device list, each device's health, and the devices left out of the
+    /// ordinary rounds.
+    static let slowEvery: TimeInterval = 3600
+    /// Between reads of a machine in a cycle.
+    static let cycleEvery: TimeInterval = 60
+    /// Between reads of a device whose page is open.
+    static let pageEvery: TimeInterval = 30
+    /// Offline for this long with nothing reported since, a device is taken to be really gone rather than switched off.
+    static let longGone: TimeInterval = 3 * 86_400
+    /// The clock the polling goes by (the test rig puts its own in, to run an hour in a moment).
+    static var now: () -> Date = { Date() }
+
+    @ObservationIgnored private var listedAt: Date?
+    @ObservationIgnored private var roomsAt: Date?
+    /// When the last round ended (whether or not it could read anything).
+    @ObservationIgnored private var roundAt: Date?
+    /// When each device's status was last read, and its health last answered, by the app's id for it.
+    @ObservationIgnored private var statusAt: [String: Date] = [:]
+    @ObservationIgnored private var healthAt: [String: Date] = [:]
+    /// What SmartThings last said of each device's health (its state, and since when): it stands between askings.
+    @ObservationIgnored private var healthKept: [String: [String: Any]] = [:]
+    /// The device list is asked with every device's status and health in it, one call for the whole house. When an
+    /// answer left the statuses out, each device is asked on its own until this time (then the whole list is tried
+    /// again).
+    @ObservationIgnored private var oneByOneUntil: Date?
+    /// A lock SmartThings lists twice shows once: the device ids of the copies left out (not read, not listed).
+    @ObservationIgnored private var twins: Set<String> = []
+    @ObservationIgnored private var wasInUse = false
+    /// Calls made to SmartThings since the app opened.
+    @ObservationIgnored private(set) var calls = 0
+    @ObservationIgnored private var callsNoted: (hour: Int, count: Int)?
 
     func start() {
         guard loop == nil, !Demo.isOn else { return }
         loop = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
-                if self.connected { await self.refresh(full: self.listedAt.map { $0.timeIntervalSinceNow < -300 } ?? true) }
-                // Every 30 seconds while the app is in use, up to three minutes while it isn't: every Mac, Apple TV and
-                // iPhone asked SmartThings about each appliance twice every 30 seconds around the clock, which risks
-                // it refusing for a while. The Mac that sends the family's alerts keeps to 30 seconds (its "done").
-                await Fleet.pause(inUse: 30, idle: PushRelay.shared.isSender ? 30 : 180)
+                await self.tick()
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
             }
         }
+    }
+
+    /// Whether someone may be looking at what SmartThings says: the app is in use (on the Mac, a window can be seen).
+    private var inUse: Bool {
+        guard Fleet.shared.isActive else { return false }
+        #if os(iOS) || os(tvOS)
+        // The system also starts the app by itself, behind everything else: nobody is looking then.
+        return UIApplication.shared.applicationState != .background
+        #else
+        return true
+        #endif
+    }
+
+    /// Whether the device list can be asked with every status and health in it right now.
+    private func wholeList(_ now: Date) -> Bool {
+        guard let until = oneByOneUntil else { return true }
+        if now >= until { oneByOneUntil = nil; return true }
+        return false
+    }
+
+    /// One look at the clock, every couple of seconds: whatever is due is read (see "How often SmartThings is asked").
+    func tick() async {
+        guard connected else { return }
+        let now = Self.now()
+        noteCalls(now)
+        let inUse = self.inUse, sender = PushRelay.shared.isSender
+        let cameIntoUse = inUse && !wasInUse
+        wasInUse = inUse
+        guard resting(now) == nil, inUse || sender else { return }
+        let since = roundAt.map { now.timeIntervalSince($0) } ?? .infinity
+        // A round that couldn't read anything is tried again sooner.
+        if since >= (error == nil ? Self.roundEvery : Self.wakeGap) || (cameIntoUse && since >= Self.wakeGap) {
+            await refresh(full: false)
+            return
+        }
+        for id in cyclesDue(now) { _ = await look(id) }
+    }
+
+    /// When each machine's cycle (or its pause) was first seen.
+    @ObservationIgnored private var cycle: [String: (state: String, since: Date)] = [:]
+
+    /// The machines in a cycle that are due their minute's read. Not for ever: a machine that says it's running long
+    /// after it was due to end (it dropped off the Wi‑Fi mid-cycle, and its last word stands), or one left paused,
+    /// goes back to being read with the rounds.
+    private func cyclesDue(_ now: Date) -> [String] {
+        AccessoryStore.shared.fromSmartThings.compactMap { d -> String? in
+            guard let c = cycle[d.id], d.machineState == c.state, d.reachable, !twins.contains(String(d.id.dropFirst(3))) else { return nil }
+            if let at = statusAt[d.id], now.timeIntervalSince(at) < Self.cycleEvery { return nil }
+            let lasted = now.timeIntervalSince(c.since)
+            if c.state == "pause" {
+                guard lasted < 600 else { return nil }
+            } else {
+                // Until half an hour past when it's due to end; with no end known, for four hours.
+                let end = d.endsAt.flatMap { $0 > c.since ? $0 : nil } ?? c.since.addingTimeInterval(4 * 3600)
+                guard now < end.addingTimeInterval(1800), lasted < 12 * 3600 else { return nil }
+            }
+            return String(d.id.dropFirst(3))
+        }
+    }
+
+    /// The count of calls, written to the device log once an hour (`DeviceLog`), so the real rate can be read later.
+    private func noteCalls(_ now: Date) {
+        let hour = Int(now.timeIntervalSince1970 / 3600)
+        guard let noted = callsNoted else { callsNoted = (hour, calls); return }
+        guard hour != noted.hour else { return }
+        callsNoted = (hour, calls)
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+        let from = f.string(from: Date(timeIntervalSince1970: Double(noted.hour) * 3600)), to = f.string(from: Date(timeIntervalSince1970: Double(hour) * 3600))
+        let how = wholeList(now) ? "the whole house in one call" : "each device on its own"
+        DeviceLog.note("SmartThings", "calls", steady: "calls | \(calls - noted.count) from \(from) to \(to) | \(calls) since the app opened | \(how)\(PushRelay.shared.isSender ? " | sends the alerts" : "")")
     }
 
     // MARK: Sign-in
@@ -95,11 +220,25 @@ final class SmartThings {
         raw = [:]
         capabilities = [:]
         lastMachine = [:]
+        lastRun = [:]
+        cycle = [:]
         commandError = [:]
+        unmet = [:]
         pending = []
         holdUntil = [:]
         changedAt = [:]
         listedAt = nil
+        roomsAt = nil
+        roundAt = nil
+        statusAt = [:]
+        healthAt = [:]
+        healthKept = [:]
+        sitting = [:]
+        twins = []
+        oneByOneUntil = nil
+        restUntil = nil
+        restWords = nil
+        refusals = 0
         error = nil
         AccessoryStore.shared.fromSmartThings = []
     }
@@ -235,8 +374,45 @@ final class SmartThings {
         var errorDescription: String? { message }
     }
 
+    static let busy = "SmartThings is busy and asked Woodruff to wait. It will ask again shortly."
+    static let needsPlan = "SmartThings has stopped this app’s access because it needs a SmartThings API plan."
+
+    /// SmartThings said to wait (too many questions) or has stopped this app's access (no plan): nothing is asked of
+    /// it until then, and what's shown stays as it was.
+    @ObservationIgnored private var restUntil: Date?
+    @ObservationIgnored private var restWords: String?
+    @ObservationIgnored private var restCode = 429
+    /// How many times running SmartThings has said to wait (each wait is longer than the last).
+    @ObservationIgnored private var refusals = 0
+
+    /// Why nothing is being asked right now; nil when SmartThings can be asked.
+    private func resting(_ at: Date? = nil) -> String? {
+        guard let until = restUntil else { return nil }
+        if (at ?? Self.now()) >= until {
+            restUntil = nil
+            return nil
+        }
+        return restWords
+    }
+
+    private func rest(_ seconds: TimeInterval, _ words: String, code: Int) {
+        restUntil = Self.now().addingTimeInterval(seconds)
+        restWords = words
+        restCode = code
+        if error != words { error = words }
+    }
+
+    /// Whether SmartThings' words for a refusal are about the app's plan (rather than this sign-in).
+    nonisolated private static func saysNoPlan(_ words: String?) -> Bool {
+        let about: Set<String> = ["plan", "plans", "subscription", "billing", "payment", "quota", "deactivated"]
+        return (words ?? "").lowercased().split(whereSeparator: { !$0.isLetter }).contains { about.contains(String($0)) }
+    }
+
     private func call(_ method: String, _ path: String, _ body: Any? = nil, retried: Bool = false) async throws -> [String: Any] {
         guard let url = URL(string: Self.api + path) else { throw OAuthRelay.Failure.refused("SmartThings answered oddly.") }
+        // Told to wait: nothing is read until the wait is over (a change someone asks for still goes, and says so if
+        // it's refused too).
+        if method == "GET", let words = resting() { throw APIError(code: restCode, message: words) }
         var r = URLRequest(url: url, timeoutInterval: 20)
         r.httpMethod = method
         r.setValue("Bearer \(try await token(force: retried))", forHTTPHeaderField: "Authorization")
@@ -244,10 +420,25 @@ final class SmartThings {
             r.setValue("application/json", forHTTPHeaderField: "Content-Type")
             r.httpBody = try JSONSerialization.data(withJSONObject: body)
         }
+        calls += 1
         // Sent, and its answer read, off the main actor (a round reads every appliance, several at once).
         let answer = try await Self.fetch(r)
         let code = answer.code, json = answer.json
         guard (200..<300).contains(code) else {
+            let words = Self.errorWords(json)
+            // No plan for the app's keys (SmartThings' API is paid for from 15 December 2026): asked again in an hour.
+            if code == 402 || ((code == 401 || code == 403) && Self.saysNoPlan(words)) {
+                rest(3600, Self.needsPlan, code: code)
+                throw APIError(code: code, message: Self.needsPlan)
+            }
+            // Too many questions: not another until the time it gives (a minute when it gives none, and longer each
+            // time it says so again).
+            if code == 429 {
+                refusals += 1
+                let wait = answer.retryAfter ?? min(3600, 60 * pow(2, Double(min(refusals, 7) - 1)))
+                rest(min(86_400, max(1, wait)), Self.busy, code: 429)
+                throw APIError(code: 429, message: Self.busy)
+            }
             // Signed in with an account (not a pasted token) and the sign-in ran out early: renew once and retry.
             if code == 401, !retried, usesAccount {
                 return try await call(method, path, body, retried: true)
@@ -257,8 +448,9 @@ final class SmartThings {
                     ? "Samsung signed this out. Sign In with Samsung again."
                     : "The pasted token ran out (Samsung makes them last 24 hours). Sign In with Samsung instead: it stays signed in.")
             }
-            throw APIError(code: code, message: Self.errorWords(json) ?? "SmartThings answered \(code).")
+            throw APIError(code: code, message: words ?? "SmartThings answered \(code).")
         }
+        refusals = 0
         return json
     }
 
@@ -266,14 +458,28 @@ final class SmartThings {
     private struct Answer: @unchecked Sendable {
         var code: Int
         var json: [String: Any]
+        /// How long it said to wait before asking again (`Retry-After`), in seconds.
+        var retryAfter: TimeInterval?
     }
 
     /// Sends [request] and reads the JSON that comes back, off the main actor.
     nonisolated private static func fetch(_ request: URLRequest) async throws -> Answer {
         let (d, resp) = try await URLSession.shared.data(for: request)
-        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        let http = resp as? HTTPURLResponse
+        let code = http?.statusCode ?? 0
         let json = (try? JSONSerialization.jsonObject(with: d) as? [String: Any]) ?? [:]
-        return Answer(code: code, json: json)
+        return Answer(code: code, json: json, retryAfter: http?.value(forHTTPHeaderField: "Retry-After").flatMap(wait))
+    }
+
+    /// `Retry-After`: a number of seconds, or the time to come back at.
+    nonisolated private static func wait(_ header: String) -> TimeInterval? {
+        let text = header.trimmingCharacters(in: .whitespaces)
+        if let seconds = Double(text) { return seconds }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "GMT")
+        f.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        return f.date(from: text).map { $0.timeIntervalSinceNow }
     }
 
     /// `{"error": {"message": "…", "details": [{"message": "…"}]}}` → "…: …".
@@ -301,9 +507,20 @@ final class SmartThings {
     @ObservationIgnored private var userStopped: [String: Date] = [:]
 
     /// Reads everything again. Only one runs at a time; anyone else waits for it (and a full one asked for
-    /// while a quick one runs goes after it).
+    /// while a quick one runs goes after it). [full]: someone asked for everything (a pull on the devices list,
+    /// Refresh in Settings): the list, the rooms and every device, whatever the clock says is due.
     func refresh(full: Bool) async {
         guard connected else { return }
+        let now = Self.now()
+        // Told to wait: nothing is asked, and what's shown stays.
+        guard resting(now) == nil else { return }
+        // Read a moment ago (the app's own look as it comes to the front, then Home's, then the clock's): what's
+        // shown is as new as SmartThings has. Longer where each device is a call of its own. One that couldn't read
+        // anything is tried again as soon as it's asked for.
+        if refreshing == nil, let at = roundAt {
+            let gap = full ? 10 : error != nil ? 0 : wholeList(now) ? Self.pageEvery : Self.wakeGap
+            if now.timeIntervalSince(at) < gap { return }
+        }
         if let running = refreshing {
             let wasFull = refreshingFull
             await running.value
@@ -321,140 +538,363 @@ final class SmartThings {
         if refreshGen == gen { refreshing = nil }
     }
 
-    private func load(full: Bool) async {
-        var listFailure: String?
-        if full || devices.isEmpty {
-            do {
-                let list = try await call("GET", "/devices")
-                devices = list["items"] as? [[String: Any]] ?? []
-                var rooms: [String: String] = [:]
-                // Rooms need r:locations:*; without it devices just have no room.
-                for loc in (try? await call("GET", "/locations"))?["items"] as? [[String: Any]] ?? [] {
-                    guard let lid = loc["locationId"] as? String else { continue }
-                    for room in (try? await call("GET", "/locations/\(lid)/rooms"))?["items"] as? [[String: Any]] ?? [] {
-                        if let rid = room["roomId"] as? String, let n = room["name"] as? String { rooms[rid] = n }
+    /// A read that failed for no reason SmartThings gave (the network blinked, its servers hiccuped) is tried once
+    /// more a moment later, rather than shown as something being wrong.
+    private func twice<T>(_ read: () async throws -> T) async throws -> T {
+        do {
+            return try await read()
+        } catch {
+            guard Self.worthAnotherTry(error) else { throw error }
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            return try await read()
+        }
+    }
+
+    /// Not a refusal (told to wait, no plan, not allowed, not found) and not a sign-in that needs renewing elsewhere.
+    private static func worthAnotherTry(_ error: Error) -> Bool {
+        if let api = error as? APIError { return api.code >= 500 || api.code == 0 }
+        return !(error is OAuthRelay.Failure)
+    }
+
+    /// The device list: with every device's status and health in it ([whole]), or just the devices.
+    private func list(whole: Bool) async throws -> [[String: Any]] {
+        var path = whole ? "/devices?includeStatus=true&includeHealth=true" : "/devices"
+        var items: [[String: Any]] = []
+        for _ in 0..<5 {
+            let page = try await call("GET", path)
+            items += page["items"] as? [[String: Any]] ?? []
+            // A long list comes in pages.
+            guard let next = ((page["_links"] as? [String: Any])?["next"] as? [String: Any])?["href"] as? String,
+                  next.hasPrefix(Self.api) else { break }
+            path = String(next.dropFirst(Self.api.count))
+        }
+        return items
+    }
+
+    /// A device's status as the list carried it (each capability's `status`), in the shape its own status comes in
+    /// (`components` → part → capability → attribute); nil when the list carried none for it.
+    private static func carried(_ dev: [String: Any]) -> [String: Any]? {
+        var comps: [String: Any] = [:]
+        var any = false
+        for comp in dev["components"] as? [[String: Any]] ?? [] {
+            guard let cid = comp["id"] as? String else { continue }
+            var caps: [String: Any] = [:]
+            for c in comp["capabilities"] as? [[String: Any]] ?? [] {
+                guard let id = c["id"] as? String, let status = c["status"] as? [String: Any] else { continue }
+                caps[id] = status
+                any = true
+            }
+            comps[cid] = caps
+        }
+        return any ? ["components": comps] : nil
+    }
+
+    /// A device as the list describes it, without the status and health that came along (kept elsewhere).
+    private static func bare(_ dev: [String: Any]) -> [String: Any] {
+        var dev = dev
+        dev["healthState"] = nil
+        if let comps = dev["components"] as? [[String: Any]] {
+            dev["components"] = comps.map { comp -> [String: Any] in
+                var comp = comp
+                if let caps = comp["capabilities"] as? [[String: Any]] {
+                    comp["capabilities"] = caps.map { c -> [String: Any] in
+                        var c = c
+                        c["status"] = nil
+                        return c
                     }
                 }
-                roomNames = rooms
-                listedAt = Date()
+                return comp
+            }
+        }
+        return dev
+    }
+
+    /// The locks SmartThings lists more than once (the same label and the same capabilities: one lock, linked
+    /// twice), each group's device ids in SmartThings' order.
+    private func doubles(_ known: [[String: Any]]) -> [[String]] {
+        var groups: [String: [String]] = [:]
+        var order: [String] = []
+        for dev in known {
+            guard let id = dev["deviceId"] as? String, caps(dev).contains("lock") else { continue }
+            let label = ((dev["label"] as? String) ?? (dev["name"] as? String) ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+            let same = label + "|" + allCaps(dev).sorted().joined(separator: ",")
+            if groups[same] == nil { order.append(same) }
+            groups[same, default: []].append(id)
+        }
+        return order.compactMap { groups[$0] }.filter { $0.count > 1 }
+    }
+
+    /// Of a lock listed more than once, the one to show: one SmartThings says it can reach before one it says it
+    /// can't, then the one whose health SmartThings updated last (the first in its order when that doesn't settle it).
+    private func shown(of group: [String]) -> String {
+        func rank(_ id: String) -> (Int, Date) {
+            let health = healthKept["st:" + id]
+            return (Self.online(health) == true ? 1 : 0, (health?["lastUpdatedDate"] as? String).flatMap(Self.date) ?? .distantPast)
+        }
+        var best = group[0], bestRank = rank(group[0])
+        for id in group.dropFirst() {
+            let r = rank(id)
+            if r > bestRank { best = id; bestRank = r }
+        }
+        return best
+    }
+
+    /// What a room sensor has and nothing more (an ecobee's: its temperature, whether anyone is there).
+    private static let roomSensor: Set<String> = ["temperatureMeasurement", "relativeHumidityMeasurement", "motionSensor", "occupancySensor",
+                                                  "presenceSensor", "battery", "healthCheck", "refresh"]
+
+    /// SmartThings has had it offline for days and it has reported nothing since: really gone (unplugged, off the
+    /// Wi‑Fi), not just switched off for the night.
+    private func dormant(_ key: String, _ now: Date) -> Bool {
+        guard let status = raw[key], let health = healthKept[key], Self.reaches(health, status) == false else { return false }
+        let since = (health["lastUpdatedDate"] as? String).flatMap(Self.date) ?? .distantPast
+        return now.timeIntervalSince(max(since, Self.newestDate(status) ?? .distantPast)) > Self.longGone
+    }
+
+    /// Whether a device's status, and its health with it, are asked for on this round where each device is a call of
+    /// its own (see "How often SmartThings is asked"). [was]: the device as it was last shown.
+    private func plan(for dev: [String: Any], key: String, full: Bool, inUse: Bool, was: HomeDevice?, homeThermostat: Bool, homeSensors: Bool,
+                      now: Date) -> (status: Bool, health: Bool) {
+        if full { return (true, true) }
+        let c = caps(dev)
+        // Nobody is looking (the Mac that sends the alerts, its windows shut): only what can finish a cycle.
+        guard inUse || Self.machines.contains(where: { c.contains($0.legacy) || c.contains($0.modern) }) else { return (false, false) }
+        let statusAge = statusAt[key].map { now.timeIntervalSince($0) } ?? .infinity
+        let healthAge = healthAt[key].map { now.timeIntervalSince($0) } ?? .infinity
+        // Apple Home already supplies it (the ecobee and its room sensors come through both): read once an hour, so
+        // what SmartThings says of it isn't old for ever. Its status says whether it's connected; health isn't asked.
+        if let was, (was.kind == .thermostat && homeThermostat) || (was.kind == .sensor && homeSensors && c.isSubset(of: Self.roomSensor)) {
+            return (statusAge >= Self.slowEvery, false)
+        }
+        // Gone for days: looked at once an hour (anything it reports shows it's back), its health four times a day.
+        if dormant(key, now) { return (statusAge >= Self.slowEvery, healthAge >= 6 * 3600) }
+        // Health once an hour while someone may be looking. With nobody looking it's only asked of a machine that has
+        // reported nothing for days, to learn whether it's gone.
+        let quiet = raw[key].flatMap { Self.newestDate($0) }.map { now.timeIntervalSince($0) > Self.longGone } ?? false
+        return (true, (inUse || quiet) && healthAge >= Self.slowEvery)
+    }
+
+    private func load(full: Bool) async {
+        let now = Self.now()
+        defer { roundAt = Self.now() }
+        let inUse = self.inUse
+        /// What the list itself said of each device (its status and health came with it), by device id.
+        var carried: [String: Reading] = [:]
+        let listDue = full || devices.isEmpty || (listedAt.map { now.timeIntervalSince($0) >= Self.slowEvery } ?? true)
+        let whole = wholeList(now)
+        if listDue || whole {
+            let at = Date()
+            do {
+                let items = try await twice { try await self.list(whole: whole) }
+                // Signed out while it was read: nothing comes back.
+                guard connected else { return }
+                devices = items.map(Self.bare)
+                if listDue { listedAt = now }
+                for dev in items {
+                    guard let id = dev["deviceId"] as? String else { continue }
+                    let health = dev["healthState"] as? [String: Any]
+                    if let health {
+                        healthKept["st:" + id] = health
+                        healthAt["st:" + id] = now
+                    }
+                    if let status = Self.carried(dev) { carried[id] = Reading(at: at, health: health, status: status, failure: nil) }
+                }
+                // The answer left the statuses out: each device is asked on its own from here (the whole list is tried
+                // again tomorrow).
+                if whole, carried.isEmpty, items.contains(where: { !Self.isPhone($0) }) { oneByOneUntil = now.addingTimeInterval(86_400) }
+                // Rooms need r:locations:*; without it devices just have no room. They change rarely: asked once a
+                // day, and when someone asks for everything.
+                if full || (roomsAt.map { now.timeIntervalSince($0) >= 86_400 } ?? true) {
+                    roomsAt = now
+                    if let locations = (try? await call("GET", "/locations"))?["items"] as? [[String: Any]] {
+                        var rooms: [String: String] = [:]
+                        for loc in locations {
+                            guard let lid = loc["locationId"] as? String else { continue }
+                            for room in (try? await call("GET", "/locations/\(lid)/rooms"))?["items"] as? [[String: Any]] ?? [] {
+                                if let rid = room["roomId"] as? String, let n = room["name"] as? String { rooms[rid] = n }
+                            }
+                        }
+                        roomNames = rooms
+                    }
+                }
             } catch {
-                // Keep the list it had; with none there's nothing to read.
-                listFailure = error.localizedDescription
+                // Told to wait, or access stopped: it's said (`rest`), and what's shown stays exactly as it was.
+                guard resting() == nil else { return }
+                let failure = error.localizedDescription
+                if self.error != failure { self.error = failure }
+                // Nothing read yet since the app opened: the appliances kept from last time don't show as they
+                // were then (a washer still "Running", a door still "Locked"), but as not responding until SmartThings
+                // answers (their pages say why). Otherwise they stay as they last read, and it's tried again soon.
                 if devices.isEmpty {
-                    self.error = listFailure
-                    // Nothing read yet since the app opened: the appliances kept from last time don't show as they
-                    // were then (a washer still "Running"), but as not responding until SmartThings answers.
                     let kept = AccessoryStore.shared.fromSmartThings
                     let dimmed = kept.map { $0.reachable ? Self.offline($0) : $0 }
                     if dimmed != kept { AccessoryStore.shared.fromSmartThings = dimmed }
-                    return
                 }
+                return
             }
         }
         // A phone SmartThings follows for presence isn't one of the house's devices: not read, not listed.
         let known = devices.filter { !Self.isPhone($0) }
-        if full { for phone in devices where Self.isPhone(phone) { record(phone, nil) } }
-        var out: [HomeDevice] = []
-        var readAt: [String: Date] = [:]
-        var failures = 0
-        var lastFailure: String?
-        let before = AccessoryStore.shared.fromSmartThings
-        let beforeByID = Dictionary(before.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-        // Every appliance read together (four at a time), then taken in the list's order, as when they were read one
-        // by one.
-        let answers = await readings(known.compactMap { $0["deviceId"] as? String })
+        if listDue { for phone in devices where Self.isPhone(phone) { record(phone, nil, left: "a phone SmartThings follows") } }
+
+        // Health that didn't come with the list and has to be known before the reads: of a lock listed twice (to
+        // choose the one to show), and of anything whose status the list carried without its health.
+        let groups = doubles(known)
+        let grouped = Set(groups.joined())
+        for dev in known {
+            guard let id = dev["deviceId"] as? String, carried[id]?.health == nil, grouped.contains(id) || carried[id] != nil else { continue }
+            let age = healthAt["st:" + id].map { now.timeIntervalSince($0) }
+            if let age, !(age >= Self.slowEvery && (full || inUse)) { continue }
+            healthAt["st:" + id] = now
+            if let health = await healthAnswer(id) {
+                healthKept["st:" + id] = health
+                if carried[id] != nil { carried[id]?.health = health }
+            }
+        }
+        guard connected else { return }
+        // The same lock listed twice shows once.
+        var hidden = Set<String>()
+        for group in groups {
+            let keep = shown(of: group)
+            hidden.formUnion(group.filter { $0 != keep })
+        }
+        twins = hidden
+
+        // The devices the list didn't carry, each asked on its own: the ones due (`plan`), four at a time.
+        let was = Dictionary(AccessoryStore.shared.fromSmartThings.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let home = AccessoryStore.shared.fromHome
+        let homeThermostat = home.contains { $0.kind == .thermostat && $0.reachable }
+        let homeSensors = home.contains { $0.kind == .sensor && $0.reachable }
+        var asks: [(id: String, health: Bool)] = []
+        for dev in known {
+            guard let id = dev["deviceId"] as? String, !hidden.contains(id), carried[id] == nil else { continue }
+            let p = plan(for: dev, key: "st:" + id, full: full, inUse: inUse, was: was["st:" + id], homeThermostat: homeThermostat,
+                         homeSensors: homeSensors, now: now)
+            if p.status { asks.append((id, p.health)) }
+        }
+        let answers = await readings(asks)
         // Signed out while they were read: nothing comes back.
         guard connected else { return }
+
+        var out: [HomeDevice] = []
+        var read = 0, failures = 0
+        var lastFailure: String?
+        // What's shown now, looked up after the reads: anything a command changed while they were out is in it.
+        let before = Dictionary(AccessoryStore.shared.fromSmartThings.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let waiting = resting() != nil
         for dev in known {
-            guard let id = dev["deviceId"] as? String, let r = answers[id] else { continue }
+            guard let id = dev["deviceId"] as? String else { continue }
             let key = "st:" + id
+            if hidden.contains(id) {
+                if listDue { record(dev, nil, health: healthKept[key], left: "the same lock listed twice (the other one is shown)") }
+                continue
+            }
             let caps = allCaps(dev)
             if capabilities[key] != caps { capabilities[key] = caps }
-            readAt[key] = r.at
-            if full { record(dev, r) }
-            let online = r.online
+            let old = before[key]
+            guard let r = carried[id] ?? answers[id] else {
+                // Not asked this time: it stays as it last read.
+                if let old { out.append(old) }
+                continue
+            }
+            read += 1
+            if let health = r.health {
+                healthKept[key] = health
+                healthAt[key] = now
+            } else if r.askedHealth {
+                healthAt[key] = now
+            }
+            let health = healthKept[key]
+            if listDue { record(dev, r, health: health) }
             guard let status = r.status else {
-                // Couldn't read it this time: keep what it last said (never a false "done" or "Idle"),
-                // unless SmartThings says it has gone offline, or it hasn't said anything since the app opened (what's
-                // kept is from last time).
+                // Couldn't read it this time: keep what it last said (never a false "done" or "Idle"), unless
+                // SmartThings says it has gone offline, or it hasn't said anything since the app opened (what's kept
+                // is from last time). Told to wait: it stays as it was, whatever that is.
                 failures += 1
                 lastFailure = r.failure
-                if let old = beforeByID[key] {
-                    out.append(online == false || raw[key] == nil ? Self.offline(old) : old)
+                if let old {
+                    let gone = raw[key].map { Self.reaches(health, $0) == false } ?? true
+                    out.append(gone && !waiting ? Self.offline(old) : old)
                 }
                 continue
             }
-            if let until = holdUntil[key], until > .now, let current = beforeByID[key] {
-                out.append(current)   // a command's re-read owns it right now
+            statusAt[key] = now
+            // A command's re-read owns it right now, or has read it since this round did (a round that read it a
+            // moment before the command landed would put the old state back): its word stands, in the tile and in
+            // what its page reads, and nothing is made of the older one.
+            if let old, (holdUntil[key].map { $0 > Date() } ?? false) || (changedAt[key] ?? .distantPast) > r.at {
+                out.append(old)
                 continue
             }
             // Kept only when it says something new: open pages read it, and most rounds change nothing.
             let same = raw[key].map { NSDictionary(dictionary: $0).isEqual(to: status) } ?? false
             if !same { raw[key] = status }
-            if let d = make(dev, status, online: online) {
-                notifyIfFinished(d)
+            if let d = make(dev, status, health: health) {
+                settle(d, status)
+                notifyIfFinished(d, status)
                 out.append(d)
             }
         }
-        // Anything a command's re-read updated while this went round keeps the newer word.
-        let latest = Dictionary(AccessoryStore.shared.fromSmartThings.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-        out = out.map { d in
-            let held = (holdUntil[d.id].map { $0 > .now } ?? false)
-            let newer = (changedAt[d.id] ?? .distantPast) > (readAt[d.id] ?? .distantFuture)
-            guard held || newer, let current = latest[d.id] else { return d }
-            return current
+        // Told to wait partway through: that's what is said.
+        if !waiting {
+            let problem = failures > 0 && failures == read ? lastFailure : nil
+            if error != problem { error = problem }
         }
-        let problem = listFailure ?? (failures > 0 && failures == known.count ? lastFailure : nil)
-        if error != problem { error = problem }
         // Only a real change reaches Home (most rounds change nothing).
         if AccessoryStore.shared.fromSmartThings != out { AccessoryStore.shared.fromSmartThings = out }
     }
 
-    /// One appliance's health and status, read together.
+    /// One appliance's status, and its health when that was asked for too.
     private struct Reading: @unchecked Sendable {
         /// When the reads began (a command's re-read after this keeps its newer word).
         var at: Date
-        var online: Bool?
-        /// SmartThings' whole answer about its health (its state, and since when), for the device log.
+        /// SmartThings' whole answer about its health (its state, and since when); nil when it wasn't asked this
+        /// time (what it last said stands) or didn't answer.
         var health: [String: Any]?
+        var askedHealth = false
         var status: [String: Any]?
         /// Why the status couldn't be read.
         var failure: String?
     }
 
-    /// Reads one appliance's health and status at the same time.
-    private func reading(_ id: String) async -> Reading {
+    /// Reads one appliance's status, and with [health] its health at the same time.
+    private func reading(_ id: String, health wanted: Bool) async -> Reading {
         let at = Date()
-        async let asked = healthAnswer(id)
+        async let asked = healthIf(wanted, id)
         do {
-            let status = try await call("GET", "/devices/\(id)/status")
-            let health = await asked
-            return Reading(at: at, online: Self.online(health), health: health, status: status, failure: nil)
+            let status = try await twice { try await self.call("GET", "/devices/\(id)/status") }
+            return Reading(at: at, health: await asked, askedHealth: wanted, status: status, failure: nil)
         } catch {
-            let health = await asked
-            return Reading(at: at, online: Self.online(health), health: health, status: nil, failure: error.localizedDescription)
+            var health = await asked
+            // Its status can't be read: whether SmartThings can reach it at all is asked now.
+            if !wanted, resting() == nil { health = await healthAnswer(id) }
+            return Reading(at: at, health: health, askedHealth: true, status: nil, failure: error.localizedDescription)
         }
     }
 
-    /// Every appliance's health and status, four appliances at a time (one after another, a house full of them
-    /// took several seconds a round), by device id.
-    private func readings(_ ids: [String]) async -> [String: Reading] {
+    private func healthIf(_ wanted: Bool, _ id: String) async -> [String: Any]? {
+        wanted ? await healthAnswer(id) : nil
+    }
+
+    /// The status (and health, where asked) of each of [asks], four appliances at a time (one after another, a house
+    /// full of them took several seconds a round), by device id.
+    private func readings(_ asks: [(id: String, health: Bool)]) async -> [String: Reading] {
         await withTaskGroup(of: (String, Reading).self, returning: [String: Reading].self) { group in
             var out: [String: Reading] = [:]
-            var waiting = ids[...]
+            var waiting = asks[...]
             for _ in 0..<4 {
-                guard let id = waiting.popFirst() else { break }
+                guard let ask = waiting.popFirst() else { break }
                 group.addTask {
-                    let got = await self.reading(id)
-                    return (id, got)
+                    let got = await self.reading(ask.id, health: ask.health)
+                    return (ask.id, got)
                 }
             }
             while let (id, r) = await group.next() {
                 out[id] = r
                 if let next = waiting.popFirst() {
                     group.addTask {
-                        let got = await self.reading(next)
-                        return (next, got)
+                        let got = await self.reading(next.id, health: next.health)
+                        return (next.id, got)
                     }
                 }
             }
@@ -462,22 +902,28 @@ final class SmartThings {
         }
     }
 
-    /// Whether SmartThings can reach the appliance right now (nil when it can't say).
-    private func health(_ id: String) async -> Bool? {
-        Self.online(await healthAnswer(id))
-    }
-
     /// SmartThings' answer about a device's health: its state and when that last changed.
     private func healthAnswer(_ id: String) async -> [String: Any]? {
         try? await call("GET", "/devices/\(id)/health")
     }
 
+    /// What SmartThings says of a device's health, as it stands (nil when it doesn't say).
     private static func online(_ health: [String: Any]?) -> Bool? {
         switch (health?["state"] as? String)?.uppercased() {
         case "ONLINE": return true
         case "OFFLINE": return false
         default: return nil
         }
+    }
+
+    /// Whether SmartThings can reach a device, by its health and its status together (nil when its health doesn't
+    /// say). Its "offline" isn't believed when the device has reported something since the time SmartThings says it
+    /// dropped off: the family's Yale lock is "offline since Tuesday" there and was still reporting on Friday.
+    private static func reaches(_ health: [String: Any]?, _ status: [String: Any]) -> Bool? {
+        guard let online = online(health) else { return nil }
+        if online { return true }
+        if let since = (health?["lastUpdatedDate"] as? String).flatMap(date), let last = newestDate(status), last > since { return true }
+        return false
     }
 
     /// A phone or watch SmartThings follows to know who's home ("iPhone"): not one of the house's devices.
@@ -491,8 +937,8 @@ final class SmartThings {
 
     /// A device as SmartThings itself describes it, for the device log (`DeviceLog`): what kind of thing it says it
     /// is, every capability of every part, whether SmartThings can reach it and since when, when it last reported
-    /// anything, and what Woodruff shows for it.
-    private func record(_ dev: [String: Any], _ r: Reading?) {
+    /// anything, and what Woodruff shows for it. [left]: why it isn't listed at all.
+    private func record(_ dev: [String: Any], _ r: Reading?, health: [String: Any]? = nil, left: String? = nil) {
         guard let id = dev["deviceId"] as? String else { return }
         let name = (dev["label"] as? String) ?? (dev["name"] as? String) ?? "?"
         var says: [String] = []
@@ -506,43 +952,52 @@ final class SmartThings {
             let caps = (comp["capabilities"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
             return "\(comp["id"] as? String ?? "?")[\(caps.joined(separator: ","))]"
         }.joined(separator: " ")
-        guard let r else {
-            DeviceLog.note("SmartThings", id, steady: "\(name) | \(says.joined(separator: " ")) | \(parts) | not listed: a phone SmartThings follows")
+        let head = "\(name) | \(says.joined(separator: " ")) | \(parts)"
+        let state = health?["state"] as? String ?? "not answered"
+        let since = health?["lastUpdatedDate"] as? String ?? "?"
+        if let left {
+            DeviceLog.note("SmartThings", id, steady: head + (health == nil ? "" : " | health \(state)") + " | not listed: \(left)",
+                           now: health == nil ? "" : "health since \(since)")
             return
         }
-        let state = r.health?["state"] as? String ?? "not answered"
+        guard let r else { return }
         var shown = "status not read (\(r.failure ?? "?"))"
         var words = ""
-        if let st = r.status, let d = make(dev, st, online: r.online) {
+        if let st = r.status, let d = make(dev, st, health: health) {
             shown = "shows as \(d.kind.rawValue)" + (d.reachable ? "" : ", not reachable")
+            // Shown as there though SmartThings says it's offline: why.
+            if d.reachable, Self.online(health) == false {
+                shown += Self.reaches(health, st) == true ? " (it has reported since SmartThings said it went offline)" : " (switched off)"
+            }
             words = " | says \"\(d.status)\""
         }
-        let since = r.health?["lastUpdatedDate"] as? String ?? "?"
-        let last = r.status.flatMap { Self.newest($0) } ?? "?"
-        DeviceLog.note("SmartThings", id, steady: "\(name) | \(says.joined(separator: " ")) | \(parts) | health \(state) | \(shown)",
-                       now: "health since \(since) | last value \(last)\(words)")
+        let last = r.status.flatMap { Self.newestDate($0) }.map { ISO8601DateFormatter.plain.string(from: $0) } ?? "?"
+        DeviceLog.note("SmartThings", id, steady: "\(head) | health \(state) | \(shown)", now: "health since \(since) | last value \(last)\(words)")
     }
 
     /// The latest time any value in a status was reported.
-    private static func newest(_ status: Any) -> String? {
-        var best: String?
+    private static func newestDate(_ status: [String: Any]) -> Date? {
+        // Most of a status's values carry the same few times: each is read as a date once.
+        var stamps = Set<String>()
         func walk(_ v: Any) {
             if let d = v as? [String: Any] {
-                if let t = d["timestamp"] as? String, t > (best ?? "") { best = t }
+                if let t = d["timestamp"] as? String { stamps.insert(t) }
                 for x in d.values { walk(x) }
             } else if let a = v as? [Any] {
                 for x in a { walk(x) }
             }
         }
         walk(status)
-        return best
+        return stamps.compactMap(date).max()
     }
 
-    /// An appliance that has dropped off: nothing it last said about a cycle still holds.
+    /// An appliance that has dropped off: a cycle it was in the middle of may be over or not, so nothing it last said
+    /// about one still holds. One it had already stopped stays stopped (a cycle that ended as the machine switched
+    /// itself off is still told).
     private static func offline(_ d: HomeDevice) -> HomeDevice {
         var d = d
         d.reachable = false
-        d.machineState = nil
+        d.machineState = d.machineState == "stop" ? "stop" : nil
         d.endsAt = nil
         d.alert = false
         d.status = "Offline"
@@ -557,12 +1012,24 @@ final class SmartThings {
         case attribute(cap: String, attr: String, component: String, value: String)
     }
 
-    /// Reads one device again (its page or the thermostat controls are open). Takes the app's id ("st:…").
-    func refresh(device key: String) async {
+    /// Each device whose page has been asking for it: since when (in one sitting), and when it last asked.
+    @ObservationIgnored private var sitting: [String: (since: Date, last: Date)] = [:]
+
+    /// Reads one device again (its page or the thermostat controls are open). Takes the app's id ("st:…"). A page
+    /// may ask as often as it likes: the device is read at most every 30 seconds, and every five minutes once the page
+    /// has been open for ten (one left open would otherwise ask round the clock). [asked]: someone pulled to refresh.
+    func refresh(device key: String, asked: Bool = false) async {
         let id = key.hasPrefix("st:") ? String(key.dropFirst(3)) : key
+        let key = "st:" + id
         // A command on its way owns the tile (its own re-reads follow it): a look now could read the appliance a
         // moment before it took the change and put the old value back for a few seconds.
-        if let until = holdUntil["st:" + id], until > .now { return }
+        if let until = holdUntil[key], until > .now { return }
+        let now = Self.now()
+        let since = sitting[key].flatMap { now.timeIntervalSince($0.last) < 60 ? $0.since : nil } ?? now
+        sitting[key] = (since, now)
+        let gap = asked ? 5 : now.timeIntervalSince(since) > 600 ? 300 : Self.pageEvery
+        if let at = statusAt[key], now.timeIntervalSince(at) < gap { return }
+        guard resting(now) == nil else { return }
         await reread(id)
     }
 
@@ -570,24 +1037,50 @@ final class SmartThings {
     /// only takes the answer once the appliance agrees (or on the last try); says whether it agreed.
     @discardableResult
     func reread(_ id: String, expect: Expect = .nothing, last: Bool = true) async -> Bool {
+        await look(id, expect: expect, last: last) == .agreed
+    }
+
+    /// What a look at one appliance found: it says what was expected, it says something else, or it couldn't be read.
+    private enum Look { case agreed, differs, unread }
+
+    private func look(_ id: String, expect: Expect = .nothing, last: Bool = true) async -> Look {
         let key = "st:" + id
-        guard let dev = devices.first(where: { ($0["deviceId"] as? String) == id }), !Self.isPhone(dev) else { return false }
-        // Its health asked alongside its status (the tile waited for one, then the other).
-        async let reachable = health(id)
-        guard let status = try? await call("GET", "/devices/\(id)/status") else { return false }
-        let online = await reachable
-        guard let d = make(dev, status, online: online) else { return false }
+        guard let dev = devices.first(where: { ($0["deviceId"] as? String) == id }), !Self.isPhone(dev), !twins.contains(id) else { return .unread }
+        // Its health stands from the last time it was asked; when that's an hour ago (or never), it's asked alongside
+        // its status (the tile waited for one, then the other).
+        let now = Self.now()
+        let wantsHealth = healthAt[key].map { now.timeIntervalSince($0) >= Self.slowEvery } ?? true
+        async let asked = healthIf(wantsHealth, id)
+        let status = try? await call("GET", "/devices/\(id)/status")
+        if wantsHealth {
+            healthAt[key] = now
+            if let health = await asked { healthKept[key] = health }
+        }
+        guard let status else { return .unread }
+        statusAt[key] = now
+        guard let d = make(dev, status, health: healthKept[key]) else { return .unread }
         let agrees = matches(expect, d, status)
-        guard agrees || last else { return false }
+        guard agrees || last else { return .differs }
         // Only a real change reaches the pages that read it.
         let same = raw[key].map { NSDictionary(dictionary: $0).isEqual(to: status) } ?? false
         if !same { raw[key] = status }
         changedAt[key] = Date()
-        notifyIfFinished(d)
+        settle(d, status)
+        notifyIfFinished(d, status)
         var list = AccessoryStore.shared.fromSmartThings
         if let i = list.firstIndex(where: { $0.id == key }) { list[i] = d } else { list.append(d) }
         if AccessoryStore.shared.fromSmartThings != list { AccessoryStore.shared.fromSmartThings = list }
-        return agrees
+        return agrees ? .agreed : .differs
+    }
+
+    /// A change SmartThings took that the appliance hadn't shown when its looks ran out (`perform`): once it does
+    /// show it, the note saying it hadn't goes.
+    @ObservationIgnored private var unmet: [String: Expect] = [:]
+
+    private func settle(_ d: HomeDevice, _ status: [String: Any]) {
+        guard let expect = unmet[d.id], matches(expect, d, status) else { return }
+        unmet[d.id] = nil
+        commandError[d.id] = nil
     }
 
     private func matches(_ expect: Expect, _ d: HomeDevice, _ status: [String: Any]) -> Bool {
@@ -625,6 +1118,52 @@ final class SmartThings {
 
     func has(_ deviceID: String, _ cap: String, in component: String = "main") -> Bool {
         capabilities[deviceID]?.contains(component == "main" ? cap : "\(component)/\(cap)") == true
+    }
+
+    /// The values a setting can take: plain words, or Samsung's objects. A washer's or dryer's cycles are listed by
+    /// bare code ("1C") while the cycle it's on reads "Table_02_Course_1C": they're given as "Course_1C".
+    func options(_ deviceID: String, _ cap: String, _ supported: String, in component: String = "main") -> [String] {
+        guard let v = read(deviceID, cap, supported, in: component) else { return [] }
+        if let list = v as? [String] { return list }
+        guard let objects = v as? [[String: Any]] else { return [] }
+        return objects.compactMap { o -> String? in
+            if let code = o["cycle"] as? String { return code.contains("Course_") ? code : "Course_" + code }
+            return (o["course"] ?? o["mode"] ?? o["value"]) as? String
+        }
+    }
+
+    /// Whether [option] is the one the appliance is on ("Course_1C" is, when it reads "Table_02_Course_1C").
+    nonisolated static func isCurrent(_ option: String, _ current: String?) -> Bool {
+        guard let current else { return false }
+        return option == current || (option.hasPrefix("Course_") && current.hasSuffix("_" + option))
+    }
+
+    /// What the appliance reads once it has taken [option]: a cycle reads with its table in front
+    /// ("Course_1C" → "Table_02_Course_1C"), anything else as it is.
+    func reads(_ option: String, _ deviceID: String, _ cap: String, _ attr: String, in component: String = "main") -> String {
+        guard option.hasPrefix("Course_") else { return option }
+        if let table = (read(deviceID, cap, "referenceTable", in: component) as? [String: Any])?["id"] as? String, !table.isEmpty {
+            return table + "_" + option
+        }
+        if let current = read(deviceID, cap, attr, in: component) as? String, let r = current.range(of: "_Course_") {
+            return String(current[..<r.lowerBound]) + "_" + option
+        }
+        return option
+    }
+
+    /// The limits the appliance itself gives for one of its temperatures ("coolingSetpointRange": 34 to 44, in steps
+    /// of 1, °F), when its status has them.
+    func limits(_ deviceID: String, _ cap: String, _ attr: String, in component: String = "main") -> (range: ClosedRange<Double>, step: Double?, unit: String?)? {
+        guard let v = read(deviceID, cap, attr + "Range", in: component) as? [String: Any],
+              let low = (v["minimum"] as? NSNumber)?.doubleValue, let high = (v["maximum"] as? NSNumber)?.doubleValue, low < high else { return nil }
+        let step = (v["step"] as? NSNumber)?.doubleValue
+        return (low...high, step.flatMap { $0 > 0 ? $0 : nil }, unit(deviceID, cap, attr + "Range", in: component))
+    }
+
+    /// The temperature a tap on − or + leads to: a step from [value], kept within [range] (an idle oven reads 0, and
+    /// + goes to the lowest it can be set to rather than to 5).
+    nonisolated static func stepped(_ value: Double, by step: Double, in range: ClosedRange<Double>) -> Double {
+        min(range.upperBound, max(range.lowerBound, value + step))
     }
 
     /// Writes a value into the appliance's last status straight away (a tapped setting shows at once).
@@ -732,12 +1271,14 @@ final class SmartThings {
         return mins >= 60 ? "\(mins / 60) h \(mins % 60) min left" : "\(mins) min left"
     }
 
-    private func make(_ dev: [String: Any], _ st: [String: Any], online: Bool?) -> HomeDevice? {
+    /// The device as Woodruff shows it, from its status and what SmartThings last said of its health.
+    private func make(_ dev: [String: Any], _ st: [String: Any], health: [String: Any]?) -> HomeDevice? {
         guard let id = dev["deviceId"] as? String else { return nil }
         let c = caps(dev)
         let name = (dev["label"] as? String) ?? (dev["name"] as? String) ?? "Samsung"
         let ocfType = (dev["ocf"] as? [String: Any])?["ocfDeviceType"] as? String ?? ""
         var d = HomeDevice(id: "st:" + id, name: name, source: "smartthings", kind: .appliance, zone: (dev["roomId"] as? String).flatMap { roomNames[$0] }, status: "")
+        let online = Self.reaches(health, st)
         d.reachable = online ?? ((value(st, "healthCheck", "DeviceWatch-DeviceStatus") as? String).map { $0 != "offline" } ?? true)
         // Without the capability there's nothing to switch on at the appliance: let it try (SmartThings will say if not).
         if let rc = value(st, "remoteControlStatus", "remoteControlEnabled") {
@@ -758,21 +1299,41 @@ final class SmartThings {
                 d.endsAt = Date().addingTimeInterval(left)
             }
             let finished = job.map { ["finish", "finished"].contains($0) } ?? false
+            // A washer, dryer or dishwasher that is simply switched off: SmartThings calls that "offline" too, as it
+            // does one that's unplugged. Switched off and not in a cycle when it last reported, and that within the
+            // last few days, it's off, not a fault (nothing can be started on it from here until it's switched on).
+            // Offline for longer, or a fridge or an oven (which don't switch off), it's gone.
+            if online == false, [.washer, .dryer, .dishwasher].contains(m.kind), d.isOn == false, state != "run", state != "pause",
+               let last = Self.newestDate(st), Self.now().timeIntervalSince(last) < Self.longGone {
+                d.reachable = true
+                d.remoteControl = false
+            }
+            // An oven's door (the machines that say).
+            let doorOpen = (value(st, "samsungce.doorState", "doorState") as? String) == "open"
             switch state {
             case "run":
                 var s = m.word
                 if let job, !["none", "finish", "finished"].contains(job) { s = Self.jobWords(job) }
+                if doorOpen { s += " · Door Open" }
+                // How hot the oven is now (the temperature it's set to is in its settings); 0 is an oven that doesn't say.
+                if m.kind == .oven, let t = celsius(st, "main"), ((value(st, "temperatureMeasurement", "temperature") as? NSNumber)?.doubleValue ?? 0) > 0 {
+                    s += " · " + temperatureText(t)
+                }
                 if let end = d.endsAt, end > .now { s += " · " + Self.timeLeft(end) }
                 d.status = s
-            case "pause": d.status = "Paused"
-            default: d.status = finished ? "Finished" : (d.isOn == false ? "Off" : "Idle")
+            case "pause": d.status = "Paused" + (doorOpen ? " · Door Open" : "")
+            default: d.status = (finished ? "Finished" : (d.isOn == false ? "Off" : "Idle")) + (doorOpen ? " · Door Open" : "")
             }
         } else if c.contains("refrigeration") || c.contains("custom.fridgeMode") || ocfType.contains("refrigerator") {
             d.kind = .fridge
             var bits: [String] = []
             if let f = celsius(st, "cooler") ?? celsius(st, "main") { bits.append("Fridge \(temperatureText(f))") }
             if let z = celsius(st, "freezer") { bits.append("Freezer \(temperatureText(z))") }
-            if (value(st, "contactSensor", "contact") as? String) == "open" { bits.insert("Door Open", at: 0); d.alert = true }
+            // A door open on any part of it (Samsung's report theirs part by part: the fridge, the freezer, the
+            // drawer), leaving out the parts this model doesn't have.
+            let absent = Set(value(st, "custom.disabledComponents", "disabledComponents") as? [String] ?? [])
+            let parts = (st["components"] as? [String: Any] ?? [:]).keys.filter { !absent.contains($0) }
+            if parts.contains(where: { (value(st, "contactSensor", "contact", in: $0) as? String) == "open" }) { bits.insert("Door Open", at: 0); d.alert = true }
             d.status = bits.isEmpty ? "On" : bits.joined(separator: " · ")
         } else if c.contains("robotCleanerMovement") {
             d.kind = .vacuum
@@ -800,13 +1361,18 @@ final class SmartThings {
             d.coolTo = celsius(st, "main", "thermostatCoolingSetpoint", "coolingSetpoint") ?? celsius(st, "main", "thermostat", "coolingSetpoint")
             let reported = (value(st, "thermostatMode", "thermostatMode") ?? value(st, "thermostat", "thermostatMode")) as? String
             // "emergency heat", "auxheatonly" → heat (what the controls offer).
-            let mode = reported.map { m -> String in
+            func plain(_ m: String) -> String {
                 let l = m.lowercased()
                 return l.contains("heat") ? "heat" : l.hasPrefix("auto") ? "auto" : l
             }
+            let mode = reported.map(plain)
             d.thermostatMode = mode
-            let supported = (value(st, "thermostatMode", "supportedThermostatModes") ?? value(st, "thermostat", "supportedThermostatModes")) as? [String]
-            d.modes = (supported ?? []).map { $0.lowercased() }
+            // The modes it offers, in the same words (an ecobee lists "auxheatonly" and no "heat": without this its
+            // controls had no Heat), each once, and the one it's in among them.
+            let supported = (value(st, "thermostatMode", "supportedThermostatModes") ?? value(st, "thermostat", "supportedThermostatModes")) as? [String] ?? []
+            var offered: [String] = []
+            for m in supported.map(plain) + (supported.isEmpty ? [] : [mode].compactMap { $0 }) where !offered.contains(m) { offered.append(m) }
+            d.modes = offered
             d.target = mode == "cool" ? d.coolTo : d.heatTo
             let operating = (value(st, "thermostatOperatingState", "thermostatOperatingState") ?? value(st, "thermostat", "thermostatOperatingState")) as? String
             d.action = operating?.lowercased()
@@ -849,17 +1415,63 @@ final class SmartThings {
         return d.reachable ? d : Self.offline(d)
     }
 
-    /// "The washer is done" when a cycle ends while the app is open.
-    private func notifyIfFinished(_ d: HomeDevice) {
-        #if os(iOS) || os(tvOS)
-        ApplianceActivitySync.shared.update(d)
-        #endif
-        guard let now = d.machineState else { return }   // not known this time (or offline): nothing has finished
+    /// When each machine was last seen running, and when that cycle was due to end.
+    @ObservationIgnored private var lastRun: [String: (seen: Date, due: Date?)] = [:]
+
+    /// When a value of the appliance's main part last changed, by SmartThings' own stamp on it.
+    private func stamped(_ status: [String: Any], _ cap: String, _ attr: String) -> Date? {
+        let attribute = (((status["components"] as? [String: Any])?["main"] as? [String: Any])?[cap] as? [String: Any])?[attr] as? [String: Any]
+        return (attribute?["timestamp"] as? String).flatMap(Self.date)
+    }
+
+    /// "The washer is done" when a cycle ends: on the Mac that sends the family's alerts, and wherever the app is
+    /// open. Only for a cycle that ran its course, and only when it has just ended:
+    /// - one that ended as the machine switched itself off is told (its status says stopped, though SmartThings
+    ///   calls a machine that's switched off "offline");
+    /// - one stopped at the machine or in Samsung's app with time still to go isn't "done";
+    /// - one that ended while nothing was looking (the app shut, the Mac asleep) isn't told hours later, when the
+    ///   machine is next switched on.
+    private func notifyIfFinished(_ d: HomeDevice, _ status: [String: Any]) {
+        guard let m = Self.machines.first(where: { $0.kind == d.kind }) else { return }
+        guard let state = d.machineState else {
+            // Not known this time (out of reach in the middle of a cycle): nothing has finished.
+            #if os(iOS) || os(tvOS)
+            ApplianceActivitySync.shared.update(d)
+            #endif
+            return
+        }
+        let now = Self.now()
         let was = lastMachine[d.id]
-        lastMachine[d.id] = now
-        guard was == "run", now == "stop" else { return }
+        lastMachine[d.id] = state
+        if state == "stop" {
+            cycle[d.id] = nil
+        } else {
+            if cycle[d.id]?.state != state { cycle[d.id] = (state, now) }
+            if state == "run" { lastRun[d.id] = (now, d.endsAt) }
+        }
+        // Whether the cycle that has just stopped ran its course (nil: none was seen, so it isn't known), and whether
+        // it stopped just now.
+        var finished: Bool?
+        var justNow = false
+        if state == "stop", was == "run" || was == "pause" {
+            let run = lastRun[d.id]
+            lastRun[d.id] = nil
+            let job = (value(status, m.legacy, m.job) ?? value(status, m.modern, m.job)) as? String ?? ""
+            // When it stopped: SmartThings' stamp on its state, unless that's from before it was last seen running.
+            let stamp = stamped(status, m.legacy, "machineState") ?? stamped(status, m.modern, "operatingState") ?? stamped(status, m.modern, "machineState")
+            let stopped = stamp.flatMap { at in (run.map { at > $0.seen } ?? false) ? at : nil } ?? now
+            // It says it has finished, or it stopped when it was due to (not minutes early: that's someone stopping it).
+            let onTime = run?.due.map { stopped >= $0.addingTimeInterval(-180) && stopped <= $0.addingTimeInterval(600) } ?? false
+            finished = ["finish", "finished"].contains(job) || onTime
+            justNow = run.map { now.timeIntervalSince($0.seen) <= 600 || ($0.due.map { abs(now.timeIntervalSince($0)) <= 600 } ?? false) } ?? false
+        }
+        #if os(iOS) || os(tvOS)
+        ApplianceActivitySync.shared.update(d, finished: finished)
+        #endif
+        guard was == "run", state == "stop" else { return }
         // Stopped from here: not "done".
         if let s = userStopped[d.id], s.timeIntervalSinceNow > -600 { userStopped[d.id] = nil; return }
+        guard finished == true, justNow else { return }
         #if !os(tvOS)
         let c = UNMutableNotificationContent()
         c.title = "\(d.name) is done"
@@ -997,6 +1609,7 @@ final class SmartThings {
             return
         }
         commandError[key] = nil
+        unmet[key] = nil
         pending.insert(key)
         holdUntil[key] = Date().addingTimeInterval(20)
         let seq = (commandSeq[key] ?? 0) + 1
@@ -1012,10 +1625,18 @@ final class SmartThings {
                 // again until it does, and only then, or at the last look, take what it says. A newer command to
                 // the same appliance takes over the looking.
                 let delays: [Double] = [1.5, 2.5, 4, 6]
+                var found = Look.unread
                 for (n, delay) in delays.enumerated() {
                     try? await Task.sleep(for: .seconds(delay))
                     guard self.commandSeq[key] == seq else { break }
-                    if await self.reread(id, expect: expect, last: n == delays.count - 1) { break }
+                    found = await self.look(id, expect: expect, last: n == delays.count - 1)
+                    if found == .agreed { break }
+                }
+                // SmartThings took it, yet at the last look the appliance still says what it said before: that's said
+                // (the tile went back to how it was without a word). It goes once the appliance does show the change.
+                if found == .differs, self.commandSeq[key] == seq {
+                    self.commandError[key] = "SmartThings took that, but \(d.name) hasn’t changed. Try again, or use its own controls."
+                    self.unmet[key] = expect
                 }
             } catch {
                 if self.commandSeq[key] == seq {

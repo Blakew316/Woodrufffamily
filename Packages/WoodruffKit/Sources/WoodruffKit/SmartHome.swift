@@ -90,6 +90,16 @@ public struct SonosPoll: Sendable {
 struct SonosFound: Sendable {
     var host: String
     var rooms: [SonosRoom]
+    /// The Sonos household it says it belongs to ("Sonos_…"), when it said.
+    var household: String? = nil
+    /// Whether those rooms are the family's (`Sonos.isOurs`), not another home's on a Wi‑Fi this device is visiting.
+    var ours = true
+}
+
+/// Asks of one speaker that went unanswered, one after another, and when the last of them was noticed.
+struct SonosMisses: Sendable, Equatable {
+    var count = 0
+    var at: Date? = nil
 }
 
 /// Why a Sonos command didn't work.
@@ -383,6 +393,64 @@ public enum Sonos {
         }
         if answered { r.unreachableSince = nil }   // it answered: it is there after all
         return SonosPoll(room: r, answered: answered, transportAnswered: transportOK)
+    }
+
+    // MARK: Whose speakers they are, and whether one has gone
+
+    /// The Sonos household a speaker belongs to ("Sonos_…"): the same for every speaker set up together, and no
+    /// other home's.
+    static func household(_ host: String) async -> String? {
+        guard let x = try? await soap(host, "/DeviceProperties/Control", "DeviceProperties", "GetHouseholdID"),
+              let id = tag("CurrentHouseholdID", in: x), !id.isEmpty else { return nil }
+        return id
+    }
+
+    /// Every speaker a list of rooms names: the rooms themselves, and the Subs and surrounds inside them.
+    static func ids(_ rooms: [SonosRoom]) -> Set<String> {
+        Set(rooms.map(\.id) + rooms.flatMap { $0.parts.map(\.id) })
+    }
+
+    /// Whether the rooms a speaker listed are the family's, and may replace the ones known here. They are when one of
+    /// the speakers known ([known]: here, or on the family's other devices) is among them ([listed]); when the speaker
+    /// is of the household remembered ([saved], against what it [answered]: the family's speakers all replaced since);
+    /// or when nothing is known yet (the first speakers ever found). Otherwise it's another home's Sonos, on a Wi‑Fi
+    /// this device is visiting: its rooms replaced the family's, here and (synced) on the family's other devices.
+    /// [asked]: someone asked for the speakers to be looked for while none of the known ones answered (a whole new
+    /// Sonos system at home): what's found is taken.
+    static func isOurs(saved: String?, answered: String?, known: Set<String>, listed: Set<String>, asked: Bool = false) -> Bool {
+        if !known.isDisjoint(with: listed) { return true }
+        if let saved, let answered, saved == answered { return true }
+        if known.isEmpty && saved == nil { return true }
+        return asked
+    }
+
+    /// One more ask of a speaker went unanswered: [m] with it counted, unless the ask began before the last miss was
+    /// noticed ([began] earlier than `m.at`). Asks overlap (the one after a command, the regular one a moment later),
+    /// and each of them waiting out the same few seconds' silence used to count: one stall on the Wi‑Fi was "two in a
+    /// row", and the room was Offline for half a minute.
+    static func missed(_ m: SonosMisses, began: Date, now: Date) -> SonosMisses {
+        if let at = m.at, began < at { return m }
+        return SonosMisses(count: m.count + 1, at: now)
+    }
+
+    /// The addresses a search of the home network asks: every address (1–254) of each "a.b.c." part in [prefixes],
+    /// each part once and in the order given, at most [most] parts, less the addresses in [skip].
+    static func scanHosts(prefixes: [String], skip: Set<String> = [], most: Int = 8) -> [String] {
+        var parts: [String] = []
+        for p in prefixes where !parts.contains(p) { parts.append(p) }
+        var out: [String] = []
+        for p in parts.prefix(max(0, most)) {
+            for n in 1...254 where !skip.contains(p + String(n)) { out.append(p + String(n)) }
+        }
+        return out
+    }
+
+    /// A command that got no answer at all (nothing at that address, or nothing in time), rather than a speaker
+    /// saying no: the speaker may be at another address now.
+    static func noAnswer(_ error: Error) -> Bool {
+        let silent: [URLError.Code] = [.timedOut, .cannotConnectToHost, .cannotFindHost, .networkConnectionLost]
+        guard let u = error as? URLError else { return false }
+        return silent.contains(u.code)
     }
 
     // MARK: Tiny XML helpers (the answers are small and regular)
@@ -870,6 +938,8 @@ public final class SmartHome {
     /// replaces it), so an old failure doesn't stay there for good.
     public private(set) var goveeError: String? {
         didSet {
+            // Whoever just said it claims it straight after (`errorOwner`); anyone else's is nobody's.
+            errorOwner = nil
             errorClear?.cancel()
             guard let shown = goveeError else { return }
             errorClear = Task { [weak self] in
@@ -880,8 +950,17 @@ public final class SmartHome {
         }
     }
     @ObservationIgnored private var errorClear: Task<Void, Never>?
+    /// Whose failure `goveeError` is, for the two that clear their own when they next work: `listOwner` (Govee's list
+    /// of devices) or a light's id (a change sent through Govee's cloud). The one line under Lights carries every
+    /// source's failures (Cync's and Apple Home's too): Govee's list arriving, or any lamp's change going through,
+    /// used to clear whatever was there, so a failure just said was gone within a second.
+    @ObservationIgnored private var errorOwner: String?
+    private static let listOwner = "govee.list"
 
     private var sonosSeed: String? = UserDefaults.standard.string(forKey: "sonosSeed")
+    /// The Sonos household the family's rooms belong to ("Sonos_…"), remembered once a speaker has listed them:
+    /// another home's speakers, on a Wi‑Fi this device is visiting, aren't of it (`Sonos.isOurs`).
+    @ObservationIgnored private var sonosHousehold: String? = UserDefaults.standard.string(forKey: "sonosHousehold")
     private var loop: Task<Void, Never>?
     #if canImport(Network)
     private let lan = GoveeLAN()
@@ -899,6 +978,16 @@ public final class SmartHome {
     }
 
     private func persist() {
+        let unique = Self.withoutTwins(lights)
+        if unique != lights { lights = unique }
+        saveSoon()
+        onChange?()
+    }
+
+    /// The lights as they're listed: never the same light twice, and a lamp that's in Apple Home as well as in Govee's
+    /// or Cync's own list only once. What `persist` keeps, and what `setHomeLights` compares against: Apple Home's
+    /// list comes with the hidden twins in it every time.
+    nonisolated static func withoutTwins(_ lights: [GoveeLight]) -> [GoveeLight] {
         // Never the same light twice (found on the Wi‑Fi and through the account at the same moment).
         var seen = Set<String>()
         var unique = lights.filter { seen.insert($0.id).inserted }
@@ -920,14 +1009,11 @@ public final class SmartHome {
         // The Govee one takes Apple Home's room when it has none of its own, so it's in its room everywhere.
         var homeRoom: [String: String] = [:]
         for l in unique where twin(l) { if let z = l.zone, !z.isEmpty { homeRoom[Self.sameLampKey(l.name)] = z } }
-        unique = unique.filter { !twin($0) }.map { l in
+        return unique.filter { !twin($0) }.map { l in
             var l = l
             if !l.isHome, (l.zone ?? "").isEmpty, let z = homeRoom[Self.sameLampKey(l.name)] { l.zone = z }
             return l
         }
-        if unique != lights { lights = unique }
-        saveSoon()
-        onChange?()
     }
 
     @ObservationIgnored private var saving: Task<Void, Never>?
@@ -1027,6 +1113,10 @@ public final class SmartHome {
             next.append(l)
         }
         next.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        // As they're listed (`withoutTwins`): a lamp of Govee's that's in Apple Home too comes in Apple Home's list
+        // every time and is hidden here. Compared with it still in, the list never matched: every word from Apple
+        // Home put the whole list back twice, started the save again and told the widgets, changed or not.
+        next = Self.withoutTwins(next)
         if next != lights { lights = next; persist() }
     }
 
@@ -1166,9 +1256,18 @@ public final class SmartHome {
         Task {
             try? await Task.sleep(nanoseconds: 400_000_000)
             pollLights()
+            // Govee's cloud beside the speakers, not after them: it waited for every Sonos room to answer or give up
+            // (four seconds for one that's gone) before it was asked how the lamps are.
+            Task { await self.refreshCloud() }
+            // A room shown Offline may be at another address by now: the rooms are looked for again, beside the
+            // asking. (It was only asked, at the address it had, so one that had moved stayed Offline.) Not away
+            // from home, where nothing on the network is ours.
+            if speakers.contains(where: \.isOffline), !Fleet.shared.probablyAway {
+                lastRediscovery = Date()
+                Task { await self.searchAndAsk() }
+            }
             askOfflineSpeakers = true
             await refreshSpeakers()
-            await refreshCloud()
         }
     }
 
@@ -1228,15 +1327,36 @@ public final class SmartHome {
 
     private func seed(_ host: String) {
         guard !host.contains(":") else { return }
+        // Away from home no Sonos on this network is the family's (a friend's, a hotel's): theirs used to be asked
+        // for its rooms like any other, and those replaced the family's here and, synced, on the other devices.
+        guard !Fleet.shared.probablyAway, !isStranger(host) else { return }
         // Each speaker announces itself; only a new address (or none known yet) is worth asking for the rooms.
         if sonosSeed == nil || speakers.isEmpty || (sonosSeed != host && !knownSonosHosts.contains(host)) {
-            useSeed(host)
-            // Rooms just found have no state yet: ask them what they're playing straight away.
+            // The saved speaker only once it has listed the family's rooms (it was, before it was asked anything).
+            sonosAnnounced.removeAll { $0 == host }
+            sonosAnnounced.insert(host, at: 0)
+            if sonosAnnounced.count > 8 { sonosAnnounced.removeLast(sonosAnnounced.count - 8) }
             Task {
-                await findSonos()
+                // Speakers that announce themselves together are asked by the first of these to run.
+                guard !sonosAnnounced.isEmpty else { return }
+                // Asked now, beside any search under way. That one began before this address was heard, at the
+                // saved address, which may be the one that's gone: waiting for it and stopping there left the new
+                // address unasked until the next search, minutes later.
+                await askKnownSonos()
+                // Rooms just found have no state yet: ask them what they're playing straight away.
                 await refreshSpeakers()
             }
         }
+    }
+
+    /// Addresses that just announced themselves as Sonos and aren't among the ones known, newest first: the next
+    /// search asks them before any other.
+    @ObservationIgnored private var sonosAnnounced: [String] = []
+    /// Addresses whose speaker listed another home's rooms, and when: left alone for ten minutes.
+    @ObservationIgnored private var notOurSonos: [String: Date] = [:]
+
+    private func isStranger(_ host: String) -> Bool {
+        notOurSonos[host].map { $0.timeIntervalSinceNow > -600 } ?? false
     }
 
     /// Every address our speakers had last time (rooms, and their Subs and surrounds).
@@ -1277,31 +1397,46 @@ public final class SmartHome {
         await runFind()
     }
 
+    /// Looks for the family's speakers now, as someone asked (pulling down on a speaker's page or on Speakers): the
+    /// rooms again, across the whole home network if need be, and every room asked how it is, the ones shown Offline
+    /// too. [anew]: from the list of speakers; if none of the rooms known answers, the speakers found here are taken
+    /// as the family's (a whole new Sonos system).
+    public func lookForSpeakers(anew: Bool = false) async {
+        lastSonosScan = .distantPast
+        if anew { takeAnew = true; notOurSonos = [:] }
+        await searchAndAsk()
+    }
+
+    /// The rooms looked for again (never by a search that began before now), then every room asked how it is, the
+    /// ones shown Offline too.
+    private func searchAndAsk() async {
+        await findSonosAfterChange()
+        askOfflineSpeakers = true
+        await refreshSpeakers()
+    }
+
+    /// When the whole home network was last asked for a Sonos speaker: no more often than every four minutes by
+    /// itself (the search every five minutes still does; the one a minute while a room is Offline doesn't).
+    @ObservationIgnored private var lastSonosScan = Date.distantPast
+    /// Someone asked from the list of speakers (`lookForSpeakers`): read by the next search.
+    @ObservationIgnored private var takeAnew = false
+
     private func findSonosNow() async {
-        if let s = sonosSeed, let rooms = try? await Sonos.rooms(from: s), !rooms.isEmpty { merge(rooms); return }
-        // The saved speaker is off or has a new address (DHCP): any other one we know lists the household too.
-        let others = knownSonosHosts.filter { $0 != sonosSeed }
-        if !others.isEmpty {
-            let got: SonosFound? = await withTaskGroup(of: SonosFound?.self) { g in
-                for h in others {
-                    g.addTask {
-                        guard let rooms = try? await Sonos.rooms(from: h), !rooms.isEmpty else { return nil }
-                        return SonosFound(host: h, rooms: rooms)
-                    }
-                }
-                for await r in g { if let r { g.cancelAll(); return r } }
-                return nil
-            }
-            if let got {
-                useSeed(got.host)
-                merge(got.rooms)
-                return
-            }
-        }
+        let anew = takeAnew && !Fleet.shared.probablyAway && speakers.allSatisfy(\.isOffline)
+        takeAnew = false
+        if await askKnownSonos(anew: anew) { return }
         guard !Fleet.shared.probablyAway else { return }
         #if canImport(Darwin)
-        let hosts = LANScan.prefixes().flatMap { p in (1...254).map { p + String($0) } }
-        let found: String? = await withTaskGroup(of: String?.self) { g in
+        guard lastSonosScan.timeIntervalSinceNow < -240 else { return }
+        lastSonosScan = Date()
+        // This device's part of the home network first, then the rest of it. A Deco's is 192.168.68.0–71.255
+        // (`LANScan.network`) and the router gives out addresses in every part: only this device's part was asked, so
+        // with every saved address gone a speaker in another part was never found.
+        let own = LANScan.prefixes()
+        let hosts = Sonos.scanHosts(prefixes: own + own.flatMap { LANScan.network($0) }, skip: Set(notOurSonos.keys.filter { isStranger($0) }))
+        let saved = sonosHousehold, known = knownSonosIDs(syncedSonos)
+        var strangers: [String] = []
+        let found: SonosFound? = await withTaskGroup(of: String?.self) { g in
             // 48 addresses at a time, as the TVs' search does (`LANScan.find`): every address at once was a burst of
             // 254 or more connections, every five minutes while the app is in view (on the Mac that runs the cameras
             // too).
@@ -1311,16 +1446,89 @@ public final class SmartHome {
                 g.addTask { await Self.answersAsSonos(h) }
             }
             while let answer = await g.next() {
-                if let h = answer { g.cancelAll(); return h }
+                // A speaker of another home's goes on being passed by: the family's may be further on.
+                if let h = answer, let f = await Self.askSonos(h, saved: saved, known: known, anew: anew) {
+                    if f.ours { g.cancelAll(); return f }
+                    strangers.append(h)
+                }
                 if let h = rest.popFirst() { g.addTask { await Self.answersAsSonos(h) } }
             }
             return nil
         }
-        if let h = found, let rooms = try? await Sonos.rooms(from: h), !rooms.isEmpty {
-            useSeed(h)
-            merge(rooms)
-        }
+        for h in strangers { notOurSonos[h] = Date() }
+        if let found { take(found) }
         #endif
+    }
+
+    /// The rooms the family's other devices know (synced).
+    private var syncedSonos: [SonosRoom] { Saved.load(Self.sharedRoomsKey, as: [SonosRoom].self) ?? [] }
+
+    /// Every speaker known as the family's: here, or to the family's other devices ([synced]). With the household
+    /// remembered, what tells the family's speakers from another home's.
+    private func knownSonosIDs(_ synced: [SonosRoom]) -> Set<String> {
+        Sonos.ids(speakers).union(Sonos.ids(synced))
+    }
+
+    /// Asks the addresses known for the family's speakers for the household's rooms, and takes the first answer that
+    /// is the family's: a speaker that just announced itself at an address not known here, the one that answered last
+    /// time, then (all at once) every other address known here or to the family's other devices, which may have
+    /// found a speaker where it is now. False when none of them lists the family's rooms. [skip]: addresses that
+    /// just went unanswered.
+    @discardableResult
+    private func askKnownSonos(skip: Set<String> = [], anew: Bool = false) async -> Bool {
+        let synced = syncedSonos
+        let saved = sonosHousehold, known = knownSonosIDs(synced)
+        var asked = skip
+        let announced = sonosAnnounced
+        sonosAnnounced = []
+        for h in announced + [sonosSeed].compactMap({ $0 }) where !asked.contains(h) && !isStranger(h) {
+            asked.insert(h)
+            guard let f = await Self.askSonos(h, saved: saved, known: known, anew: anew) else { continue }
+            if f.ours { take(f); return true }
+            notOurSonos[h] = Date()
+        }
+        // The saved speaker is off or has a new address (DHCP): any other one we know lists the household too.
+        var others = knownSonosHosts
+        for r in synced {
+            for h in [r.host] + r.parts.compactMap(\.host) where !others.contains(h) { others.append(h) }
+        }
+        // The speaker another of the family's devices asks first (synced; read here only as the app started).
+        if let s = UserDefaults.standard.string(forKey: "sonosSeed"), !others.contains(s) { others.append(s) }
+        others.removeAll { $0.isEmpty || asked.contains($0) || isStranger($0) }
+        guard !others.isEmpty else { return false }
+        var strangers: [String] = []
+        let got: SonosFound? = await withTaskGroup(of: SonosFound?.self) { g in
+            for h in others { g.addTask { await Self.askSonos(h, saved: saved, known: known, anew: anew) } }
+            for await r in g {
+                guard let r else { continue }
+                if r.ours { g.cancelAll(); return r }
+                strangers.append(r.host)
+            }
+            return nil
+        }
+        for h in strangers { notOurSonos[h] = Date() }
+        guard let got else { return false }
+        take(got)
+        return true
+    }
+
+    /// The family's rooms, as [found] listed them. It's the speaker asked first from now on, and its household the
+    /// one remembered.
+    private func take(_ found: SonosFound) {
+        if let h = found.household, h != sonosHousehold {
+            sonosHousehold = h
+            UserDefaults.standard.set(h, forKey: "sonosHousehold")
+        }
+        if sonosSeed != found.host { useSeed(found.host) }
+        merge(found.rooms)
+    }
+
+    /// Asks [host] for the household's rooms and which Sonos household it is; nil when it doesn't answer.
+    nonisolated private static func askSonos(_ host: String, saved: String?, known: Set<String>, anew: Bool) async -> SonosFound? {
+        guard let rooms = try? await Sonos.rooms(from: host), !rooms.isEmpty else { return nil }
+        let household = await Sonos.household(host)
+        let ours = Sonos.isOurs(saved: saved, answered: household, known: known, listed: Sonos.ids(rooms), asked: anew)
+        return SonosFound(host: host, rooms: rooms, household: household, ours: ours)
     }
 
     /// [host] if a Sonos speaker answers there (on its port 1400), else nil.
@@ -1343,7 +1551,7 @@ public final class SmartHome {
                 r.volume = old.volume; r.muted = old.muted; r.isTV = old.isTV; r.model = old.model
                 for i in r.parts.indices { r.parts[i].model = old.parts.first { $0.id == r.parts[i].id }?.model }
                 // Still quiet at the same address stays offline; at a new address it's asked afresh.
-                if old.host == r.host { r.unreachableSince = old.unreachableSince } else { sonosMisses[r.id] = 0 }
+                if old.host == r.host { r.unreachableSince = old.unreachableSince } else { sonosMisses[r.id] = nil }
             }
             return r
         }
@@ -1402,9 +1610,9 @@ public final class SmartHome {
         }
     }
 
-    /// Unanswered asks in a row, per room and per group leader (by address).
-    @ObservationIgnored private var sonosMisses: [String: Int] = [:]
-    @ObservationIgnored private var leaderMisses: [String: Int] = [:]
+    /// Unanswered asks one after another (`Sonos.missed`), per room and per group leader (by address).
+    @ObservationIgnored private var sonosMisses: [String: SonosMisses] = [:]
+    @ObservationIgnored private var leaderMisses: [String: SonosMisses] = [:]
     /// When a command last went to a group (by its leader's address) or a room's volume or mute (by id): a
     /// refresh that began before then carries an older answer and mustn't undo it.
     @ObservationIgnored private var transportAt: [String: Date] = [:]
@@ -1442,16 +1650,17 @@ public final class SmartHome {
             return out
         }
         let byID = Dictionary(polls.map { ($0.room.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let now = Date()
         var playing: [String: SonosRoom] = [:]
         for p in polls where leaderIDs.contains(p.room.id) {
             let h = p.room.coordinatorHost
             // A refresh that began later has already heard from this leader.
             guard (leaderPolledAt[h] ?? .distantPast) <= started else { continue }
             leaderPolledAt[h] = started
-            if p.transportAnswered { playing[h] = p.room; leaderMisses[h] = 0 } else { leaderMisses[h, default: 0] += 1 }
+            if p.transportAnswered { playing[h] = p.room; leaderMisses[h] = nil }
+            else { leaderMisses[h] = Sonos.missed(leaderMisses[h] ?? SonosMisses(), began: started, now: now) }
         }
         let held = Set(pendingVolume.filter { $0.value.timeIntervalSinceNow > -2.5 }.keys)
-        let now = Date()
         // Only the playing state comes from the refresh; names, models and parts may have changed meanwhile.
         var next = speakers
         var lost = false
@@ -1462,13 +1671,14 @@ public final class SmartHome {
             polledAt[next[i].id] = started
             var r = next[i]
             if p.answered {
-                sonosMisses[r.id] = 0
+                sonosMisses[r.id] = nil
                 r.unreachableSince = nil
             } else {
-                let n = (sonosMisses[r.id] ?? 0) + 1
-                sonosMisses[r.id] = n
+                // Not an ask that was already waiting when the last one went unanswered: those are the same silence.
+                let m = Sonos.missed(sonosMisses[r.id] ?? SonosMisses(), began: started, now: now)
+                sonosMisses[r.id] = m
                 // One lost answer is the Wi‑Fi; two in a row and it's gone (shown Offline until it answers).
-                if n >= 2 && r.unreachableSince == nil { r.unreachableSince = Date(); lost = true }
+                if m.count >= 2 && r.unreachableSince == nil { r.unreachableSince = Date(); lost = true }
             }
             if r.isOffline {
                 r.state = ""; r.title = nil; r.artist = nil; r.album = nil; r.art = nil; r.isTV = false
@@ -1482,7 +1692,7 @@ public final class SmartHome {
                     if let e = expected[r.coordinatorHost] {
                         if Sonos.sameState(l.state, e.state) || e.until < now { expected[r.coordinatorHost] = nil } else { r.state = e.state }
                     }
-                } else if (leaderMisses[r.coordinatorHost] ?? 0) >= 2 {
+                } else if (leaderMisses[r.coordinatorHost]?.count ?? 0) >= 2 {
                     // The group's leader has gone quiet: what it was playing isn't known any more.
                     r.state = ""; r.title = nil; r.artist = nil; r.album = nil; r.art = nil; r.isTV = false
                 }
@@ -1494,11 +1704,18 @@ public final class SmartHome {
             next[i] = r
         }
         if next != speakers { speakers = next; onChange?() }
-        // A speaker went quiet: it may have a new address, or have left its group. Ask for the rooms again.
-        if lost && lastRediscovery.timeIntervalSinceNow < -30 {
+        // A speaker went quiet: it may have a new address, or have left its group. Ask for the rooms again. And while
+        // a room is still Offline after a round that asked it, once a minute (not away from home, where nothing on
+        // the network is ours): it was looked for only as it went quiet, so one that came back at another address
+        // later stayed Offline until the search every five minutes, or for good.
+        let stillOffline = askAll && !Fleet.shared.probablyAway && next.contains(where: \.isOffline)
+        if (lost && lastRediscovery.timeIntervalSinceNow < -30) || (stillOffline && lastRediscovery.timeIntervalSinceNow < -60) {
             lastRediscovery = Date()
+            // The rooms, then every room asked, the Offline ones too: one that's found, or only missed a moment's
+            // asks, shows as it is at once, not at the next round that asks the Offline ones (half a minute on).
             Task {
                 await self.findSonos()
+                self.askOfflineSpeakers = true
                 await self.refreshSpeakers()
             }
         }
@@ -1523,9 +1740,9 @@ public final class SmartHome {
     /// Runs [op] on the room (at its latest address and group leader) and refreshes straight after, so the tile
     /// answers at once. With [expect] the group shows that state immediately, and goes back if the speaker says no.
     public func sonos(_ room: SonosRoom, expect: String? = nil, _ op: @escaping @Sendable (SonosRoom) async throws -> Void) async {
-        let r = speaker(room.id) ?? room
+        var r = speaker(room.id) ?? room
         lastSpeakerID = r.id
-        let group = r.coordinatorHost
+        var group = r.coordinatorHost
         var before: [String: String] = [:]
         if let expect {
             // On a copy, put back once (each change to the observed list redraws what shows it).
@@ -1538,18 +1755,36 @@ public final class SmartHome {
         }
         transportAt[group] = Date()
         levelsAt[r.id] = Date()
-        do {
-            try await op(r)
-            if speakerErrors[r.id] != nil { speakerErrors[r.id] = nil }
-            if let expect { expected[group] = (state: expect, until: Date().addingTimeInterval(4)) }
-        } catch {
+        var failure: Error?
+        do { try await op(r) } catch { failure = error }
+        // Nothing answered at the address known for it: the router may have given the speaker another (it has).
+        // Unless a search has found it meanwhile, the other addresses known for the family's speakers are asked for
+        // the rooms, once, and at a new address the change is sent there. A command never looked: Siri and Control
+        // Center, which don't wait for the regular search, failed until the app was next opened. (Not away from home,
+        // where no address answers.)
+        if let first = failure, Sonos.noAnswer(first), !Fleet.shared.probablyAway {
+            if !hasMoved(r) { await askKnownSonos(skip: [r.host, r.coordinatorHost]) }
+            if hasMoved(r), let now = speaker(r.id) {
+                r = now
+                group = now.coordinatorHost
+                transportAt[group] = Date()
+                do { try await op(now); failure = nil } catch { failure = error }
+            } else {
+                // At none of them: the whole home network, beside this (found, it answers the next time it's asked).
+                Task { await self.searchAndAsk() }
+            }
+        }
+        if let failure {
             expected[group] = nil
             if !before.isEmpty {
                 var next = speakers
                 for i in next.indices { if let s = before[next[i].id] { next[i].state = s } }
                 if next != speakers { speakers = next }
             }
-            report(r, error)
+            report(r, failure)
+        } else {
+            if speakerErrors[r.id] != nil { speakerErrors[r.id] = nil }
+            if let expect { expected[group] = (state: expect, until: Date().addingTimeInterval(4)) }
         }
         transportAt[group] = Date()
         levelsAt[r.id] = Date()
@@ -1560,6 +1795,12 @@ public final class SmartHome {
             try? await Task.sleep(nanoseconds: 1_500_000_000)
             await self.refreshSpeakers()
         }
+    }
+
+    /// Whether the room is at another address now, or under another leader, than [was] has.
+    private func hasMoved(_ was: SonosRoom) -> Bool {
+        guard let now = speaker(was.id) else { return false }
+        return now.host != was.host || now.coordinatorHost != was.coordinatorHost
     }
 
     /// Play or pause, whichever the room isn't doing now.
@@ -1605,6 +1846,7 @@ public final class SmartHome {
         guard volumeSends[id] == nil else { return }   // the one running sends the newest value next
         volumeSends[id] = Task { [weak self] in
             var sent: Int?
+            var looked = false
             while true {
                 try? await Task.sleep(nanoseconds: 150_000_000)
                 guard let home = self else { return }
@@ -1614,6 +1856,13 @@ public final class SmartHome {
                 do {
                     try await Sonos.setVolume(target, latest)
                 } catch {
+                    // Nothing answered at the address known for it: as for a command (`sonos`), the other addresses
+                    // known are asked once, and at a new address the level is sent there.
+                    if !looked, Sonos.noAnswer(error), !Fleet.shared.probablyAway {
+                        looked = true
+                        if !home.hasMoved(target) { await home.askKnownSonos(skip: [target.host]) }
+                        if home.hasMoved(target) { continue }
+                    }
                     home.report(target, error)
                     break
                 }
@@ -1648,11 +1897,25 @@ public final class SmartHome {
         if sc != sceneColors { sceneColors = sc }
         manualIPs = Saved.load("goveeManualIPs", as: [String].self) ?? []
         // The family's Sonos rooms came in and none are known here: shown at once (they update when they answer).
-        if speakers.isEmpty, let rooms = Saved.load(Self.sharedRoomsKey, as: [SonosRoom].self), !rooms.isEmpty {
-            speakers = rooms
+        let synced = syncedSonos
+        if speakers.isEmpty, !synced.isEmpty {
+            speakers = synced
             onChange?()
+        } else if !Fleet.shared.probablyAway,
+                  speakers.contains(where: { r in r.isOffline && synced.contains { $0.id == r.id && $0.host != r.host } }) {
+            // A room that isn't answering here is at another address on the family's other devices: the rooms are
+            // looked for again now, there too (the synced rooms were read only when none were known here). Once for
+            // each set of addresses that comes in.
+            let hosts = synced.map(\.host)
+            if hosts != syncedHostsTried {
+                syncedHostsTried = hosts
+                Task { await searchAndAsk() }
+            }
         }
     }
+
+    /// The synced rooms' addresses last looked at for a room that's Offline here (`reloadSaved`).
+    @ObservationIgnored private var syncedHostsTried: [String] = []
 
     /// Searches the Wi‑Fi for lights again now.
     public func searchLights() { scanLights() }
@@ -1700,6 +1963,10 @@ public final class SmartHome {
     /// Silent on the Wi‑Fi for a while, or not on it at all.
     private func lanSilent(_ l: GoveeLight) -> Bool {
         guard l.ip != nil else { return true }
+        // Away from home the Wi‑Fi here isn't the lamp's, whatever address is remembered for it: only Govee's cloud
+        // can say how it is or change it. (It was given half a minute to answer first, so the cloud's reading as the
+        // app opened passed it by, and it showed as it was last seen until the next one, two minutes on.)
+        if Fleet.shared.probablyAway { return true }
         guard let seen = lastSeen[l.id] else { return false }  // not asked yet
         return Date().timeIntervalSince(seen) > lanTimeout
     }
@@ -1842,13 +2109,17 @@ public final class SmartHome {
     }
 
     private func refreshCloudNow() async {
-        guard let key = goveeKey, !key.isEmpty else { goveeError = nil; return }
+        // Only what the list itself said before is cleared (`errorOwner`), never another light's or source's failure.
+        guard let key = goveeKey, !key.isEmpty else {
+            if errorOwner == Self.listOwner { goveeError = nil }
+            return
+        }
         do {
             // Govee's current API lists every model; the original one only older ones.
             var devs = (try? await Govee.openDevices(key: key)) ?? []
             var open = !devs.isEmpty
             if devs.isEmpty { devs = try await Govee.cloudDevices(key: key); open = false }
-            goveeError = nil
+            if errorOwner == Self.listOwner { goveeError = nil }
             // Worked out on a copy and put back only when something changed, so a quiet round redraws nothing.
             let before = lights
             var next = lights
@@ -1896,7 +2167,10 @@ public final class SmartHome {
             sorted.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
             if sorted != lights { lights = sorted }
             if lights != before { persist() }
-        } catch { goveeError = error.localizedDescription }
+        } catch {
+            goveeError = error.localizedDescription
+            errorOwner = Self.listOwner
+        }
     }
 
     private func applyNames() {
@@ -2070,8 +2344,10 @@ public final class SmartHome {
                 self.held[id] = nil
                 self.restore(before, seq: seq)
                 self.goveeError = failure.localizedDescription
+                self.errorOwner = id
                 await self.refreshCloud()
-            } else if self.goveeError != nil {
+            } else if self.errorOwner == id {
+                // This lamp's own earlier failure, now that it works; never another light's or source's.
                 self.goveeError = nil
             }
         }
