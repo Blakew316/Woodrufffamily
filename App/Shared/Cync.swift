@@ -947,6 +947,10 @@ final class Cync {
             return
         }
         guard let frame = self.packet(l, c) else { return }
+        // A light not heard from since the app opened shows as Home saved it, and Home sends "on" ahead of a
+        // brightness or a colour only for a light it shows as off. Whether this one is really on isn't known yet, so
+        // "on" goes ahead of it here. (Such a light used to show as off, and Home sent it.)
+        if l.heardAt == nil, Self.setting(c) != 0, let on = packet(l, .power(true)) { write(pipePacket(hub, on)) }
         write(pipePacket(hub, frame))
         if case .power(let on) = c { confirm(l.id, on, via: hub) }
         asking(l, g.name, c, via: hub)
@@ -1083,9 +1087,12 @@ final class Cync {
             case .undone: undone.append(id)
             case .away: away.append(id)
             case .unheard:
+                // Only while the connection it went out on is still the one open. (After another — the app left
+                // and came back, the network dropped — the lights are being read afresh, and show how they are.)
+                guard loggedIn, let since = signedInAt, since <= a.at else { continue }
                 unheard.append(id)
                 // The light it went through is taken for gone, so the next try goes through one that answers.
-                if loggedIn { lookAgain(l.home, passing: a.via) }
+                lookAgain(l.home, passing: a.via)
             }
         }
         let failed = away + undone + unheard

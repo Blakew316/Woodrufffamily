@@ -66,9 +66,12 @@ final class SmartThings {
     @ObservationIgnored private var roomsAt: Date?
     /// When the last round ended (whether or not it could read anything).
     @ObservationIgnored private var roundAt: Date?
-    /// When each device's status was last read, and its health last answered, by the app's id for it.
+    /// When each device's status was last read, and its health last asked, by the app's id for it.
     @ObservationIgnored private var statusAt: [String: Date] = [:]
     @ObservationIgnored private var healthAt: [String: Date] = [:]
+    /// When each device was last asked for on its own, whether or not it answered (one that can't be read isn't
+    /// asked any more often for that).
+    @ObservationIgnored private var triedAt: [String: Date] = [:]
     /// What SmartThings last said of each device's health (its state, and since when): it stands between askings.
     @ObservationIgnored private var healthKept: [String: [String: Any]] = [:]
     /// The device list is asked with every device's status and health in it, one call for the whole house. When an
@@ -138,7 +141,7 @@ final class SmartThings {
     private func cyclesDue(_ now: Date) -> [String] {
         AccessoryStore.shared.fromSmartThings.compactMap { d -> String? in
             guard let c = cycle[d.id], d.machineState == c.state, d.reachable, !twins.contains(String(d.id.dropFirst(3))) else { return nil }
-            if let at = statusAt[d.id], now.timeIntervalSince(at) < Self.cycleEvery { return nil }
+            if let at = lastAsked(d.id), now.timeIntervalSince(at) < Self.cycleEvery { return nil }
             let lasted = now.timeIntervalSince(c.since)
             if c.state == "pause" {
                 guard lasted < 600 else { return nil }
@@ -149,6 +152,12 @@ final class SmartThings {
             }
             return String(d.id.dropFirst(3))
         }
+    }
+
+    /// When a device was last read, or last asked for on its own without an answer.
+    private func lastAsked(_ key: String) -> Date? {
+        guard let read = statusAt[key] else { return triedAt[key] }
+        return triedAt[key].map { max($0, read) } ?? read
     }
 
     /// The count of calls, written to the device log once an hour (`DeviceLog`), so the real rate can be read later.
@@ -232,6 +241,7 @@ final class SmartThings {
         roundAt = nil
         statusAt = [:]
         healthAt = [:]
+        triedAt = [:]
         healthKept = [:]
         sitting = [:]
         twins = []
@@ -396,7 +406,8 @@ final class SmartThings {
     }
 
     private func rest(_ seconds: TimeInterval, _ words: String, code: Int) {
-        restUntil = Self.now().addingTimeInterval(seconds)
+        let until = Self.now().addingTimeInterval(seconds)
+        restUntil = max(restUntil ?? until, until)
         restWords = words
         restCode = code
         if error != words { error = words }
@@ -434,7 +445,8 @@ final class SmartThings {
             // Too many questions: not another until the time it gives (a minute when it gives none, and longer each
             // time it says so again).
             if code == 429 {
-                refusals += 1
+                // (Several asked at once and all turned away are the one refusal.)
+                if resting() == nil { refusals += 1 }
                 let wait = answer.retryAfter ?? min(3600, 60 * pow(2, Double(min(refusals, 7) - 1)))
                 rest(min(86_400, max(1, wait)), Self.busy, code: 429)
                 throw APIError(code: 429, message: Self.busy)
@@ -700,8 +712,8 @@ final class SmartThings {
                     if let status = Self.carried(dev) { carried[id] = Reading(at: at, health: health, status: status, failure: nil) }
                 }
                 // The answer left the statuses out: each device is asked on its own from here (the whole list is tried
-                // again tomorrow).
-                if whole, carried.isEmpty, items.contains(where: { !Self.isPhone($0) }) { oneByOneUntil = now.addingTimeInterval(86_400) }
+                // again in six hours).
+                if whole, carried.isEmpty, items.contains(where: { !Self.isPhone($0) }) { oneByOneUntil = now.addingTimeInterval(6 * 3600) }
                 // Rooms need r:locations:*; without it devices just have no room. They change rarely: asked once a
                 // day, and when someone asks for everything.
                 if full || (roomsAt.map { now.timeIntervalSince($0) >= 86_400 } ?? true) {
@@ -866,9 +878,13 @@ final class SmartThings {
             return Reading(at: at, health: await asked, askedHealth: wanted, status: status, failure: nil)
         } catch {
             var health = await asked
+            var askedHealth = wanted
             // Its status can't be read: whether SmartThings can reach it at all is asked now.
-            if !wanted, resting() == nil { health = await healthAnswer(id) }
-            return Reading(at: at, health: health, askedHealth: true, status: nil, failure: error.localizedDescription)
+            if !wanted, resting() == nil {
+                health = await healthAnswer(id)
+                askedHealth = true
+            }
+            return Reading(at: at, health: health, askedHealth: askedHealth, status: nil, failure: error.localizedDescription)
         }
     }
 
@@ -1028,7 +1044,7 @@ final class SmartThings {
         let since = sitting[key].flatMap { now.timeIntervalSince($0.last) < 60 ? $0.since : nil } ?? now
         sitting[key] = (since, now)
         let gap = asked ? 5 : now.timeIntervalSince(since) > 600 ? 300 : Self.pageEvery
-        if let at = statusAt[key], now.timeIntervalSince(at) < gap { return }
+        if let at = lastAsked(key), now.timeIntervalSince(at) < gap { return }
         guard resting(now) == nil else { return }
         await reread(id)
     }
@@ -1049,6 +1065,7 @@ final class SmartThings {
         // Its health stands from the last time it was asked; when that's an hour ago (or never), it's asked alongside
         // its status (the tile waited for one, then the other).
         let now = Self.now()
+        triedAt[key] = now
         let wantsHealth = healthAt[key].map { now.timeIntervalSince($0) >= Self.slowEvery } ?? true
         async let asked = healthIf(wantsHealth, id)
         let status = try? await call("GET", "/devices/\(id)/status")
@@ -1267,7 +1284,7 @@ final class SmartThings {
     }
 
     private static func timeLeft(_ end: Date) -> String {
-        let mins = max(1, Int(ceil(end.timeIntervalSinceNow / 60)))
+        let mins = max(1, Int(ceil(end.timeIntervalSince(now()) / 60)))
         return mins >= 60 ? "\(mins / 60) h \(mins % 60) min left" : "\(mins) min left"
     }
 
@@ -1295,8 +1312,8 @@ final class SmartThings {
             d.machineState = state
             let job = (value(st, m.legacy, m.job) ?? value(st, m.modern, m.job)) as? String
             if let iso = (value(st, m.legacy, "completionTime") ?? value(st, m.modern, "completionTime")) as? String { d.endsAt = Self.date(iso) }
-            if state == "run", (d.endsAt.map { $0 <= .now } ?? true), let left = remaining(st, m.modern) ?? remaining(st, m.legacy) {
-                d.endsAt = Date().addingTimeInterval(left)
+            if state == "run", (d.endsAt.map { $0 <= Self.now() } ?? true), let left = remaining(st, m.modern) ?? remaining(st, m.legacy) {
+                d.endsAt = Self.now().addingTimeInterval(left)
             }
             let finished = job.map { ["finish", "finished"].contains($0) } ?? false
             // A washer, dryer or dishwasher that is simply switched off: SmartThings calls that "offline" too, as it
@@ -1319,7 +1336,7 @@ final class SmartThings {
                 if m.kind == .oven, let t = celsius(st, "main"), ((value(st, "temperatureMeasurement", "temperature") as? NSNumber)?.doubleValue ?? 0) > 0 {
                     s += " · " + temperatureText(t)
                 }
-                if let end = d.endsAt, end > .now { s += " · " + Self.timeLeft(end) }
+                if let end = d.endsAt, end > Self.now() { s += " · " + Self.timeLeft(end) }
                 d.status = s
             case "pause": d.status = "Paused" + (doorOpen ? " · Door Open" : "")
             default: d.status = (finished ? "Finished" : (d.isOn == false ? "Off" : "Idle")) + (doorOpen ? " · Door Open" : "")
@@ -1465,8 +1482,11 @@ final class SmartThings {
             finished = ["finish", "finished"].contains(job) || onTime
             justNow = run.map { now.timeIntervalSince($0.seen) <= 600 || ($0.due.map { abs(now.timeIntervalSince($0)) <= 600 } ?? false) } ?? false
         }
-        #if os(iOS) || os(tvOS)
+        // (The Lock Screen's activity is the iPhone's; the Apple TV has a stand-in that does nothing.)
+        #if os(iOS)
         ApplianceActivitySync.shared.update(d, finished: finished)
+        #elseif os(tvOS)
+        ApplianceActivitySync.shared.update(d)
         #endif
         guard was == "run", state == "stop" else { return }
         // Stopped from here: not "done".

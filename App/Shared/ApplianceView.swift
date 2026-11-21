@@ -189,16 +189,21 @@ struct ApplianceView: View {
             VStack(spacing: 16) {
                 hero
                 if !device.reachable {
-                    Text("SmartThings can't reach the \(kindName) right now. Check it has power and is on Wi‑Fi; its controls come back when it does.")
+                    // When it's SmartThings itself that couldn't be read (no network, its sign-in, told to wait),
+                    // that's what is said, not that the appliance is at fault.
+                    Text(st.error ?? "SmartThings can't reach the \(kindName) right now. Check it has power and is on Wi‑Fi; its controls come back when it does.")
                         .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.horizontal)
                 } else if isMachine && !device.remoteControl {
-                    Text("Remote Control is off. Press Remote Control (Smart Control) on the \(kindName) to start it or change its settings from here.")
+                    Text(device.isOn == false && device.kind != .oven
+                         ? "The \(kindName) is switched off. Switch it on and press Remote Control (Smart Control) on it to start it from here."
+                         : "Remote Control is off. Press Remote Control (Smart Control) on the \(kindName) to start it or change its settings from here.")
                         .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.horizontal)
                 }
                 options
                     .disabled(!device.reachable)
                 NameRoomCard(id: device.id, current: device.name, original: nil)
-                if let e = st.commandError[id] ?? st.error { Text(e).font(.footnote).foregroundStyle(Palette.attention).multilineTextAlignment(.center) }
+                // (SmartThings' own trouble is said once: above, when the appliance shows as out of reach.)
+                if let e = st.commandError[id] ?? (device.reachable ? st.error : nil) { Text(e).font(.footnote).foregroundStyle(Palette.attention).multilineTextAlignment(.center) }
             }
             .padding(16)
             .frame(maxWidth: 640)
@@ -212,10 +217,10 @@ struct ApplianceView: View {
         .toolbar {
             if inSheet { ToolbarItem(placement: .cancellationAction) { Button(role: .close) { dismiss() } } }
         }
-        // Read afresh as the page opens (the round reads it only every 30 seconds), and on a pull: just this
-        // appliance, not the whole house.
+        // Read afresh as the page opens (the rounds are ten minutes apart; a machine in a cycle is read every
+        // minute), and on a pull: just this appliance, not the whole house.
         .task(id: device.id) { await st.refresh(device: device.id) }
-        .refreshable { await st.refresh(device: id) }
+        .refreshable { await st.refresh(device: id, asked: true) }
     }
 
     private var isMachine: Bool { [.washer, .dryer, .dishwasher, .oven].contains(device.kind) }
@@ -361,14 +366,10 @@ struct ApplianceView: View {
         }
     }
 
-    /// The values a choice can take (plain words, or Samsung's cycle objects).
+    /// The values a choice can take (plain words, or Samsung's cycle objects: a washer's or dryer's cycles come as
+    /// "Course_1C", where the cycle it's on reads "Table_02_Course_1C").
     private func values(_ c: Choice) -> [String] {
-        guard let v = st.read(id, c.cap, c.supported, in: c.component) else { return [] }
-        if let list = v as? [String] { return list }
-        if let objs = v as? [[String: Any]] {
-            return objs.compactMap { ($0["cycle"] ?? $0["course"] ?? $0["mode"] ?? $0["value"]) as? String }
-        }
-        return []
+        st.options(id, c.cap, c.supported, in: c.component)
     }
 
     @ViewBuilder private var options: some View {
@@ -384,8 +385,9 @@ struct ApplianceView: View {
                         Spacer()
                         Menu {
                             ForEach(values(c), id: \.self) { v in
-                                Button { st.command(device, c.cap, c.command, [v], component: c.component, sets: c.attr, to: v) } label: {
-                                    if v == current { Label(pretty(v), systemImage: "checkmark") } else { Text(pretty(v)) }
+                                // What it reads once it has taken it (a cycle reads with its table in front).
+                                Button { st.command(device, c.cap, c.command, [v], component: c.component, sets: c.attr, to: st.reads(v, id, c.cap, c.attr, in: c.component)) } label: {
+                                    if SmartThings.isCurrent(v, current) { Label(pretty(v), systemImage: "checkmark") } else { Text(pretty(v)) }
                                 }
                             }
                         } label: {
@@ -446,7 +448,8 @@ struct ApplianceView: View {
         var out: [SetpointSpec] = []
         switch device.kind {
         case .fridge:
-            for (comp, title, lo, hi) in [("cooler", "Fridge", 33.0, 44.0), ("freezer", "Freezer", -8.0, 5.0)] where st.has(id, "thermostatCoolingSetpoint", in: comp) {
+            // (What a Samsung fridge takes where it doesn't say: 34 to 44 °F, the freezer -8 to 5. Its own limits are used when its status has them.)
+            for (comp, title, lo, hi) in [("cooler", "Fridge", 34.0, 44.0), ("freezer", "Freezer", -8.0, 5.0)] where st.has(id, "thermostatCoolingSetpoint", in: comp) {
                 out.append(SetpointSpec(title: title, cap: "thermostatCoolingSetpoint", attr: "coolingSetpoint", command: "setCoolingSetpoint", component: comp, fahrenheit: lo...hi))
             }
         case .oven:
@@ -494,20 +497,42 @@ struct SetpointRow: View {
     var body: some View {
         let value = shown ?? (st.read(device.id, spec.cap, spec.attr, in: spec.component) as? NSNumber)?.doubleValue
         let unit = st.unit(device.id, spec.cap, spec.attr, in: spec.component) ?? "F"
-        let range = unit == "C" ? ((spec.fahrenheit.lowerBound - 32) * 5 / 9).rounded()...((spec.fahrenheit.upperBound - 32) * 5 / 9).rounded() : spec.fahrenheit
+        let range = limits(in: unit)
+        let by = step(in: unit)
         HStack {
             Text(spec.title)
             Spacer()
             if let v = value {
-                Button { set(max(range.lowerBound, v - spec.step)) } label: { Image(systemName: "minus").frame(width: 30, height: 30) }
+                // Always a value the appliance takes: a step from where it is, kept within its limits (an idle oven
+                // reads 0, and + sent 5, which it refused).
+                Button { set(SmartThings.stepped(v, by: -by, in: range)) } label: { Image(systemName: "minus").frame(width: 30, height: 30) }
                     .buttonStyle(.glass).disabled(v <= range.lowerBound)
                 Text("\(Int(v))°\(unit)").font(.body.monospacedDigit().weight(.semibold)).frame(minWidth: 56)
-                Button { set(min(range.upperBound, v + spec.step)) } label: { Image(systemName: "plus").frame(width: 30, height: 30) }
+                Button { set(SmartThings.stepped(v, by: by, in: range)) } label: { Image(systemName: "plus").frame(width: 30, height: 30) }
                     .buttonStyle(.glass).disabled(v >= range.upperBound)
             } else {
                 Text("—").foregroundStyle(.secondary)
             }
         }
+    }
+
+    /// The appliance's own limits, when its status gives them in the unit its temperature is in (a Samsung fridge:
+    /// 34 to 44 °F).
+    private func ownLimits(in unit: String) -> (range: ClosedRange<Double>, step: Double?, unit: String?)? {
+        guard let given = st.limits(device.id, spec.cap, spec.attr, in: spec.component), (given.unit ?? unit) == unit else { return nil }
+        return given
+    }
+
+    /// How far − and + can go: the appliance's own limits, otherwise the usual ones for its kind.
+    private func limits(in unit: String) -> ClosedRange<Double> {
+        if let given = ownLimits(in: unit) { return given.range }
+        guard unit == "C" else { return spec.fahrenheit }
+        return ((spec.fahrenheit.lowerBound - 32) * 5 / 9).rounded()...((spec.fahrenheit.upperBound - 32) * 5 / 9).rounded()
+    }
+
+    /// How far one tap goes.
+    private func step(in unit: String) -> Double {
+        ownLimits(in: unit)?.step ?? spec.step
     }
 
     private func set(_ v: Double) {

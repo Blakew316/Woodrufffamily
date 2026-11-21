@@ -12,10 +12,22 @@ final class ApplianceActivitySync {
 
     var enabled: Bool { UserDefaults.standard.object(forKey: "applianceActivity") as? Bool ?? true }
 
-    func update(_ d: HomeDevice) {
-        guard [.washer, .dryer, .dishwasher, .oven].contains(d.kind), let state = d.machineState else { return }
+    /// [finished]: whether the cycle that has just stopped ran its course (rather than being stopped at the machine or
+    /// in Samsung's app with time to go); nil when that isn't known.
+    func update(_ d: HomeDevice, finished: Bool? = nil) {
+        guard [.washer, .dryer, .dishwasher, .oven].contains(d.kind) else { return }
         let current = Activity<ApplianceAttributes>.activities.first {
             $0.attributes.deviceID == d.id && ($0.activityState == .active || $0.activityState == .stale)
+        }
+        guard let state = d.machineState else {
+            // Out of reach in the middle of a cycle: its countdown stands until it has run out, then it goes (it
+            // stayed on the Lock Screen, counting nothing, until the system took it away hours later).
+            if let current, let ends = current.content.state.endsAt, ends.timeIntervalSinceNow < -300 {
+                started[d.id] = nil
+                last[d.id] = nil
+                Task { await current.end(nil, dismissalPolicy: .immediate) }
+            }
+            return
         }
         guard enabled, ActivityAuthorizationInfo().areActivitiesEnabled else {
             if let current { Task { await current.end(nil, dismissalPolicy: .immediate) } }
@@ -43,6 +55,13 @@ final class ApplianceActivitySync {
             started[d.id] = nil
             last[d.id] = nil
             guard let current else { return }
+            // Stopped by someone with time still to go: it isn't "Done", it just goes. (Not known: by the countdown
+            // it was showing.)
+            let ranOut = current.content.state.endsAt.map { $0.timeIntervalSinceNow < 180 } ?? true
+            guard finished ?? ranOut else {
+                Task { await current.end(nil, dismissalPolicy: .immediate) }
+                return
+            }
             var s = current.content.state
             s.phase = "Done"
             s.done = true
