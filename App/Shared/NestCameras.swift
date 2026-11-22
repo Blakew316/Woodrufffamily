@@ -6,6 +6,7 @@ import WebKit
 import WidgetKit
 #endif
 import os
+import CryptoKit
 #if os(macOS)
 import AppKit
 import ImageIO
@@ -49,7 +50,35 @@ final class NestCameras {
     private var project: String? { Keychain.get("nest.project") }
     private var clientID: String? { Keychain.get("nest.client") }
     /// The sign-in Google last refused to renew here (`token`): kept, not asked with again.
-    @ObservationIgnored private var refusedSignIn: String?
+    @ObservationIgnored private var refusedSignIn: String? {
+        didSet { if signInRefused != (refusedSignIn != nil) { signInRefused = refusedSignIn != nil } }
+    }
+    /// Google refused this device's sign-in: Settings → Cameras offers to connect again (in place, without signing any
+    /// device out), and the tiles say "Connect the cameras again."
+    private(set) var signInRefused = false
+    /// When this device first held the sign-in it has now (signed in here, or arrived from another device), by a short
+    /// fingerprint of it (never the sign-in itself): Google ends a test app's sign-ins after seven days.
+    private static let signInSeenKey = "nest.signInSeen", signInAtKey = "nest.signInAt"
+    /// How long ago that was, nil when it isn't known.
+    var signInAge: TimeInterval? {
+        let at = UserDefaults.standard.double(forKey: Self.signInAtKey)
+        return at > 0 ? Date().timeIntervalSince1970 - at : nil
+    }
+
+    /// Notes when the sign-in held now was first seen here (a new one restarts the count).
+    private func noteSignIn() {
+        guard let r = Keychain.get("nest.refresh") else { return }
+        let mark = String(SHA256.hash(data: Data(r.utf8)).prefix(6).map { String(format: "%02x", $0) }.joined())
+        let d = UserDefaults.standard
+        guard d.string(forKey: Self.signInSeenKey) != mark else { return }
+        d.set(mark, forKey: Self.signInSeenKey)
+        d.set(Date().timeIntervalSince1970, forKey: Self.signInAtKey)
+    }
+
+    /// The Device Access project, Google app and its secret this device last signed in with (kept in the Keychain).
+    var keptSignIn: (project: String, client: String, secret: String) {
+        (Keychain.get("nest.project") ?? "", Keychain.get("nest.client") ?? "", Keychain.get("nest.secret") ?? "")
+    }
     /// When Google last answered a request made with the cameras' sign-in here.
     @ObservationIgnored private var lastWorked: Date?
     /// The cameras' sign-in worked here in the last quarter hour: a removal of it arriving from another device is
@@ -88,6 +117,9 @@ final class NestCameras {
         let alerts = (Keychain.get("nest.scopes") ?? "").contains("pubsub")
         if canAlert != alerts { canAlert = alerts }
         guard connected, !Demo.isOn else { return }
+        // A sign-in that came from another device in place of the one Google refused here: tried as it comes.
+        if let refused = refusedSignIn, Keychain.get("nest.refresh") != refused { refusedSignIn = nil }
+        noteSignIn()
         shareSignIn()
         #if os(iOS) || os(tvOS)
         CameraEventMedia.prune()
@@ -137,6 +169,23 @@ final class NestCameras {
         CameraStreams.shared.availability(cameras)
     }
 
+    @ObservationIgnored private var offlineLook: Task<Void, Never>?
+
+    /// Google refused a camera's stream as offline. These cameras have no Connectivity trait (the list calls every one
+    /// online), so it's marked offline here, its tile says so, and nothing asks for its stream again until the list is
+    /// looked at again, in three minutes (a camera back by then starts by itself). It was asked again every minute,
+    /// on every device, for as long as it was off: a camera command each time.
+    func streamOffline(_ id: String) {
+        setOnline(id, false)
+        guard offlineLook == nil else { return }
+        offlineLook = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 180_000_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.offlineLook = nil
+            await self.load()
+        }
+    }
+
     /// Signs in with Google using the TVs' Device Access project and Google app (Client ID from the TV;
     /// the Secret is typed once here, as it was on the TV).
     func signIn(project: String, clientID: String, secret: String) async {
@@ -180,6 +229,7 @@ final class NestCameras {
         connected = false
         error = nil
         poll?.cancel(); poll = nil
+        offlineLook?.cancel(); offlineLook = nil
         cameras = []
         UserDefaults.standard.removeObject(forKey: nestCamerasKey)
         CameraStreams.shared.reset()
@@ -192,9 +242,14 @@ final class NestCameras {
         if let sc = t["scope"] as? String { Keychain.set(sc, for: "nest.scopes"); canAlert = sc.contains("pubsub") }
         if t["refresh_token"] is String { connected = true }
         if let a = t["access_token"] as? String { Keychain.set(a, for: "nest.access") }
-        if let r = t["refresh_token"] as? String { Keychain.set(r, for: "nest.refresh") }
+        if let r = t["refresh_token"] as? String {
+            Keychain.set(r, for: "nest.refresh")
+            // A new sign-in: the one Google refused is behind it.
+            if r != refusedSignIn { refusedSignIn = nil }
+        }
         let exp = (t["expires_in"] as? Double) ?? Double((t["expires_in"] as? Int) ?? 3600)
         Keychain.set(String(Date().addingTimeInterval(exp - 120).timeIntervalSince1970), for: "nest.expires")
+        noteSignIn()
         shareSignIn()
     }
 
@@ -212,7 +267,16 @@ final class NestCameras {
             // The sign-in Google refused a moment ago: not asked again until another one arrives.
             if r == self.refusedSignIn { throw OAuthRelay.Failure.refused("Connect the cameras again.") }
             do {
-                self.store(try await formPost("https://oauth2.googleapis.com/token", ["refresh_token": r, "client_id": id, "client_secret": sec, "grant_type": "refresh_token"]))
+                let t = try await formPost("https://oauth2.googleapis.com/token", ["refresh_token": r, "client_id": id, "client_secret": sec, "grant_type": "refresh_token"])
+                // Disconnected while Google answered (or another sign-in came meanwhile): this renewal is of the sign-in
+                // that was here, and isn't written back (it put a removed sign-in back on every device).
+                guard Keychain.get("nest.refresh") == r else {
+                    guard Keychain.get("nest.refresh") != nil else { throw OAuthRelay.Failure.refused("Connect the cameras again.") }
+                    if let a = Keychain.get("nest.access"), let e = Keychain.get("nest.expires").flatMap(Double.init),
+                       e > Date().timeIntervalSince1970 { return a }
+                    throw Busy()
+                }
+                self.store(t)
                 self.refusedSignIn = nil
             } catch {
                 // Google won't renew the sign-in this device holds. It's NOT removed: the family's sign-in travels to
@@ -221,7 +285,9 @@ final class NestCameras {
                 // every device starts afresh, and one with the old sign-in took the cameras away from all of them,
                 // minutes after they had been connected again). It's only remembered as refused, so Google isn't
                 // asked with it again; a newer one arriving from another device is used as it comes.
-                if "\(error.localizedDescription)".contains("invalid_grant") || error.localizedDescription.contains("expired or revoked") {
+                // (Also a Google app it no longer takes: its secret changed, or the app was removed from Google Cloud.)
+                let why = error.localizedDescription
+                if ["invalid_grant", "expired or revoked", "invalid_client", "unauthorized_client"].contains(where: { why.contains($0) }) {
                     self.refusedSignIn = r
                     throw OAuthRelay.Failure.refused("Connect the cameras again.")
                 }
@@ -238,7 +304,8 @@ final class NestCameras {
         // A camera command answers in a second or two: one that hangs is given up on sooner, and the player tries again.
         var r = URLRequest(url: url, timeoutInterval: path.hasSuffix(":executeCommand") ? 10 : 20)
         r.httpMethod = method
-        r.setValue("Bearer \(try await token())", forHTTPHeaderField: "Authorization")
+        let used = try await token()
+        r.setValue("Bearer \(used)", forHTTPHeaderField: "Authorization")
         if let body {
             r.setValue("application/json", forHTTPHeaderField: "Content-Type")
             r.httpBody = try JSONSerialization.data(withJSONObject: body)
@@ -254,8 +321,9 @@ final class NestCameras {
         guard (200..<300).contains(code) else {
             if code == 401 {
                 // The sign-in ran out early (Google ended it, or another device's renewal replaced it): renew it once
-                // and ask again, rather than showing an error until the next look.
-                Keychain.set(nil, for: "nest.access")
+                // and ask again, rather than showing an error until the next look. (Only the token this request used:
+                // one renewed while it was out is left be.)
+                if Keychain.get("nest.access") == used { Keychain.set(nil, for: "nest.access") }
                 if !retried { return try await call(method, path, body, retried: true) }
             }
             if code == 429 { throw RateLimited() }
@@ -327,7 +395,13 @@ final class NestCameras {
             }
             CameraStreams.shared.availability(cameras)
             if error != nil { error = nil }
-        } catch { self.error = error.localizedDescription }
+        } catch let e as OAuthRelay.Failure {
+            // Only Google's own words (a sign-in to connect again, access refused) are worth showing.
+            self.error = e.localizedDescription
+        } catch {
+            // Google busy, too many asks, no network: the next look tries again, and nothing needs anyone's attention.
+            Logger(subsystem: "com.woodruff.family", category: "camera").notice("camera list not read (\(error.localizedDescription, privacy: .public))")
+        }
     }
 
     // MARK: Live
@@ -529,8 +603,11 @@ final class CameraStreams {
     @ObservationIgnored private var backgroundAt: Date?
     /// Mac: cameras whose stream runs all the time (Vehicle Alerts watches them), never let go.
     @ObservationIgnored private(set) var pinned: Set<String> = []
-    /// The Mac: cameras whose picture is being taken for an alert right now.
-    @ObservationIgnored private var grabbing: Set<String> = []
+    /// The Mac: cameras whose picture is being taken for an alert right now, and how many pictures of each (two alerts
+    /// at once: the first to finish let the stream go while the second still waited for its picture).
+    @ObservationIgnored private var grabbing: [String: Int] = [:]
+    /// The Mac: cameras whose stream a picture for an alert started (let go again once the last such picture is taken).
+    @ObservationIgnored private var grabStarted: Set<String> = []
     /// When each camera's stream was first asked for and isn't live yet (for Settings → General → Speed).
     @ObservationIgnored private var askedAt: [String: Date] = [:]
     /// Every stream was let go (nothing on screen); a picture taken meanwhile lets its stream go too.
@@ -562,7 +639,20 @@ final class CameraStreams {
         askedAt = [:]
         pinned = []
         expanded = nil
+        // The cameras' last pictures go too, from memory and from this device: none stays once they're disconnected.
+        stills = [:]
+        stillAt = [:]
+        alertAt = [:]
+        let folder = Self.stillsFolder
+        Self.disk.async {
+            for f in (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? [] {
+                try? FileManager.default.removeItem(at: f)
+            }
+        }
     }
+
+    /// The stills' files are written (and removed) here, one at a time and in order, off the main thread.
+    nonisolated private static let disk = DispatchQueue(label: "com.woodruff.family.camera-stills", qos: .utility)
 
     /// Whether a tile or the big view shows [id] now.
     private func isShown(_ id: String) -> Bool { (shownCount[id] ?? 0) > 0 }
@@ -646,10 +736,9 @@ final class CameraStreams {
         if LivePlayer.nativeEnabled { NativeRTC.prewarm() }
         #endif
         warm(id)
-        #if os(iOS)
-        // One already showing the Mac's picture on its tile starts Google's stream now; the tiles behind slow down.
-        rethink()
-        #endif
+        // The tiles behind it wait from now, as they do once its view is up (iPhone: one already showing the Mac's
+        // picture on its tile starts Google's stream now, and the tiles behind slow down).
+        focus(id)
     }
 
     /// The camera's view is up (it starts and focuses its own stream).
@@ -662,7 +751,13 @@ final class CameraStreams {
     /// Starts [id]'s stream ahead of its view (a tapped alert, or one arriving while the app is open), so its live
     /// picture is ready the moment it's wanted. Let go again after [seconds] if nothing has shown it by then.
     func warm(_ id: String, letGoAfter seconds: Double = 60) {
+        #if os(tvOS)
+        // Apple TV: its pictures come from the Mac Studio, with the family's code, signed in to Google here or not
+        // (as its kept cameras are, `saved`).
+        guard NestCameras.shared.connected || CameraShareKey.token() != nil, !Demo.isOn else { return }
+        #else
         guard NestCameras.shared.connected, !Demo.isOn else { return }
+        #endif
         // Another camera is open: it keeps the bandwidth (unless this one's alert was just tapped).
         if let e = expanded ?? full, e != id, opening != id { return }
         let cam = NestCameras.shared.cameras.first { $0.id == id }
@@ -682,8 +777,9 @@ final class CameraStreams {
             try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
             guard let self, !Task.isCancelled else { return }
             self.warmEnds[id] = nil
-            guard let p = self.players[id], p.isRunning, !self.isShown(id), !self.pinned.contains(id),
-                  !self.grabbing.contains(id), self.expanded != id, self.full != id, self.opening != id else { return }
+            // (One waiting to try again too: it would have gone on trying, for nobody.)
+            guard let p = self.players[id], p.isRunning || p.isRetrying, !self.isShown(id), !self.pinned.contains(id),
+                  self.grabbing[id] == nil, self.expanded != id, self.full != id, self.opening != id else { return }
             p.pause()
             if self.status[id] != "Offline" { self.status[id] = "Paused" }
         }
@@ -761,7 +857,7 @@ final class CameraStreams {
         stills[id] = img
         let file = Self.stillFile(id)
         let kept = large ?? jpeg
-        DispatchQueue.global(qos: .utility).async { try? kept.write(to: file, options: .atomic) }
+        Self.disk.async { try? kept.write(to: file, options: .atomic) }
     }
 
     /// The camera's latest live picture as kept on disk (a JPEG), nil when there's none: an alert's picture when
@@ -769,6 +865,17 @@ final class CameraStreams {
     func latestStill(_ id: String) -> Data? {
         guard let d = try? Data(contentsOf: Self.stillFile(id)), d.count > 500 else { return nil }
         return d
+    }
+
+    /// The same, read off the main thread (after any still being written).
+    func latestStillOffMain(_ id: String) async -> Data? {
+        let file = Self.stillFile(id)
+        return await withCheckedContinuation { (c: CheckedContinuation<Data?, Never>) in
+            Self.disk.async {
+                let d = try? Data(contentsOf: file)
+                c.resume(returning: d.flatMap { $0.count > 500 ? $0 : nil })
+            }
+        }
     }
 
     /// The same, only when it was taken in the last [within] seconds (dated when it was taken, also one kept from before
@@ -811,7 +918,7 @@ final class CameraStreams {
             // stream while another camera is open).
             if ShareFeed.configured, !ShareFeed.isDown { p.start(); return }
             #endif
-            if p.isRunning { p.pause() }
+            if p.isRunning || p.isRetrying { p.pause() }
             if !heldBack.contains(cam.id) { heldBack.append(cam.id) }
             if status[cam.id] != "Offline" { status[cam.id] = "Paused" }
             return
@@ -836,6 +943,11 @@ final class CameraStreams {
                 status[c.id] = "Offline"
             } else if !was {
                 if isShown(c.id) || pinned.contains(c.id) { p.start() } else { status[c.id] = "Paused" }
+            } else if (backgroundAt == nil && isShown(c.id)) || pinned.contains(c.id), !p.isRunning, !p.isRetrying,
+                      !heldBack.contains(c.id), !behindOpenCamera(c.id) {
+                // On screen and stopped (it said "Connect the cameras again." while the sign-in was refused, and the
+                // sign-in works again now): it starts again by itself.
+                p.start()
             }
         }
     }
@@ -899,6 +1011,9 @@ final class CameraStreams {
 
     /// It closed: the tiles' streams start again (if Home is still showing them).
     func unfocus() {
+        // A camera being opened from a tapped alert keeps the tiles waiting (its view, once up, has them wait as long as
+        // it's open; if it never comes, `openFromAlert` lets them go).
+        guard opening == nil else { return }
         #if os(iOS)
         holdingBack?.cancel(); holdingBack = nil
         // The camera that closed goes back to the Mac's picture on its tile; the others speed up again.
@@ -1108,12 +1223,14 @@ final class CameraStreams {
         // it over would throw away its connection and wait out Google's pause between two commands for one camera.
         func fresh(_ p: LivePlayer) -> Bool { p.lastStart.map { s in away.map { s > $0 } ?? false } ?? false }
         // Streams iOS froze that nothing shows now are let go, so each starts fresh when it's shown again.
-        if long { for (k, p) in players where p.isRunning && !pinned.contains(k) && !grabbing.contains(k) && !isShown(k) && !fresh(p) && warmEnds[k] == nil { p.pause() } }
+        if long { for (k, p) in players where (p.isRunning || p.isRetrying) && !pinned.contains(k) && grabbing[k] == nil && !isShown(k) && !fresh(p) && warmEnds[k] == nil { p.pause() } }
         guard watching > 0 else { return }
         // Only the cameras on screen (not every stream opened since launch, nor the tiles paused behind an open
-        // camera); one Vehicle Alerts kept playing isn't interrupted.
+        // camera); one Vehicle Alerts kept playing isn't interrupted. A tile behind a camera that's open (or being
+        // opened from the alert just tapped) isn't started over: that would be a new start of Google's for it, while
+        // the open camera's goes first (iPhone: it shows the Mac's picture, which costs none).
         for (k, p) in players where p.camera.online && !heldBack.contains(k) && (isShown(k) || pinned.contains(k)) {
-            if long && !pinned.contains(k) && !fresh(p) { p.restart() } else { p.start() }
+            if long && !pinned.contains(k) && !fresh(p) && !behindOpenCamera(k) { p.restart() } else { p.start() }
         }
     }
 
