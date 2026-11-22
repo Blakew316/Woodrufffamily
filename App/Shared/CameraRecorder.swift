@@ -9,8 +9,8 @@ import os
 
 /// Each camera's last twenty-four seconds as real video, on the Mac that sends the family's alerts
 /// (`FrameGrabber.keepsMoments`), so an event's clip is the camera's own motion at its own frame rate (up to 30 a
-/// second) from a few seconds before the event to the seconds after it. The slideshow of the pictures kept for alerts
-/// (`EventClip.write`) stays as the fallback when there's no video here.
+/// second) from a few seconds before the event to the seconds after it. With no video here, an event has its picture
+/// only (there's no slideshow of pictures in its place).
 ///
 /// `FrameGrabber.renderFrame` hands over each frame (`feed`, on WebRTC's thread: a lock and a dispatch, nothing that
 /// waits); those the hardware decoder made go, at most 30 a second, to the camera's own H.264 encoder (VideoToolbox,

@@ -17,6 +17,10 @@ struct CameraHistoryEvent: Codable, Equatable, Identifiable {
     var clip: Bool
     /// The clip's length in seconds.
     var seconds: Double?
+    /// Its clip is real video: the camera's own (`CameraRecorder`) or Google's. Not a slideshow of pictures, nor the
+    /// broken-up video of the first recorder (both made before this): those are let go, and the event shows its
+    /// picture instead. (Absent in what was kept before: nil.)
+    var real: Bool? = nil
 
     var id: String { key }
 
@@ -62,6 +66,36 @@ enum CameraHistory {
         guard let folder, let d = try? Data(contentsOf: folder.appendingPathComponent("index.json")),
               let kept = try? JSONDecoder().decode([CameraHistoryEvent].self, from: d) else { return }
         all = kept
+        // A clip kept before each said whether it's real video is looked at: a slideshow of pictures, or the first
+        // recorder's broken-up video, goes, and its event shows its picture instead.
+        let looking = all.filter { $0.clip && $0.real != true }.map(\.key)
+        if !looking.isEmpty { Task { await look(at: looking) } }
+    }
+
+    /// Each of [keys]'s clips stays, as real video, when it's smooth and unbroken: one picture size throughout, at 18
+    /// pictures a second or more (Google's, and the second recorder's at 23 to 30), or ten or more for one of the
+    /// second recorder's sixteen seconds (a camera whose stream is slower). A slideshow (two or three a second), the
+    /// first recorder's (ten seconds, fifteen a second, its size changing), or one that won't open, goes.
+    private static func look(at keys: [String]) async {
+        var dropped = 0
+        for key in keys {
+            guard let mp4 = file(key, "mp4") else { continue }
+            let track = try? await AVURLAsset(url: mp4).loadTracks(withMediaType: .video).first
+            let rate = Double((try? await track?.load(.nominalFrameRate)) ?? 0)
+            let sizes = (try? await track?.load(.formatDescriptions))?.count ?? 0
+            guard let i = all.firstIndex(where: { $0.key == key }), all[i].clip, all[i].real != true else { continue }
+            let long = (all[i].seconds ?? 0) >= 12.5
+            if sizes == 1, rate >= 18 || (long && rate >= 10) {
+                all[i].real = true
+            } else {
+                try? FileManager.default.removeItem(at: mp4)
+                all[i].clip = false
+                all[i].seconds = nil
+                dropped += 1
+            }
+        }
+        save()
+        PushRelay.log.notice("camera history: of \(keys.count, privacy: .public) clips kept before, \(keys.count - dropped, privacy: .public) real video kept, \(dropped, privacy: .public) let go (their events keep their pictures)")
     }
 
     private static func save() {
@@ -76,7 +110,8 @@ enum CameraHistory {
 
     /// An alert went out for [camera] (or its clip came afterwards): its [picture] and its [clip] are kept under
     /// [key], whichever are given. Each camera's older events go, with their files.
-    static func keep(key: String, camera: String, title: String, at: Date, picture: URL?, clip: URL?) async {
+    /// [real]: the clip is real video (the camera's own or Google's), not a slideshow: only such a clip is kept.
+    static func keep(key: String, camera: String, title: String, at: Date, picture: URL?, clip: URL?, real: Bool = false) async {
         guard let jpg = file(key, "jpg"), let mp4 = file(key, "mp4") else { return }
         load()
         let manager = FileManager.default
@@ -85,7 +120,7 @@ enum CameraHistory {
             try? manager.copyItem(at: picture, to: jpg)
         }
         var length: Double?
-        if let clip, clip.pathExtension == "mp4", manager.fileExists(atPath: clip.path) {
+        if let clip, real, clip.pathExtension == "mp4", manager.fileExists(atPath: clip.path) {
             try? manager.removeItem(at: mp4)
             if (try? manager.copyItem(at: clip, to: mp4)) != nil {
                 let seconds = (try? await AVURLAsset(url: mp4).load(.duration))?.seconds ?? 0
@@ -98,7 +133,7 @@ enum CameraHistory {
         var event = all.first { $0.key == key }
             ?? CameraHistoryEvent(key: key, camera: camera, title: title, at: at.timeIntervalSince1970, clip: false, seconds: nil)
         event.clip = hasClip
-        if let length { event.seconds = length }
+        if let length { event.seconds = length; event.real = true }
         all.removeAll { $0.key == key }
         all.append(event)
         all.sort { $0.at < $1.at }
@@ -178,11 +213,19 @@ enum CameraHistoryClient {
     /// [camera]'s last events, newest first; none when the Mac Studio can't be reached (within [timeout] seconds).
     static func events(camera: String, timeout: Double = 6) async -> [CameraHistoryEvent] {
         guard let d = await get("/history", id: camera, timeout: timeout),
-              let list = try? JSONDecoder().decode([CameraHistoryEvent].self, from: d) else {
+              var list = try? JSONDecoder().decode([CameraHistoryEvent].self, from: d) else {
             reached = false
             return []
         }
         reached = true
+        // Only real video is a clip (the Mac Studio lets the others go); a copy of one of those kept on this device goes
+        // too, and the event plays its picture.
+        for i in list.indices where list[i].real != true {
+            list[i].clip = false
+            #if os(iOS)
+            if let f = CameraHistoryStore.has(list[i].key, "mp4") { try? FileManager.default.removeItem(at: f) }
+            #endif
+        }
         #if os(iOS)
         // Kept on this device: the camera's page shows it at once next time, and when the Mac Studio is out of reach.
         if !list.isEmpty { CameraHistoryStore.save(list, camera: camera) }
