@@ -96,6 +96,10 @@ final class NativeRTC: NSObject, RTCPeerConnectionDelegate, RTCVideoViewDelegate
         // Audio, video and data on one connection: fewer to set up before the picture.
         config.bundlePolicy = .maxBundle
         config.rtcpMuxPolicy = .require
+        // The sound kept close behind the picture: a short jitter buffer that catches up quickly (turned on a while
+        // after the stream started, it lagged up to four seconds behind).
+        config.audioJitterBufferMaxPackets = 25
+        config.audioJitterBufferFastAccelerate = true
         guard let pc = Self.factory.peerConnection(with: config, constraints: Self.constraints, delegate: self) else {
             throw NSError(domain: "NativeRTC", code: 1, userInfo: [NSLocalizedDescriptionKey: "No connection"])
         }
@@ -116,12 +120,13 @@ final class NativeRTC: NSObject, RTCPeerConnectionDelegate, RTCVideoViewDelegate
         return sdp.sdp
     }
 
-    /// Google's answer (on the main thread too).
+    /// Google's answer (on the main thread too), as receive-only (`NestCameras.receiveOnly`).
     @MainActor
     func answer(_ sdp: String) async throws {
         guard let pc else { return }
+        let remote = RTCSessionDescription(type: .answer, sdp: NestCameras.receiveOnly(sdp))
         try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
-            pc.setRemoteDescription(RTCSessionDescription(type: .answer, sdp: sdp)) { e in
+            pc.setRemoteDescription(remote) { e in
                 if let e { c.resume(throwing: e) } else { c.resume() }
             }
         }
@@ -137,9 +142,14 @@ final class NativeRTC: NSObject, RTCPeerConnectionDelegate, RTCVideoViewDelegate
         audioTracks = []
         let old = pc
         pc = nil
-        old?.close()
+        // Closed (and let go of) off the main thread: closing waits for WebRTC's own threads to finish with it, which
+        // held the screen up as a camera closed or started again.
+        if let old { Self.closing.async { old.close() } }
         grabber.clear()
     }
+
+    /// Where connections are closed, one at a time.
+    private static let closing = DispatchQueue(label: "com.woodruff.family.camera-close", qos: .utility)
 
     /// The picture now as a JPEG at most [maxSide] pixels across (for stills, alerts and Vehicle Alerts), made off the
     /// main thread (Vehicle Alerts and the Apple TVs ask about once a second).
@@ -175,15 +185,21 @@ final class NativeRTC: NSObject, RTCPeerConnectionDelegate, RTCVideoViewDelegate
     func moments(since: Date) -> [FrameGrabber.Moment] { grabber.moments(since: since) }
     #endif
 
-    private func say(_ s: String) {
-        DispatchQueue.main.async { [weak self] in self?.onState?(s) }
+    /// [s] from [connection], said on the main thread only if it's still the connection in use (a closed one's last
+    /// word came after the next one had started, and was taken for its).
+    private func say(_ s: String, from connection: RTCPeerConnection) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.pc === connection else { return }
+            self.onState?(s)
+        }
     }
 
     // MARK: RTCPeerConnectionDelegate (called on WebRTC's own thread)
+    // (Which connection it is is looked at on the main thread, where `pc` is set: read here, it raced the main thread's
+    // change of it.)
 
     func peerConnection(_ peerConnection: RTCPeerConnection, didChange stateChanged: RTCSignalingState) {}
     func peerConnection(_ peerConnection: RTCPeerConnection, didAdd stream: RTCMediaStream) {
-        guard peerConnection === pc else { return }
         for a in stream.audioTracks { DispatchQueue.main.async { [weak self] in self?.attachAudio(a, from: peerConnection) } }
         if let v = stream.videoTracks.first { DispatchQueue.main.async { [weak self] in self?.attach(v, from: peerConnection) } }
     }
@@ -196,18 +212,16 @@ final class NativeRTC: NSObject, RTCPeerConnectionDelegate, RTCVideoViewDelegate
     func peerConnection(_ peerConnection: RTCPeerConnection, didOpen dataChannel: RTCDataChannel) {}
 
     func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCPeerConnectionState) {
-        guard peerConnection === pc else { return }
         switch newState {
-        case .connected: say("Live")
-        case .failed: say("failed")
-        case .disconnected: say("Reconnecting…")
+        case .connected: say("Live", from: peerConnection)
+        case .failed: say("failed", from: peerConnection)
+        case .disconnected: say("Reconnecting…", from: peerConnection)
         case .closed: break
-        default: say("Starting…")
+        default: say("Starting…", from: peerConnection)
         }
     }
 
     func peerConnection(_ peerConnection: RTCPeerConnection, didAdd rtpReceiver: RTCRtpReceiver, streams mediaStreams: [RTCMediaStream]) {
-        guard peerConnection === pc else { return }
         if let a = rtpReceiver.track as? RTCAudioTrack {
             a.isEnabled = false
             DispatchQueue.main.async { [weak self] in self?.attachAudio(a, from: peerConnection) }
@@ -227,9 +241,31 @@ final class NativeRTC: NSObject, RTCPeerConnectionDelegate, RTCVideoViewDelegate
         videoTrack?.remove(view)
         videoTrack?.remove(grabber)
         videoTrack = track
+        #if os(macOS)
+        if drawing { track.add(view) }
+        #else
         track.add(view)
+        #endif
         track.add(grabber)
     }
+
+    #if os(macOS)
+    /// Mac: the picture is drawn only while its view is in a window that can be seen, not in the far-off one the
+    /// cameras play in while no window shows them (there every frame of every camera kept live was drawn, for
+    /// nobody). Its frames are still taken (`grabber`: stills, alerts, the camera share) either way. On the main thread.
+    private var drawing = false
+
+    /// Its view went into a window or out of one (the stage moved, or the native picture went onto the stage).
+    @MainActor
+    func screenChanged() {
+        let w = view.window
+        let on = w != nil && !(w is OffscreenCameraWindow)
+        guard on != drawing else { return }
+        drawing = on
+        guard let t = videoTrack else { return }
+        if on { t.add(view) } else { t.remove(view) }
+    }
+    #endif
 }
 
 /// Where a camera's picture goes on screen. It crops the native picture to fill, as the web page's video does (the
@@ -278,6 +314,13 @@ final class PictureStage: StageView {
     #else
     override func layout() { super.layout(); place() }
     override func resizeSubviews(withOldSize oldSize: NSSize) { super.resizeSubviews(withOldSize: oldSize); place() }
+
+    /// Mac: it went into a window or out of one (its native picture is drawn only where it can be seen).
+    var onWindowChange: (() -> Void)?
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        onWindowChange?()
+    }
     #endif
 
     private func place() {
@@ -367,7 +410,8 @@ final class FrameGrabber: NSObject, RTCVideoRenderer, @unchecked Sendable {
             let side = max(image.extent.width, image.extent.height)
             if side > CGFloat(maxSide), side > 0 {
                 let k = CGFloat(maxSide) / side
-                image = image.transformed(by: CGAffineTransform(scaleX: k, y: k))
+                // (Filtered as it shrinks: a plain transform skipped pixels, and the picture came out jagged.)
+                image = image.transformed(by: CGAffineTransform(scaleX: k, y: k), highQualityDownsample: true)
             }
             let r = image.extent.integral
             if r.width >= 1, r.height >= 1 { picture = ci.createCGImage(image, from: r) }

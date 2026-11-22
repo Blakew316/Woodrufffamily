@@ -355,6 +355,10 @@ final class ShareFeed {
 
     func start() {
         guard task == nil else { checkRate(); return }
+        // A new run asks afresh: what the last one found (no answer, perhaps long ago and away from home) isn't held
+        // against it. (A tile shown again at home started Google's stream at once for it: a camera command for nothing,
+        // the Mac's picture there a moment later. A miss in the last minute still counts: `isDown`.)
+        if down { down = false; onDown?(false) }
         task = Task { [weak self] in await self?.run() }
     }
 

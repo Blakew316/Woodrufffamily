@@ -112,6 +112,8 @@ final class LivePlayer: NSObject {
     private var lastKept: Date?
     private var saidNotSharing = false
     var isRunning: Bool { feed != nil }
+    /// (The iPhone's waits to try Google again after a failure; this one never waits that way.)
+    var isRetrying: Bool { false }
     var isLive: Bool { live }
     /// When the feed last started.
     private(set) var lastStart: Date?

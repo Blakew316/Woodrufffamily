@@ -262,6 +262,8 @@ final class NestCameras {
         let task = Task<String, Error> { @MainActor in
             defer { self.refreshing = nil }
             guard let r = Keychain.get("nest.refresh"), let id = self.clientID, let sec = Keychain.get("nest.secret") else {
+                // Nothing to renew it with: as good as refused (nothing asks again until a sign-in comes).
+                self.refusedSignIn = Keychain.get("nest.refresh") ?? ""
                 throw OAuthRelay.Failure.refused("Connect the cameras again.")
             }
             // The sign-in Google refused a moment ago: not asked again until another one arrives.
@@ -508,7 +510,15 @@ final class NestCameras {
         }
         let res = r["results"] as? [String: Any] ?? [:]
         guard let a = res["answerSdp"] as? String, let s = res["mediaSessionId"] as? String else { throw OAuthRelay.Failure.refused("The camera didn’t answer.") }
-        return (a, s, expiry(res))
+        return (Self.receiveOnly(a), s, expiry(res))
+    }
+
+    /// Google's answer with its media lines' "a=sendrecv" as "a=sendonly": this device only receives (its offer's audio
+    /// and video are recvonly), and newer WebRTC (and Safari's) refuse an answer that says it sends both ways
+    /// ("Incompatible send direction"). Google answers sendonly now; this only guards against it changing.
+    nonisolated static func receiveOnly(_ sdp: String) -> String {
+        guard sdp.contains("a=sendrecv") else { return sdp }
+        return sdp.replacingOccurrences(of: "(?m)^a=sendrecv(?=\\r?$)", with: "a=sendonly", options: .regularExpression)
     }
 
     /// [expires]: when the stream ends without it. [live]: the stream is playing (its renewal goes ahead of new starts).
@@ -590,6 +600,9 @@ final class CameraStreams {
     var full: String?
     /// The alert a camera was opened from: its clip or snapshot replays above the live view.
     var replay: CameraReplay?
+    /// iPhone and iPad: counted up each time the app goes to the background (an open camera's sound button shows it off
+    /// then).
+    private(set) var wentAway = 0
     /// A camera being opened from a tapped alert, before its view is up: its stream goes first, and the tiles wait.
     @ObservationIgnored private(set) var opening: String?
     @ObservationIgnored private var openingEnds: Task<Void, Never>?
@@ -944,7 +957,7 @@ final class CameraStreams {
             } else if !was {
                 if isShown(c.id) || pinned.contains(c.id) { p.start() } else { status[c.id] = "Paused" }
             } else if (backgroundAt == nil && isShown(c.id)) || pinned.contains(c.id), !p.isRunning, !p.isRetrying,
-                      !heldBack.contains(c.id), !behindOpenCamera(c.id) {
+                      !heldBack.contains(c.id), !behindOpenCamera(c.id), !NestCameras.shared.signInRefused {
                 // On screen and stopped (it said "Connect the cameras again." while the sign-in was refused, and the
                 // sign-in works again now): it starts again by itself.
                 p.start()
@@ -1084,22 +1097,28 @@ final class CameraStreams {
         // rather than waited on.
         if p.isRunning, !p.isLive, let s = p.lastStart, Date().timeIntervalSince(s) > 20 { p.restart() }
         let started = !p.isRunning
-        grabbing.insert(cam.id)
-        var borrowed = false
+        grabbing[cam.id, default: 0] += 1
+        if started { grabStarted.insert(cam.id) }
         if p.surface.window == nil, let host = grabWindow.contentView {
             p.surface.frame = host.bounds
             host.addSubview(p.surface)
             grabWindow.orderBack(nil)
-            borrowed = true
         }
         if started { p.start() }
         defer {
-            grabbing.remove(cam.id)
-            if borrowed, p.surface.superview === grabWindow.contentView { p.surface.removeFromSuperview() }
-            if grabWindow.contentView?.subviews.isEmpty ?? true { grabWindow.orderOut(nil) }
-            // Started for this picture: let go again unless something shows this camera. (Any tile on screen kept it, one
-            // of another camera too: it streamed, renewing with Google every 3½ minutes, until Home was left.)
-            if !pinned.contains(cam.id), letGo || (started && expanded != cam.id && full != cam.id && !isShown(cam.id)) { p.pause() }
+            // Only once the last picture being taken of this camera is done (two alerts at once: the first one done let
+            // go of the stream the second was still waiting on).
+            let left = (grabbing[cam.id] ?? 1) - 1
+            grabbing[cam.id] = left > 0 ? left : nil
+            if left <= 0 {
+                let startedHere = grabStarted.remove(cam.id) != nil
+                // Back out of the far-off window, unless Vehicle Alerts keeps it there (or it's on screen now).
+                if !pinned.contains(cam.id), p.surface.superview === grabWindow.contentView { p.surface.removeFromSuperview() }
+                if grabWindow.contentView?.subviews.isEmpty ?? true { grabWindow.orderOut(nil) }
+                // Started for these pictures: let go again unless something shows this camera. (Any tile on screen kept
+                // it, one of another camera too: it streamed, renewing with Google every 3½ minutes, until Home was left.)
+                if !pinned.contains(cam.id), letGo || (startedHere && expanded != cam.id && full != cam.id && !isShown(cam.id)) { p.pause() }
+            }
         }
         let end = Date().addingTimeInterval(timeout)
         // Already playing (on screen, or Vehicle Alerts keeping it): its picture now, no settling needed.
@@ -1142,7 +1161,10 @@ final class CameraStreams {
         // Asked every second for a camera watched for vehicles, this started it again at once: nine tries in a minute
         // while the driveway's connection was down, each a command to Google (which allows only so many, for every
         // camera together) and each a stream that starts small again.
-        if cam.online, !p.isRunning, !p.isRetrying { p.start() }
+        // Nor while Google refuses the sign-in: each start would fail at once (it said "Connect the cameras again."),
+        // and this is asked every second or two: a connection made and closed each time. A new sign-in starts it again
+        // (`availability`).
+        if cam.online, !p.isRunning, !p.isRetrying, !NestCameras.shared.signInRefused { p.start() }
         return p
     }
 
@@ -1199,10 +1221,16 @@ final class CameraStreams {
     /// came up): keep the streams a while, in case it's a quick switch.
     func background(after seconds: Double = CameraStreams.keptInBackground) {
         backgroundAt = Date()
+        #if os(iOS)
+        // The sound stops now: the streams are kept a minute, in case it's a quick switch, and an open camera's sound
+        // played on all that time.
+        for p in players.values { p.setMuted(true) }
+        wentAway += 1
+        #endif
         guard seconds > 0 else {
             // Each ends now, its tile left as it was (no "Paused" in the app switcher's picture of it).
             idle?.cancel(); idle = nil
-            for (k, p) in players where !pinned.contains(k) && !grabbing.contains(k) { p.pause() }
+            for (k, p) in players where !pinned.contains(k) && grabbing[k] == nil { p.pause() }
             return
         }
         letGoSoon(after: seconds)
@@ -1226,11 +1254,10 @@ final class CameraStreams {
         if long { for (k, p) in players where (p.isRunning || p.isRetrying) && !pinned.contains(k) && grabbing[k] == nil && !isShown(k) && !fresh(p) && warmEnds[k] == nil { p.pause() } }
         guard watching > 0 else { return }
         // Only the cameras on screen (not every stream opened since launch, nor the tiles paused behind an open
-        // camera); one Vehicle Alerts kept playing isn't interrupted. A tile behind a camera that's open (or being
-        // opened from the alert just tapped) isn't started over: that would be a new start of Google's for it, while
-        // the open camera's goes first (iPhone: it shows the Mac's picture, which costs none).
+        // camera); one Vehicle Alerts kept playing isn't interrupted. (iPhone: a tile behind a camera that's open, or
+        // being opened from the alert just tapped, starts no Google stream of its own: `mayStartGoogle`.)
         for (k, p) in players where p.camera.online && !heldBack.contains(k) && (isShown(k) || pinned.contains(k)) {
-            if long && !pinned.contains(k) && !fresh(p) && !behindOpenCamera(k) { p.restart() } else { p.start() }
+            if long && !pinned.contains(k) && !fresh(p) { p.restart() } else { p.start() }
         }
     }
 
@@ -1241,7 +1268,7 @@ final class CameraStreams {
             guard !Task.isCancelled, let self else { return }
             self.letGo = true
             // A stream Vehicle Alerts watches, or a picture being taken for an alert, keeps going.
-            let keep = self.pinned.union(self.grabbing)
+            let keep = self.pinned.union(self.grabbing.keys)
             for (k, p) in self.players where !keep.contains(k) { p.pause() }
             for k in self.status.keys where self.status[k] != "Offline" && !keep.contains(k) { self.status[k] = "Paused" }
         }
@@ -1301,19 +1328,24 @@ struct LiveCameraTile: View, Equatable {
     /// view marks it open as it comes up: marked before, a view the system didn't put up was never asked for again.)
     private func tapped() {
         guard HomeLayout.shared.tapsAllowed else { return }
-        if camera.webRTC && camera.online { open() }
-        else if !camera.online { checkAgain() }
+        if camera.webRTC && online { open() }
+        else if !online { checkAgain() }
     }
 
+    /// Google can reach it: listed online, and its stream wasn't refused as offline (opened, it was a black view and a
+    /// camera command spent).
+    private var online: Bool { camera.online && streams.status[camera.id] != "Offline" }
+
     var body: some View {
-        let status = camera.online ? (streams.status[camera.id] ?? "Starting…") : (checking ? "Checking…" : "Offline")
+        let online = self.online
+        let status = online ? (streams.status[camera.id] ?? "Starting…") : (checking ? "Checking…" : "Offline")
         ZStack(alignment: .bottomLeading) {
             Color.black
             if camera.webRTC && ready && streams.expanded != camera.id {
                 LiveWebView(player: streams.player(camera)).allowsHitTesting(false)
             }
             // Its last live picture, dimmed, over the black of a stream still connecting (gone once it's live).
-            if status != "Live", camera.online, let still = streams.stills[camera.id] {
+            if status != "Live", online, let still = streams.stills[camera.id] {
                 Color.black.overlay { Image(platformImage: still).resizable().scaledToFill().opacity(0.55) }.clipped()
                     .allowsHitTesting(false)
             }
@@ -1322,10 +1354,13 @@ struct LiveCameraTile: View, Equatable {
                     if (camera.webRTC || checking) && status.hasSuffix("…") && streams.expanded != camera.id { ProgressView().tint(.white) }
                     Text(caption(status))
                         .font(.caption).foregroundStyle(.white.opacity(0.75)).multilineTextAlignment(.center).padding(.horizontal)
-                    // The picture behind is the last live one: how old it is, so it's never taken for live.
-                    if camera.online, streams.stills[camera.id] != nil, let at = streams.stillAt[camera.id] {
-                        Text("Last picture " + at.formatted(.relative(presentation: .named)))
-                            .font(.caption2).foregroundStyle(.white.opacity(0.6))
+                    // The picture behind is the last live one: how old it is, so it's never taken for live (said again
+                    // as it ages: drawn once, it said "1 minute ago" for an hour).
+                    if online, streams.stills[camera.id] != nil, let at = streams.stillAt[camera.id] {
+                        TimelineView(.periodic(from: .now, by: 30)) { _ in
+                            Text("Last picture " + at.formatted(.relative(presentation: .named)))
+                                .font(.caption2).foregroundStyle(.white.opacity(0.6))
+                        }
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1342,9 +1377,10 @@ struct LiveCameraTile: View, Equatable {
         .modifier(CameraTileShape(fill: fill, compact: compact))
         .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(.white.opacity(0.08)))
-        // Just sent an alert: a soft cyan glow pulses round it for a minute.
+        // Just sent an alert: a soft cyan glow pulses round it for a minute (not behind a camera that's open: it
+        // breathed there unseen, every frame, under the live picture).
         .overlay {
-            if let at = streams.alertAt[camera.id], Date().timeIntervalSince(at) < 60 {
+            if streams.expanded == nil, let at = streams.alertAt[camera.id], Date().timeIntervalSince(at) < 60 {
                 AlertGlow(since: at).id(at)
             }
         }
@@ -1359,8 +1395,8 @@ struct LiveCameraTile: View, Equatable {
         #endif
         .contextMenu {
             ArrangeHomeButton()
-            if camera.webRTC && camera.online { Button("Open") { open() } }
-            if !camera.online { Button("Check Again") { checkAgain() } }
+            if camera.webRTC && online { Button("Open") { open() } }
+            if !online { Button("Check Again") { checkAgain() } }
             FavoriteButton(id: camera.id)
         }
         // After the first frame: the web view, and the stream.
@@ -1396,7 +1432,7 @@ struct LiveCameraTile: View, Equatable {
 
     /// What the tile says over its picture when it isn't simply live.
     private func caption(_ status: String) -> String {
-        if !camera.online { return checking ? "Checking…" : "Offline · \(tapWord) to Check Again" }
+        if !online { return checking ? "Checking…" : "Offline · \(tapWord) to Check Again" }
         if !camera.webRTC { return "Live view not supported" }
         if streams.expanded == camera.id { return "Open in the big view" }
         return status
@@ -1441,7 +1477,27 @@ struct CameraLiveView: View {
     /// Apple TV: the remote is on the picture (the only place it can be), so its buttons are heard there.
     @FocusState private var onPicture: Bool
     #endif
+    /// Its coming up has been noted (`opened`, `focus`, `show`): noted once, and undone once as it goes.
+    @State private var noted = false
     private let streams = CameraStreams.shared
+
+    /// Google can reach it: as the camera list says now (not as it was when the view opened), and its stream wasn't
+    /// refused as offline.
+    private var online: Bool {
+        let listed = NestCameras.shared.cameras.first(where: { $0.id == camera.id })?.online ?? camera.online
+        return listed && streams.status[camera.id] != "Offline"
+    }
+
+    /// How the live picture stands, in words.
+    private var statusText: String {
+        guard online else { return "Offline" }
+        #if !os(tvOS)
+        // Disconnected while it was open: its stream is gone and nothing will start one (Apple TV's pictures come from
+        // the Mac Studio, signed in or not).
+        if !NestCameras.shared.connected { return "Connect the cameras again." }
+        #endif
+        return streams.status[camera.id] ?? "Starting…"
+    }
 
     var body: some View {
         let player = streams.player(camera)
@@ -1478,7 +1534,7 @@ struct CameraLiveView: View {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(camera.name).font(.title3.bold()).foregroundStyle(.white)
-                        Text(camera.online ? (streams.status[camera.id] ?? "Starting…") : "Offline").font(.subheadline).foregroundStyle(.white.opacity(0.7))
+                        Text(statusText).font(.subheadline).foregroundStyle(.white.opacity(0.7))
                     }
                     Spacer()
                     GlassCircle(symbol: muted ? "speaker.slash.fill" : "speaker.wave.2.fill", size: 36) {
@@ -1500,18 +1556,36 @@ struct CameraLiveView: View {
             phoneBody(player)
             #endif
         }
-        .onAppear { streams.expanded = camera.id; streams.opened(camera.id); streams.focus(camera.id); streams.show(camera) }
+        .onAppear {
+            guard !noted else { return }
+            noted = true
+            streams.expanded = camera.id; streams.opened(camera.id); streams.focus(camera.id); streams.show(camera)
+            #if os(iOS) || os(tvOS)
+            // The screen stays on while a camera is open (the iPhone locked, and the Apple TV's screen saver came up,
+            // over the picture).
+            CameraAwake.hold()
+            #endif
+        }
         .onDisappear {
+            guard noted else { return }
+            noted = false
             player.setMuted(true)
             if streams.replay?.camera == camera.id { streams.replay = nil }
             if streams.expanded == camera.id { streams.expanded = nil }
             streams.hide(camera.id)
-            streams.unfocus()
+            // (Not while another camera is being opened from a tapped alert: the tiles keep waiting for it.)
+            if streams.opening == nil || streams.opening == camera.id { streams.unfocus() }
+            #if os(iOS) || os(tvOS)
+            CameraAwake.release()
+            #endif
         }
-        #if os(tvOS)
-        // Apple TV: the screen saver stays away while a camera is open (it came up over the picture).
-        .onAppear { TVAwake.hold() }
-        .onDisappear { TVAwake.release() }
+        #if os(iOS) || os(tvOS)
+        // A new alert for this camera while it's open (its replay replaced): the alert's moment shows, not live.
+        .onChange(of: replay?.key) { _, key in if key != nil { showLive = false } }
+        #endif
+        #if os(iOS)
+        // Away from the app: its sound has stopped (`CameraStreams.background`), and its button says so.
+        .onChange(of: streams.wentAway) { _, _ in muted = true }
         #endif
     }
 
@@ -1566,18 +1640,28 @@ struct CameraLiveView: View {
     private var replay: CameraReplay? { streams.replay.flatMap { $0.camera == camera.id ? $0 : nil } }
 
     private var subtitle: String {
-        if let r = replay, !showLive { return "\(r.title) · \(r.at.formatted(date: .omitted, time: .shortened))" }
-        return camera.online ? (streams.status[camera.id] ?? "Starting…") : "Offline"
+        if let r = replay, !showLive { return "\(r.title) · \(Self.when(r.at))" }
+        return statusText
     }
 
-    /// The dot by the status. Apple TV's picture can be an older one while the Mac Studio's stream for the camera
-    /// starts again ("Updating…"), so there it's red only while the picture is live.
+    /// When an alert's moment was, as the camera's events say it: the time today, else with the day ("Yesterday, 7:34 PM").
+    private static func when(_ date: Date) -> String {
+        let time = date.formatted(date: .omitted, time: .shortened)
+        if Calendar.current.isDateInToday(date) { return time }
+        if Calendar.current.isDateInYesterday(date) { return "Yesterday, " + time }
+        return date.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day()) + ", " + time
+    }
+
+    /// The dot by the status: red only while the picture is live (an older picture can be up while the stream starts
+    /// again, and a red dot by "Reconnecting…" called it live).
     private var dotColor: Color {
-        #if os(tvOS)
-        return camera.online && streams.status[camera.id] == "Live" ? .red : .gray
-        #else
-        return camera.online ? .red : .gray
-        #endif
+        online && statusText == "Live" ? .red : .gray
+    }
+
+    /// The live picture's sound: on (if asked for) only while it's the picture shown. Under an alert's replay it played
+    /// unseen, over the replay's silent clip.
+    private func applySound(_ player: LivePlayer) {
+        player.setMuted(muted || (replay != nil && !showLive))
     }
 
     #if os(tvOS)
@@ -1598,7 +1682,9 @@ struct CameraLiveView: View {
                 // The live picture is under the alert's moment from the start (hidden by it), so Live is there at once.
                 LiveWebView(player: player)
                 if let r = replay, !showLive {
+                    // (A new view for each event, as on the iPhone: a new alert's moment starts afresh.)
                     EventReplayView(replay: r) { withAnimation(.smooth(duration: 0.25)) { showLive = true } }
+                        .id(r.key)
                 }
             }
             .ignoresSafeArea()
@@ -1632,9 +1718,12 @@ struct CameraLiveView: View {
         .focusEffectDisabled()
         .focused($onPicture)
         .onPlayPauseCommand {
+            CameraAwake.pressed()
             guard replay != nil else { return }
             withAnimation(.smooth(duration: 0.25)) { showLive.toggle() }
         }
+        // (Someone's at the remote: the screen stays on.)
+        .onMoveCommand { _ in CameraAwake.pressed() }
         .onExitCommand { close() }
         .presentationBackground(.clear)
         .onAppear {
@@ -1661,6 +1750,8 @@ struct CameraLiveView: View {
                 // plays where the live picture is (the alert's own replay), with Live a tap away. (The pane brings
                 // its own space above it, so a camera with no events yet sits where it always did.)
                 CameraEventsList(camera: camera.id) { event, file in
+                    // (Its file can come after the camera has closed: then it's no replay for the next time it opens.)
+                    guard streams.expanded == camera.id else { return }
                     streams.replay = CameraReplay(camera: camera.id, key: event.key, event: nil, clip: nil, title: event.title,
                                                   at: Date(timeIntervalSince1970: event.at), media: file)
                     withAnimation(.smooth(duration: 0.25)) { showLive = false }
@@ -1688,8 +1779,14 @@ struct CameraLiveView: View {
         }
         .presentationBackground(.clear)
         .onAppear { withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) { appeared = true } }
+        // Live shown or the replay: the live picture's sound only with the live picture.
+        .onChange(of: showLive) { _, _ in applySound(player) }
         .fullScreenCover(isPresented: $fullScreen, onDismiss: { reattach += 1 }) {
             CameraFullScreen(camera: camera, player: player, muted: $muted)
+                // Over the camera's view, which stays in place underneath (a plain cover takes the view under it off
+                // the screen: the camera was taken for closed, muted, its replay dropped, the tiles started again, and
+                // two minutes on the stream the full screen showed was let go).
+                .presentationBackground(.black)
         }
     }
 
@@ -1699,7 +1796,8 @@ struct CameraLiveView: View {
             if let r = replay, !showLive {
                 ZStack {
                     // The live picture connects underneath meanwhile (hidden by the replay), so Live is ready at once.
-                    LiveWebView(player: player).id(reattach)
+                    // (No touches for the pictures: a swipe down on them closes the card, as anywhere on it.)
+                    LiveWebView(player: player).id(reattach).allowsHitTesting(false)
                     // (A new view for each event: one picked from the list under the picture starts afresh, with
                     // nothing of the event before it.)
                     EventReplayView(replay: r) { withAnimation(.smooth(duration: 0.25)) { showLive = true } }
@@ -1708,7 +1806,7 @@ struct CameraLiveView: View {
             } else if fullScreen {
                 Color.black
             } else {
-                LiveWebView(player: player).id(reattach)
+                LiveWebView(player: player).id(reattach).allowsHitTesting(false)
             }
         }
         .aspectRatio(16 / 9, contentMode: .fit)
@@ -1751,7 +1849,7 @@ struct CameraLiveView: View {
                 // Screen: the picture takes most of the screen there already, so it was only a stop for the remote.
                 #if !os(tvOS)
                 GlassCircle(symbol: muted ? "speaker.slash.fill" : "speaker.wave.2.fill", size: 30) {
-                    muted.toggle(); player.setMuted(muted)
+                    muted.toggle(); applySound(player)
                 }
                 .accessibilityLabel(muted ? "Turn Sound On" : "Turn Sound Off")
                 if showLive || replay == nil {
@@ -1776,26 +1874,60 @@ struct CameraLiveView: View {
     #endif
 }
 
-#if os(tvOS)
-/// Apple TV: holds the screen saver off while a camera is open (with nothing pressed on the remote for a few minutes
-/// it came up over the picture), and lets it come again as it would once every open camera has closed.
+#if os(iOS) || os(tvOS)
+/// Holds the screen on while a camera is open (the iPhone's auto-lock, and the Apple TV's screen saver with nothing
+/// pressed on the remote for a few minutes, came up over the picture), and lets it sleep again as it would once every
+/// open camera has closed. Apple TV: also twenty minutes after the remote was last pressed, so a camera left open
+/// doesn't keep the TV's screen on all night.
 @MainActor
-enum TVAwake {
+enum CameraAwake {
     private static var holds = 0
-    /// Whether it was already held off before the first camera opened (put back as it was).
-    private static var before = false
+    #if os(tvOS)
+    private static var lapse: Task<Void, Never>?
+    #endif
 
     static func hold() {
-        if holds == 0 { before = UIApplication.shared.isIdleTimerDisabled }
         holds += 1
         UIApplication.shared.isIdleTimerDisabled = true
+        #if os(tvOS)
+        pressed()
+        #endif
     }
 
     static func release() {
         guard holds > 0 else { return }
         holds -= 1
-        if holds == 0 { UIApplication.shared.isIdleTimerDisabled = before }
+        guard holds == 0 else { return }
+        #if os(tvOS)
+        lapse?.cancel(); lapse = nil
+        #endif
+        mayRest()
     }
+
+    /// The screen may sleep again. Apple TV: not under a film that's open (its player keeps the screen on while it plays,
+    /// and the value it had before the camera opened was the film's from then: put back, it kept the screen saver away
+    /// for good once that film had ended). The iPhone's film player keeps its screen on by itself.
+    private static func mayRest() {
+        #if os(tvOS)
+        UIApplication.shared.isIdleTimerDisabled = NativePlayer.shared.isOpen
+        #else
+        UIApplication.shared.isIdleTimerDisabled = false
+        #endif
+    }
+
+    #if os(tvOS)
+    /// A press on the remote while a camera is open: twenty minutes more.
+    static func pressed() {
+        guard holds > 0 else { return }
+        UIApplication.shared.isIdleTimerDisabled = true
+        lapse?.cancel()
+        lapse = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_200_000_000_000)
+            guard !Task.isCancelled, holds > 0 else { return }
+            mayRest()
+        }
+    }
+    #endif
 }
 #endif
 
@@ -1870,6 +2002,11 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
     /// The native player has played this camera live: a failure after that is the network's (the router restarting),
     /// so it starts again natively, not on the web page (which has no check that its picture is still coming).
     private var nativeWorked = false
+    /// The native player's failures in a row before it has played this camera: the web page takes over at the second
+    /// (one failure on a phone's network was often only the network's, and the page did no better).
+    private var nativeMisses = 0
+    /// The wait for the native connection's first frame, before "Live" is said (`liveOnFirstFrame`).
+    private var firstFrame: Task<Void, Never>?
     /// Sound was asked for (the web page needs telling again when it takes over).
     private var soundOn = false
     private var nativeWatch: Task<Void, Never>?
@@ -1967,8 +2104,17 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
         surface.wantsLayer = true
         surface.layer?.backgroundColor = NSColor.black.cgColor
         surface.layer?.masksToBounds = true
+        // The native picture is drawn only while the stage is in a window that can be seen (`NativeRTC.screenChanged`).
+        surface.onWindowChange = { [weak self] in self?.stageMoved() }
         #endif
     }
+
+    #if os(macOS)
+    /// The stage went into a window, or out of one (the far-off one the cameras play in while no window shows them).
+    private func stageMoved() {
+        if usingNative { native.screenChanged() }
+    }
+    #endif
 
     /// Starts the stream unless it's already running. iPhone and iPad: the camera is wanted on screen, and what plays
     /// (the Mac Studio's picture, Google's stream, or both) is worked out from there (`reconsider`).
@@ -2009,7 +2155,9 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
         // (`reconnect`), and only the same player's start closes it. (Left open, the page's would also have spoken for
         // the native player: its "failed" taken for the native one's.)
         if Self.nativeEnabled && !nativeOff {
-            if !usingNative { madeWeb?.evaluateJavaScript("stop()") }
+            // Back on the native player after the web page's while: the page goes, with its process (it could end
+            // later, and that was taken for this stream's trouble).
+            if madeWeb != nil { dropWeb() }
             startNative()
             return
         }
@@ -2025,6 +2173,18 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
 
     /// The player's page has been loaded (it starts its first stream as it loads).
     private var pageLoaded = false
+
+    /// The web page let go of for good (made again if it's needed again): its messages first, so nothing it still says
+    /// is taken for the native player's.
+    private func dropWeb() {
+        guard let w = madeWeb else { return }
+        w.configuration.userContentController.removeAllScriptMessageHandlers()
+        w.navigationDelegate = nil
+        w.evaluateJavaScript("stop()")
+        w.removeFromSuperview()
+        madeWeb = nil
+        pageLoaded = false
+    }
 
     /// The native player's start: its offer goes to Google the same way as the page's.
     private func startNative() {
@@ -2054,6 +2214,17 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
     /// The native player gave up on this camera: the web page plays it for a while (`webUntil`).
     private func fallBack(_ why: String) {
         guard usingNative else { return }
+        // The first failure before it has ever played: tried natively again, once (on a phone's network one failure was
+        // often the network's, and the page did no better).
+        nativeMisses += 1
+        if nativeMisses < 2, running {
+            Self.log.notice("\(self.camera.name, privacy: .public): native player failed (\(why, privacy: .public)): trying it again")
+            nativeWatch?.cancel()
+            say("Reconnecting…")
+            reconnect()
+            return
+        }
+        nativeMisses = 0
         Self.log.notice("\(self.camera.name, privacy: .public): native player off for \(Int(self.webFor / 60), privacy: .public) min (\(why, privacy: .public)), using the web player")
         webUntil = Date().addingTimeInterval(webFor)
         webFor = min(3600, webFor * 2)
@@ -2084,6 +2255,9 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
         v.isHidden = !on
         showingNative = on
         madeWeb?.isHidden = on
+        #if os(macOS)
+        if on { native.screenChanged() }
+        #endif
     }
 
     /// Starts over with a fresh stream.
@@ -2127,7 +2301,7 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
         guard running else { return }
         running = false
         live = false
-        work?.cancel(); renew?.cancel(); nativeWatch?.cancel(); stills?.cancel(); frameWatch?.cancel()
+        work?.cancel(); renew?.cancel(); nativeWatch?.cancel(); stills?.cancel(); frameWatch?.cancel(); firstFrame?.cancel()
         session = nil
         expiresAt = nil
         closeConnection()
@@ -2150,8 +2324,10 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
 
     func setMuted(_ m: Bool) {
         soundOn = !m
-        // The native player has sound of its own (on the iPhone, speaker only: the microphone is never opened).
-        if usingNative { native.sound = !m; return }
+        // The native player has sound of its own (on the iPhone, speaker only: the microphone is never opened). The page
+        // is told as well, whichever plays: it kept its sound on while the native player had it, and played it again
+        // when it took over.
+        if usingNative { native.sound = !m }
         madeWeb?.evaluateJavaScript("setMuted(\(m))")
     }
 
@@ -2161,6 +2337,7 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
         running = false
         live = false
         work?.cancel(); renew?.cancel(); watchdog?.cancel(); frameWatch?.cancel(); offerWatch?.cancel(); expiry?.cancel()
+        firstFrame?.cancel()
         session = nil
         expiresAt = nil
         #if os(iOS)
@@ -2226,7 +2403,8 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
     nonisolated func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         Task { @MainActor in
             self.pageLoaded = false
-            guard self.running else { return }
+            // (Not a native stream's trouble: the page wasn't playing it.)
+            guard self.running, !self.usingNative else { return }
             self.say("Reconnecting…")
             self.reconnect()
         }
@@ -2270,6 +2448,23 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
         }
     }
 
+    /// The native connection is up: "Live" is said once a frame of it has come (looked for every 50 ms, then, after
+    /// three seconds without one, every quarter of a second until the frame watch starts it over). While it waits it
+    /// says what it said before ("Starting…").
+    private func liveOnFirstFrame() {
+        firstFrame?.cancel()
+        let mine = starts, since = startedAt ?? .distantPast, began = Date()
+        firstFrame = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.running, self.live, self.usingNative, self.starts == mine else { return }
+                let at = self.native.lastFrameAt
+                if at > since, Date().timeIntervalSince(at) < 1 { self.say("Live"); return }
+                let quick = Date().timeIntervalSince(began) < 3
+                try? await Task.sleep(nanoseconds: quick ? 50_000_000 : 250_000_000)
+            }
+        }
+    }
+
     var isLive: Bool {
         #if os(iOS)
         return live || CameraPlan.isFresh(shareShot, now: Date())
@@ -2308,7 +2503,15 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
         Task { @MainActor in
             guard let jpeg = await frameJPEG() else { return }
             #if os(macOS)
-            CameraStreams.shared.keepStill(cam, jpeg, large: await frameJPEG(maxSide: 1280))
+            let large = await frameJPEG(maxSide: 1280)
+            // Decoded off the main thread, as the stills kept from last time are (`CameraStreams.init`): made with
+            // NSImage from its bytes, it was decoded on the main thread as its tile drew.
+            let cg = await Task.detached(priority: .utility) { () -> CGImage? in
+                guard let src = CGImageSourceCreateWithData(jpeg as CFData, nil) else { return nil }
+                return CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+            }.value
+            let image = cg.map { NSImage(cgImage: $0, size: NSSize(width: $0.width, height: $0.height)) }
+            CameraStreams.shared.keepStill(cam, jpeg, image: image, large: large)
             #else
             // Decoded off the main thread: made from its bytes there, the picture was decoded on it as its tile drew.
             let image = await Task.detached(priority: .utility) { () -> UIImage? in
@@ -2329,6 +2532,18 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
         }
     }
 
+    /// A message from the web page. Its offer goes to Google only for a start of the page's own: one it made while
+    /// nothing was starting (it starts a connection as it loads), or while the native player plays, is stopped there
+    /// (it was sent to Google as the native player's, or stayed open). What it says of its state counts only while
+    /// it's the player.
+    func fromPage(_ name: String, _ body: String) {
+        guard running, !usingNative else {
+            if name == "offer" { madeWeb?.evaluateJavaScript("stop()") }
+            return
+        }
+        received(name, body)
+    }
+
     func received(_ name: String, _ body: String) {
         if name == "state" {
             // A page being let go still reports ("closed"…): only a running stream speaks.
@@ -2341,9 +2556,14 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
             if body == "Live" {
                 stage(usingNative ? "live (native)" : "live")
                 reportBreakdown()
-                if usingNative { nativeWorked = true; webFor = 600 }
+                if usingNative { nativeWorked = true; nativeMisses = 0; webFor = 600 }
                 live = true; failures = 0; offline = false; watchdog?.cancel(); nativeWatch?.cancel(); offerWatch?.cancel(); keepStills(); watchFrames()
-                if !usingNative && soundOn { web.evaluateJavaScript("setMuted(false)") }
+                // The page's sound as asked for (on or off: it kept what it had before the native player took over).
+                if !usingNative { web.evaluateJavaScript("setMuted(\(!soundOn))") }
+                // The native connection is up, but its picture may not be yet: "Live" once its first frame has come.
+                // (Said at the connection, a tile went black under "Live" until the picture came.) The page says it
+                // only once its video plays.
+                if usingNative { liveOnFirstFrame(); return }
             }
             // While it's known offline, the page's "Starting…" doesn't replace "Offline".
             if offline && body == "Starting…" { return }
@@ -2386,16 +2606,10 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
                 self.expiresAt = expires
                 let js = (try? String(data: JSONSerialization.data(withJSONObject: [answer]), encoding: .utf8)) ?? "[\"\"]"
                 if self.usingNative {
-                    do { try await self.native.answer(answer) } catch {
-                        // Not when a pause or restart closed the connection meanwhile: that's no failure of the player.
-                        if !Task.isCancelled { self.fallBack("answer: \(error.localizedDescription)") }
-                        return
-                    }
-                    // (Let go while the answer went in: see below.)
-                    guard self.running, !Task.isCancelled else { return }
                     // Not live 8 seconds after Google's answer: the web page takes over for this camera, or, once the
                     // native player has played it, it starts again. (Counted from the answer, not the start: the wait
-                    // for Google, whose commands go two seconds apart, isn't the player's.)
+                    // for Google, whose commands go two seconds apart, isn't the player's. Watched from before the
+                    // answer goes in: one that never finished going in left it "Starting…" with nothing watching.)
                     self.nativeWatch?.cancel()
                     self.nativeWatch = Task { [weak self] in
                         try? await Task.sleep(nanoseconds: 8_000_000_000)
@@ -2408,6 +2622,13 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
                         }
                         self.fallBack("not live 8 s after Google answered")
                     }
+                    do { try await self.native.answer(answer) } catch {
+                        // Not when a pause or restart closed the connection meanwhile: that's no failure of the player.
+                        if !Task.isCancelled, self.running { self.fallBack("answer: \(error.localizedDescription)") }
+                        return
+                    }
+                    // (Let go while the answer went in: see below.)
+                    guard self.running, !Task.isCancelled else { return }
                 } else {
                     _ = try? await self.web.evaluateJavaScript("answer(\(js)[0])")
                 }
@@ -2425,14 +2646,20 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
                 }
             } catch is CancellationError {
             } catch is NestCameras.Offline {
-                // Off or off the Wi‑Fi: say so (no spinner) and look again in a minute.
+                // Let go meanwhile (a pause, a restart): nothing to say for this start.
+                guard !Task.isCancelled, self.running else { return }
+                // Off or off the Wi‑Fi: say so (no spinner). The camera is marked offline (its tile says so, and a tap
+                // asks Google again), and its stream isn't asked for again until the list says it's back.
                 self.offline = true
+                self.failures = 0
                 self.say("Offline")
                 self.reconnect(after: 60)
+                NestCameras.shared.streamOffline(self.camera.id)
             } catch {
                 // Let go by a pause or a restart (its request to Google is cancelled with it): nothing failed, and the
-                // start a restart has just begun is left to go on.
-                if Task.isCancelled || (error as? URLError)?.code == .cancelled { return }
+                // start a restart has just begun is left to go on. (Only then: a request cancelled for any other reason
+                // left the camera on "Starting…" with nothing to start it again.)
+                if Task.isCancelled { return }
                 // Only a sign-in problem is worth words; anything else (Google busy, no internet) just retries.
                 let m = error.localizedDescription
                 // In the log, why (it said only "reconnecting" for hours while every connection was being refused).
@@ -2441,7 +2668,18 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
                 NetworkExhaustion.failed(error)
                 #endif
                 self.say(m.contains("Connect") || m.contains("refused access") ? m : "Reconnecting…")
-                if m.contains("Connect") { self.pause(); return }   // signed out: wait for a new sign-in
+                if m.contains("Connect") {
+                    // Signed out, or the sign-in refused: wait for a new sign-in. iPhone and iPad: only Google's stream
+                    // waits (`signInRefused`); the Mac's picture, which needs no sign-in, goes on. (The whole player was
+                    // let go: the Mac's picture stopped where it was, still called live.)
+                    #if os(iOS)
+                    self.stopGoogle()
+                    self.reconsider()
+                    #else
+                    self.pause()
+                    #endif
+                    return
+                }
                 self.reconnect()
             }
         }
@@ -2464,7 +2702,15 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
                     return
                 }
                 // (A live stream's renewal goes ahead of new starts, and its retries never wait past its end.)
-                let next = await NestCameras.shared.extend(self.camera, session: s, expires: self.expiresAt, live: self.live)
+                var next = await NestCameras.shared.extend(self.camera, session: s, expires: self.expiresAt, live: self.live)
+                // Not renewed (a moment's trouble with the network, or Google's): asked once more five seconds on, before
+                // a picture that's still playing is torn down. (It plays until its expiry: `watchExpiry` starts it
+                // again then, if it comes to that.)
+                if next == nil, !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 5_000_000_000)
+                    guard !Task.isCancelled, self.running, self.session == s else { return }
+                    next = await NestCameras.shared.extend(self.camera, session: s, expires: self.expiresAt, live: self.live)
+                }
                 // Let go meanwhile (a pause, or a restart that has begun a new start): not a failure to start again for.
                 guard !Task.isCancelled else { return }
                 if let next {
@@ -2595,7 +2841,8 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
         f.open = open
         f.mayStartGoogle = camera.online && streams.mayStartGoogle(camera.id)
         f.shareConfigured = ShareFeed.configured
-        f.shareDown = (madeShare?.down ?? false) || ShareFeed.isDown
+        // (A stopped feed's last word isn't counted: it asks afresh when it starts again.)
+        f.shareDown = (madeShare.map { $0.isRunning && $0.down } ?? false) || ShareFeed.isDown
         f.shareShot = shareShot
         f.shareFreshSince = shareFreshSince
         f.lastFreshArrival = lastFreshArrival
@@ -2609,7 +2856,8 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
         } else if madeShare?.isRunning == true {
             share.stop()
         }
-        if plan.google, !usesGoogle { beginGoogle() } else if !plan.google, usesGoogle { stopGoogle() }
+        // (Not while Google refuses the sign-in: each start would fail at once. A new sign-in lets it start again.)
+        if plan.google, !usesGoogle, !NestCameras.shared.signInRefused { beginGoogle() } else if !plan.google, usesGoogle { stopGoogle() }
         surface.shareShown = plan.showShare
         noteFirstPicture(plan, rtc.up, now)
         publish(now)
@@ -2636,7 +2884,9 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
 
     /// What the tile and the big view say (only a change is passed on).
     private func publish(_ now: Date) {
-        let s = CameraPlan.status(shareFresh: CameraPlan.isFresh(shareShot, now: now), google: usesGoogle ? googleSaid : nil,
+        // (Google's stream waiting for a sign-in says so whenever the Mac's picture isn't the live one.)
+        let google: String? = usesGoogle ? googleSaid : (NestCameras.shared.signInRefused ? "Connect the cameras again." : nil)
+        let s = CameraPlan.status(shareFresh: CameraPlan.isFresh(shareShot, now: now), google: google,
                                   shareRunning: madeShare?.isRunning == true, hadFresh: lastFreshArrival != nil)
         guard s != said else { return }
         said = s
@@ -2724,22 +2974,27 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
     const v = document.getElementById('v');
     const say = s => window.webkit.messageHandlers.state.postMessage(s);
     let pc = null;
+    // Live once connected and the video plays (connected alone, the picture was still black).
+    let playing = false;
+    v.addEventListener('playing', () => { playing = true; if (pc && pc.connectionState === 'connected') say('Live'); });
     function connect() {
       const me = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
       me.addTransceiver('audio', { direction: 'recvonly' });
       me.addTransceiver('video', { direction: 'recvonly' });
       me.createDataChannel('data');
       const stream = new MediaStream();
-      me.ontrack = e => { if (pc !== me) return; stream.addTrack(e.track); v.srcObject = stream; v.play().catch(() => {}); };
+      me.ontrack = e => { if (pc !== me) return; stream.addTrack(e.track); playing = false; v.srcObject = stream; v.play().catch(() => {}); };
       me.onconnectionstatechange = () => {
         if (pc !== me) return;
         const s = me.connectionState;
-        say(s === 'connected' ? 'Live' : s === 'failed' ? 'failed' : s === 'disconnected' ? 'Reconnecting…' : 'Starting…');
+        if (s === 'connected') { if (playing) say('Live'); return; }
+        say(s === 'failed' ? 'failed' : s === 'disconnected' ? 'Reconnecting…' : 'Starting…');
       };
       pc = me;
     }
     async function start() {
       stop();
+      playing = false;
       let me = null;
       try {
         connect();
@@ -2763,7 +3018,7 @@ final class ScriptProxy: NSObject, WKScriptMessageHandler {
     init(_ p: LivePlayer) { player = p }
     func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {
         let name = message.name, body = message.body as? String ?? ""
-        Task { @MainActor [weak self] in self?.player?.received(name, body) }
+        Task { @MainActor [weak self] in self?.player?.fromPage(name, body) }
     }
 }
 
@@ -2799,6 +3054,12 @@ struct CameraFullScreen: View {
     @Binding var muted: Bool
     @Environment(\.dismiss) private var dismiss
 
+    private var status: String {
+        let listed = NestCameras.shared.cameras.first(where: { $0.id == camera.id })?.online ?? camera.online
+        let s = CameraStreams.shared.status[camera.id]
+        return listed && s != "Offline" ? (s ?? "Starting…") : "Offline"
+    }
+
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
@@ -2808,9 +3069,14 @@ struct CameraFullScreen: View {
                 .ignoresSafeArea()
         }
         .overlay(alignment: .topLeading) {
-            Text(camera.name).font(.headline).foregroundStyle(.white)
-                .shadow(color: .black.opacity(0.6), radius: 6)
-                .padding(20)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(camera.name).font(.headline)
+                // How it stands, when it isn't simply live ("Reconnecting…" over a picture that's stopped).
+                if status != "Live" { Text(status).font(.caption.weight(.medium)) }
+            }
+            .foregroundStyle(.white)
+            .shadow(color: .black.opacity(0.6), radius: 6)
+            .padding(20)
         }
         .overlay(alignment: .topTrailing) {
             HStack(spacing: 10) {
@@ -2829,6 +3095,9 @@ struct CameraFullScreen: View {
         }
         .statusBarHidden()
         .persistentSystemOverlays(.hidden)
+        // The screen stays on while it's up (as under the camera's own view).
+        .onAppear { CameraAwake.hold() }
+        .onDisappear { CameraAwake.release() }
     }
 }
 #else
@@ -2960,10 +3229,56 @@ struct CamerasPhoneView: View {
     @State private var own = HubSettings()
     @State private var secret = ""
     @State private var open: NestCameras.Camera?
+    /// What this device last signed in with (the Keychain's), read once: the form starts from it.
+    @State private var kept: (project: String, client: String, secret: String) = ("", "", "")
+    @State private var keptRead = false
+    @State private var confirmDisconnect = false
 
     private var settings: HubSettings { hub ?? own }
-    private var project: String { settings.s?.nest?.project ?? "" }
-    private var clientID: String { settings.s?.google?.clientId ?? "" }
+    private var project: String {
+        let p = settings.s?.nest?.project ?? ""
+        return p.isEmpty ? kept.project : p
+    }
+    private var clientID: String {
+        let c = settings.s?.google?.clientId ?? ""
+        return c.isEmpty ? kept.client : c
+    }
+
+    /// Signs in with Google again in place: a new sign-in replaces the one Google turned down, on every device, without
+    /// signing any of them out first.
+    private func connect() {
+        #if os(tvOS)
+        guard !nest.busy else { return }
+        #endif
+        Task { await nest.signIn(project: project, clientID: clientID, secret: secret) }
+    }
+
+    private func connectButton(_ title: String) -> some View {
+        Button { connect() } label: {
+            HStack { Text(title); if nest.busy { Spacer(); ProgressView() } }
+        }
+        #if os(tvOS)
+        // Apple TV: not switched off while it connects. A button the remote is on that's switched off loses
+        // the focus, which jumped somewhere else on the page (a press meanwhile does nothing).
+        .disabled(project.isEmpty || clientID.isEmpty || secret.isEmpty)
+        #else
+        .disabled(nest.busy || project.isEmpty || clientID.isEmpty || secret.isEmpty)
+        #endif
+    }
+
+    /// Said under Connect Again while Google refuses the sign-in.
+    private var refusedNote: String {
+        #if os(tvOS)
+        var note = "Google ended the cameras’ sign-in. Connect again on the iPhone or Mac."
+        #else
+        var note = "Google ended the cameras’ sign-in. Connect again to see them."
+        #endif
+        // About seven days after it was made: a Google app still in testing (its sign-ins last a week).
+        if let age = nest.signInAge, age > 6.5 * 86_400 {
+            note += " Google ends test sign-ins after 7 days; publish the app in Google Cloud to stop that."
+        }
+        return note
+    }
 
     var body: some View {
         Form {
@@ -2988,33 +3303,35 @@ struct CamerasPhoneView: View {
                     Text("Tap a camera to watch it live. Their alerts are in Notifications → Camera Alerts.")
                     #endif
                 }
-                if !NestCameras.shared.canAlert {
-                    Section { Button("Connect Again to Turn On Alerts") { NestCameras.shared.signOut() } }
+                // An older sign-in without alerts: signed in again here, in place (signing out to do it signed out
+                // every device). (Not on Apple TV, which can't sign in itself: the iPhone or Mac does it.)
+                #if !os(tvOS)
+                if !nest.canAlert && !nest.signInRefused {
+                    Section {
+                        if keptRead && kept.secret.isEmpty { SecureField("Google Client Secret", text: $secret) }
+                        connectButton("Connect Again to Turn On Alerts")
+                    }
                 }
+                #endif
                 Section {
+                    // Google turned the sign-in down: the Connect flow, ready (its keys as this device last had them).
+                    #if !os(tvOS)
+                    if nest.signInRefused {
+                        SecureField("Google Client Secret", text: $secret)
+                        connectButton("Connect Again")
+                    }
+                    #endif
                     Button("Refresh") { Task { await nest.load() } }
-                    Button("Disconnect", role: .destructive) { nest.signOut() }
+                    Button("Disconnect", role: .destructive) { confirmDisconnect = true }
+                } footer: {
+                    if nest.signInRefused { Text(refusedNote) }
                 }
             } else {
                 Section {
                     LabeledContent("Device Access Project", value: project.isEmpty ? "Not set on the TV" : String(project.prefix(13)) + "…")
                     LabeledContent("Google Client ID", value: clientID.isEmpty ? "Not set on the TV" : String(clientID.prefix(13)) + "…")
                     SecureField("Google Client Secret", text: $secret)
-                    Button {
-                        #if os(tvOS)
-                        guard !nest.busy else { return }
-                        #endif
-                        Task { await nest.signIn(project: project, clientID: clientID, secret: secret) }
-                    } label: {
-                        HStack { Text("Connect Cameras"); if nest.busy { Spacer(); ProgressView() } }
-                    }
-                    #if os(tvOS)
-                    // Apple TV: not switched off while it connects. A button the remote is on that's switched off loses
-                    // the focus, which jumped somewhere else on the page (a press meanwhile does nothing).
-                    .disabled(project.isEmpty || clientID.isEmpty || secret.isEmpty)
-                    #else
-                    .disabled(nest.busy || project.isEmpty || clientID.isEmpty || secret.isEmpty)
-                    #endif
+                    connectButton("Connect Cameras")
                 } footer: {
                     Text("Uses the same Google project as your TVs (Settings → Accounts → Nest Cameras). Paste the Client Secret from Google Cloud → Credentials (the one you gave the TVs), then sign in with Google and allow the cameras. Do this on the same Wi‑Fi as your TVs.")
                 }
@@ -3041,10 +3358,22 @@ struct CamerasPhoneView: View {
             }
         }
         .familyFormStyle()
+        // Disconnecting here disconnects every device (the sign-in is the family's): asked first.
+        .confirmationDialog("Disconnect the cameras on every device?", isPresented: $confirmDisconnect, titleVisibility: .visible) {
+            Button("Disconnect", role: .destructive) { nest.signOut() }
+            Button("Cancel", role: .cancel) {}
+        }
         .navigationTitle("Cameras")
         .inlineTitle()
         // Settings hadn't read the TVs' settings yet (or this page was opened from somewhere else): read them once.
-        .task { await settings.loadIfNeeded(fleet) }
+        .task {
+            // The keys this device signed in with, so connecting again needs nothing typed (the Client Secret was
+            // asked for again though the Keychain still had it).
+            kept = nest.keptSignIn
+            keptRead = true
+            if secret.isEmpty { secret = kept.secret }
+            await settings.loadIfNeeded(fleet)
+        }
         .cameraPresenter($open)
     }
 }
@@ -3185,7 +3514,12 @@ enum CameraRequest {
     private static func gone(_ c: UIHostingController<CameraLiveView>) {
         guard cover === c else { return }
         cover = nil
-        if CameraStreams.shared.requested == c.rootView.camera.id { CameraStreams.shared.requested = nil }
+        let id = c.rootView.camera.id
+        let streams = CameraStreams.shared
+        if streams.requested == id { streams.requested = nil }
+        // Its view never came up (it takes the alert's replay away as it goes): the replay goes now, or it showed the
+        // next time the camera was opened from Home.
+        if streams.expanded != id, streams.replay?.camera == id { streams.replay = nil }
     }
 }
 #endif
@@ -3234,10 +3568,11 @@ struct EventReplayView: View {
             if let image, !clipReady {
                 Image(uiImage: image).resizable().scaledToFit()
             }
+            // (No touches for the clip: a swipe down on it closes the camera, as anywhere on the card.)
             if let file, file.pathExtension == "mp4" {
-                LoopingClip(asset: AVURLAsset(url: file)) { clipReady = true }.id(file)
+                LoopingClip(asset: AVURLAsset(url: file)) { clipReady = true }.id(file).allowsHitTesting(false)
             } else if let remote {
-                LoopingClip(asset: remote) { clipReady = true }.id(ObjectIdentifier(remote))
+                LoopingClip(asset: remote) { clipReady = true }.id(ObjectIdentifier(remote)).allowsHitTesting(false)
             } else if image == nil {
                 ProgressView().tint(.white)
             }
@@ -3264,28 +3599,78 @@ struct EventReplayView: View {
             .filter { FileManager.default.fileExists(atPath: $0.path) }
         let kept = here.first { $0.pathExtension == "mp4" } ?? here.first
         if let kept, kept.pathExtension == "mp4" { file = kept; return }
-        if image == nil, let t = replay.thumb, let d = Data(base64Encoded: t) { image = await Self.decode(d) }
+        // A picture kept here first; the push's small one only when there's none (decoded first, it held the kept
+        // picture up).
         if let kept { await show(kept) }
+        if image == nil, let t = replay.thumb, let d = Data(base64Encoded: t) { image = await Self.decode(d) }
         guard !Task.isCancelled else { return }
+        func playing() -> Bool { remote != nil || file?.pathExtension == "mp4" }
         // Google's clip while it downloads (it plays as it comes in), and the whole file at the same time: whichever
         // shows first. A picture kept is replaced only by the clip.
         let clipURL = replay.clip.flatMap { $0.isEmpty ? nil : URL(string: $0) }
         let streaming: Task<Void, Never>? = clipURL.map { u in Task { await stream(u) } }
+        #if os(iOS)
+        // And the Mac Studio's copy of the event's clip (it keeps each camera's last events), alongside: whichever
+        // comes first plays. Without it, an alert opened before its clip was on this phone (and Google's not made, or
+        // out of reach) showed only its picture.
+        let fromMac = Task { () -> Bool in
+            guard let f = await macClip(), !Task.isCancelled else { return false }
+            if !playing() { file = f }
+            return true
+        }
+        #endif
         let waited = file == nil && image == nil ? 5 : Self.wait
         let got = await CameraEventMedia.fetch(camera: replay.camera, eventID: replay.event, clipURL: replay.clip,
                                                key: replay.key, timeout: waited)
         streaming?.cancel()
-        guard !Task.isCancelled else { return }
-        if let got, got != kept {
-            // Already playing from Google: kept on this device for next time, the clip on screen isn't started over.
-            if got.pathExtension == "mp4" { if remote == nil { file = got } } else { await show(got) }
+        guard !Task.isCancelled else {
+            #if os(iOS)
+            fromMac.cancel()
+            #endif
             return
         }
-        if remote != nil || file?.pathExtension == "mp4" { return }
+        if let got, got != kept {
+            // Already playing (from Google, or the Mac's): kept on this device for next time, the clip on screen isn't
+            // started over.
+            if got.pathExtension == "mp4" { if !playing() { file = got } } else { await show(got) }
+        }
+        #if os(iOS)
+        if playing() {
+            fromMac.cancel()
+        } else {
+            // No clip from Google: the Mac's, if it has one (its own waits are short).
+            _ = await withTaskCancellationHandler { await fromMac.value } onCancel: { fromMac.cancel() }
+            guard !Task.isCancelled else { return }
+        }
+        #endif
+        if playing() { return }
+        // Nothing at all to show (Google's picture wouldn't decode, say): live, rather than a spinner for good.
         if file == nil && image == nil { none(); return }
+        // Google's snapshot is what there is.
+        if let got, got != kept, got.pathExtension != "mp4" { return }
         // Only a picture: if a clip (or Google's snapshot) was to come, it can be asked for again.
         failed = clipURL != nil || (file == nil && replay.event != nil)
     }
+
+    #if os(iOS)
+    /// The Mac Studio's copy of the event's clip (its camera's history), fetched to this device: nil when it has none,
+    /// or can't be reached. Its list says whether it has the clip yet (Google sends it a few seconds after the event):
+    /// asked again twice, three seconds apart, while it doesn't.
+    private func macClip() async -> URL? {
+        if let f = CameraHistoryStore.has(replay.key, "mp4") { return f }
+        for round in 0..<3 {
+            if round > 0 { try? await Task.sleep(nanoseconds: 3_000_000_000) }
+            guard !Task.isCancelled else { return nil }
+            let list = await CameraHistoryClient.events(camera: replay.camera, timeout: 3)
+            // Out of its reach (away from home without Tailscale): nothing to wait for.
+            guard CameraHistoryClient.reached, !Task.isCancelled else { return nil }
+            if let e = list.first(where: { $0.key == replay.key }), e.clip {
+                return await CameraHistoryClient.keepClip(e)
+            }
+        }
+        return nil
+    }
+    #endif
 
     /// Google's clip played from Google, as soon as it's there (it's made a few seconds after the event), with the
     /// sign-in the download uses. Asked again every second or so until the file download ends.
@@ -3334,6 +3719,9 @@ private struct LoopingClip: UIViewRepresentable {
         var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
         var looper: AVPlayerLooper?
         var ready: NSKeyValueObservation?
+        var active: NSObjectProtocol?
+        /// Back in the app: the clip plays on (paused in the background, it stayed on one frame).
+        func resume() { playerLayer.player?.play() }
     }
 
     func makeUIView(context: Context) -> ClipView {
@@ -3352,6 +3740,10 @@ private struct LoopingClip: UIViewRepresentable {
             guard layer.isReadyForDisplay else { return }
             DispatchQueue.main.async { ready() }
         }
+        v.active = NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil,
+                                                          queue: .main) { [weak v] _ in
+            MainActor.assumeIsolated { v?.resume() }
+        }
         player.play()
         return v
     }
@@ -3359,6 +3751,8 @@ private struct LoopingClip: UIViewRepresentable {
     func updateUIView(_ v: ClipView, context: Context) {}
 
     static func dismantleUIView(_ v: ClipView, coordinator: ()) {
+        if let a = v.active { NotificationCenter.default.removeObserver(a) }
+        v.active = nil
         v.ready?.invalidate(); v.ready = nil
         v.playerLayer.player?.pause()
         v.looper = nil
@@ -3386,6 +3780,8 @@ private struct AlertGlow: View {
                 .task {
                     let left = max(0, 60 - Date().timeIntervalSince(since))
                     try? await Task.sleep(nanoseconds: UInt64(left * 1_000_000_000))
+                    // (Taken off the tile meanwhile: nothing to fade.)
+                    guard !Task.isCancelled else { return }
                     withAnimation(.easeOut(duration: 0.6)) { over = true }
                     // Gone once it has faded, rather than breathing unseen (every frame, beside Home's scrolling)
                     // until something else about the tile changes.

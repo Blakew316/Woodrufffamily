@@ -399,19 +399,20 @@ final class CameraShare {
         // size means nothing to make again, and a stream that stopped sending has no picture now.
         let sent = CameraStreams.shared.frameTime(key.id)
         if let sent, let kept = latest[key], kept.shot >= sent { return kept.jpeg }
-        if let sent, began.timeIntervalSince(sent) > 5 { keepDiskStill(key); return nil }
+        if let sent, began.timeIntervalSince(sent) > 5 { await keepDiskStill(key); return nil }
         let t = Task { await CameraStreams.shared.liveFrame(key.id, maxSide: key.side) }
         taking[key] = t
         let jpeg = await t.value
         taking[key] = nil
         if let jpeg { latest[key] = Shot(jpeg: jpeg, at: began, shot: sent ?? began) }
-        if jpeg == nil { keepDiskStill(key) }
+        if jpeg == nil { await keepDiskStill(key) }
         return jpeg
     }
 
-    /// Not live: the last live picture this Mac kept of the camera (on disk), dated when it was taken, until a new one.
-    private func keepDiskStill(_ key: FrameKey) {
-        guard latest[key] == nil, let kept = CameraStreams.shared.latestStill(key.id) else { return }
+    /// Not live: the last live picture this Mac kept of the camera (on disk, read off the main thread), dated when it was
+    /// taken, until a new one.
+    private func keepDiskStill(_ key: FrameKey) async {
+        guard latest[key] == nil, let kept = await CameraStreams.shared.latestStillOffMain(key.id), latest[key] == nil else { return }
         let at = CameraStreams.shared.stillAt[key.id] ?? .distantPast
         latest[key] = Shot(jpeg: kept, at: at, shot: at)
     }
