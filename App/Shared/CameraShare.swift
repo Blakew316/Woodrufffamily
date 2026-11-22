@@ -169,6 +169,8 @@ final class CameraShare {
             if role == nil { startLater() }
             return
         }
+        // The cameras' history read now, and any clip in it that isn't real video let go, before a phone asks for it.
+        CameraHistory.prepare()
         // The port is taken again at once when the app starts again (every release), not refused while the copy
         // before's last answers still hold it (each answer here closes its own connection, and the system keeps the
         // port for those a while). Refused, the share never started, and the Apple TVs had no cameras and no alerts

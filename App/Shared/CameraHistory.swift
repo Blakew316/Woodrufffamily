@@ -60,6 +60,10 @@ enum CameraHistory {
         return f
     }()
 
+    /// Read as the Mac Studio's camera share starts: what was kept is looked at then (`look`), not when the first alert
+    /// or phone asks for it (up to hours later, with every old clip still served meanwhile).
+    static func prepare() { load() }
+
     private static func load() {
         guard !loaded else { return }
         loaded = true
