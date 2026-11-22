@@ -13,6 +13,10 @@ final class CameraSound: NSObject, RTCAudioDevice {
     private let lock = NSLock()
     /// Starting and stopping the speaker one at a time (WebRTC's threads and the main thread both ask).
     private let speakerLock = NSLock()
+    /// Where the speaker is started and stopped: setting the audio session up and starting Apple's speaker unit each
+    /// wait a moment, and were done on the main thread (a hitch as the speaker button was tapped, or a camera closed
+    /// with its sound on) and on WebRTC's own thread, which carries every camera's pictures (a hiccup on every tile).
+    private let speakerQueue = DispatchQueue(label: "com.woodruff.family.camera-sound", qos: .userInitiated)
     private var unit: AudioUnit?
     private var getPlayout: RTCAudioDeviceGetPlayoutDataBlock?
     private var delegateRef: RTCAudioDeviceDelegate?
@@ -38,7 +42,7 @@ final class CameraSound: NSObject, RTCAudioDevice {
         lock.lock()
         wanted = max(0, wanted + (on ? 1 : -1))
         lock.unlock()
-        update()
+        updateSoon()
     }
 
     // MARK: RTCAudioDevice
@@ -73,7 +77,7 @@ final class CameraSound: NSObject, RTCAudioDevice {
         playing = false; playoutReady = false; recordingOn = false; recordingReady = false
         initialized = false
         lock.unlock()
-        update()
+        updateSoon()
         lock.lock()
         getPlayout = nil
         delegateRef = nil
@@ -88,13 +92,13 @@ final class CameraSound: NSObject, RTCAudioDevice {
 
     func startPlayout() -> Bool {
         lock.lock(); playing = true; lock.unlock()
-        update()
+        updateSoon()
         return true
     }
 
     func stopPlayout() -> Bool {
         lock.lock(); playing = false; lock.unlock()
-        update()
+        updateSoon()
         return true
     }
 
@@ -104,6 +108,11 @@ final class CameraSound: NSObject, RTCAudioDevice {
     func stopRecording() -> Bool { lock.lock(); recordingOn = false; lock.unlock(); return true }
 
     // MARK: The speaker
+
+    /// `update`, on the speaker's own queue (whoever asks doesn't wait for it).
+    private func updateSoon() {
+        speakerQueue.async { [weak self] in self?.update() }
+    }
 
     /// Runs the speaker while WebRTC is playing and a camera's sound is on; stops it (and lets other audio back) otherwise.
     private func update() {
@@ -173,7 +182,10 @@ final class CameraSound: NSObject, RTCAudioDevice {
         return noErr
     }
 
-    /// A phone call or Siri stops the speaker; it comes back when they're done.
+    /// A phone call or Siri stops the speaker; it comes back when they're done, if the system says it may (not when
+    /// another app has taken over the sound: the next time a camera's sound is turned on, it starts again). And when
+    /// the system's audio is reset, the speaker unit it had is gone: a new one is made (the old one failed every start
+    /// after, and the cameras stayed silent until the app was closed).
     private func observeInterruptions() {
         DispatchQueue.main.async { [self] in
             guard !observing else { return }
@@ -184,6 +196,19 @@ final class CameraSound: NSObject, RTCAudioDevice {
                 if kind == .began {
                     self.lock.lock(); self.speakerOn = false; self.lock.unlock()
                 } else {
+                    let options = (n.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt).map { AVAudioSession.InterruptionOptions(rawValue: $0) }
+                    if options?.contains(.shouldResume) ?? true { self.updateSoon() }
+                }
+            }
+            NotificationCenter.default.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
+                guard let self else { return }
+                self.speakerQueue.async {
+                    self.speakerLock.lock()
+                    if let u = self.unit { AudioOutputUnitStop(u); AudioComponentInstanceDispose(u) }
+                    self.unit = nil
+                    self.stoppedOthers = false
+                    self.lock.lock(); self.speakerOn = false; self.lock.unlock()
+                    self.speakerLock.unlock()
                     self.update()
                 }
             }
