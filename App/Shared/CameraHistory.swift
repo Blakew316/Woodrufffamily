@@ -138,7 +138,8 @@ enum CameraHistory {
 enum CameraHistoryClient {
     private static func get(_ path: String, id: String, timeout: Double) async -> Data? {
         guard let token = CameraShareKey.token() else { return nil }
-        let hosts = (UserDefaults.standard.string(forKey: CameraShareKey.hostsKey) ?? "").split(separator: ",").map(String.init).filter { !$0.isEmpty }
+        // Its home address only on the home network (the key isn't sent to whatever has that address elsewhere).
+        let hosts = CameraShareHosts.usable()
         guard !hosts.isEmpty else { return nil }
         let jobs: [@Sendable () async -> Data?] = hosts.map { host in
             { await ask(host, path, id: id, token: token, timeout: timeout) }
@@ -195,9 +196,27 @@ enum CameraHistoryClient {
     @discardableResult
     static func keepClip(_ event: CameraHistoryEvent) async -> URL? {
         if let f = CameraHistoryStore.has(event.key, "mp4") { return f }
-        guard event.clip, reached, let f = CameraHistoryStore.file(event.key, "mp4"),
-              let d = await get("/clip", id: event.key, timeout: 15), d.count > 500 else { return nil }
-        return (try? d.write(to: f, options: .atomic)) != nil ? f : nil
+        guard event.clip, reached, let f = CameraHistoryStore.file(event.key, "mp4") else { return nil }
+        // One download of each clip at a time: the list, the alert's wake and a tap each asked for the same one, two or
+        // three copies of a few megabytes at once.
+        if let going = Fetching.shared.task(event.key) { return await going.value }
+        let t = Task<URL?, Never> {
+            guard let d = await get("/clip", id: event.key, timeout: 15), d.count > 500 else { return nil }
+            return (try? d.write(to: f, options: .atomic)) != nil ? f : nil
+        }
+        Fetching.shared.set(event.key, t)
+        let got = await t.value
+        Fetching.shared.set(event.key, nil)
+        return got
+    }
+
+    /// The clip downloads under way, by event.
+    private final class Fetching: @unchecked Sendable {
+        static let shared = Fetching()
+        private let lock = NSLock()
+        private var tasks: [String: Task<URL?, Never>] = [:]
+        func task(_ key: String) -> Task<URL?, Never>? { lock.lock(); defer { lock.unlock() }; return tasks[key] }
+        func set(_ key: String, _ t: Task<URL?, Never>?) { lock.lock(); tasks[key] = t; lock.unlock() }
     }
 
     /// What opening [event] shows: its clip, else its picture, from this device when it's kept here and from the Mac
@@ -296,6 +315,8 @@ enum CameraHistoryStore {
             guard content.userInfo["camera"] as? String == camera, let key = content.userInfo["key"] as? String,
                   file(key, "jpg") != nil, !all.contains(where: { $0.key == key }) else { continue }
             keepAlertMedia(content, key: key)
+            // (Not one with nothing kept here: a tap on its row did nothing.)
+            guard has(key, "jpg") != nil || has(key, "alert.jpg") != nil || has(key, "mp4") != nil else { continue }
             all.append(CameraHistoryEvent(key: key, camera: camera, title: content.title.isEmpty ? content.body : content.title,
                                           at: n.date.timeIntervalSince1970, clip: has(key, "mp4") != nil, seconds: nil))
             added = true
@@ -340,13 +361,17 @@ enum CameraHistoryStore {
         warming = true
         defer { warming = false }
         for camera in cameras {
+            if Task.isCancelled { break }
             let list = await CameraHistoryClient.events(camera: camera)
-            // Out of reach: nothing to fetch from anywhere.
-            if list.isEmpty && !CameraHistoryClient.reached { return }
+            // Out of reach: nothing to fetch from anywhere (what's kept is still tidied, below).
+            if list.isEmpty && !CameraHistoryClient.reached { break }
             for event in list.prefix(3) {
-                if Task.isCancelled { return }
-                _ = await CameraHistoryClient.picture(event)
-                await CameraHistoryClient.keepClip(event)
+                if Task.isCancelled { break }
+                // (A picture already here isn't read again just to be thrown away: a full-size one each time.)
+                if has(event.key, "jpg") == nil { _ = await CameraHistoryClient.picture(event) }
+                // Not while a camera is open or opening: its live picture has the network first (the clips come with
+                // its page, or when the event is opened).
+                if CameraStreams.shared.expanded == nil, CameraStreams.shared.opening == nil { await CameraHistoryClient.keepClip(event) }
             }
         }
         // The folder listed and every kept list and note read off the main thread (it touches only files).
@@ -361,11 +386,18 @@ enum CameraHistoryStore {
         let until = Date().addingTimeInterval(18)
         var got = false
         var first = true
+        var missed = 0
         while Date() < until, !Task.isCancelled {
             let list = await CameraHistoryClient.events(camera: camera, timeout: first ? 3 : 5)
             first = false
-            // Out of the Mac Studio's reach (away from home): nothing to wait for.
-            if list.isEmpty && !CameraHistoryClient.reached { return got }
+            // Out of the Mac Studio's reach (away from home): nothing to wait for. Not on the first miss: an iPhone woken
+            // by the alert has no network for its first second or more, and a request made then fails at once.
+            if list.isEmpty && !CameraHistoryClient.reached {
+                missed += 1
+                if missed >= 2 { return got }
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                continue
+            }
             if let event = list.first(where: { $0.key == key }) {
                 if has(key, "jpg") == nil, await CameraHistoryClient.picture(event) != nil { got = true }
                 if has(key, "mp4") != nil { return got }
@@ -414,6 +446,9 @@ struct CameraEventsList: View {
     /// The event being fetched after a tap.
     @State private var opening: String?
     @Environment(\.displayScale) private var displayScale
+    /// Back in front: the list is read again at once (its twenty-second wait stops while the phone sleeps, and what
+    /// came meanwhile wasn't shown until it ended).
+    @Environment(\.scenePhase) private var scenePhase
 
     /// The pane has the camera picture's corners; a row's picture sits ten points inside them.
     private let pane = RoundedRectangle(cornerRadius: 28, style: .continuous)
@@ -440,7 +475,7 @@ struct CameraEventsList: View {
             }
         }
         .environment(\.colorScheme, .dark)
-        .task(id: camera) { await watch() }
+        .task(id: "\(camera)|\(scenePhase == .active)") { await watch() }
     }
 
     private func row(_ event: CameraHistoryEvent) -> some View {
@@ -477,8 +512,10 @@ struct CameraEventsList: View {
         }
         await thumbnails(known)
         while !Task.isCancelled {
-            var latest = await CameraHistoryClient.events(camera: camera)
-            if latest.isEmpty { latest = await CameraHistoryStore.known(camera: camera) }
+            // The Mac Studio's list (kept here as it comes), with the alerts this device had that it doesn't have (one
+            // this iPhone alerted for itself while the Mac's push didn't come went from the list once the Mac answered).
+            _ = await CameraHistoryClient.events(camera: camera)
+            let latest = await CameraHistoryStore.known(camera: camera)
             if !Task.isCancelled, latest != events, !(latest.isEmpty && !events.isEmpty) {
                 withAnimation(.smooth(duration: 0.3)) { events = latest }
             }
@@ -500,7 +537,11 @@ struct CameraEventsList: View {
             guard let d = await CameraHistoryClient.picture(event), !Task.isCancelled else { continue }
             let image = await Task.detached(priority: .userInitiated) { () -> UIImage? in
                 guard let i = UIImage(data: d) else { return nil }
-                return await i.byPreparingThumbnail(ofSize: CGSize(width: 264, height: 264)) ?? i
+                // Its own shape, its shorter side the row's 66 points at 4x (a thumbnail is made at the size given:
+                // asked for a square, a wide picture came out squashed into one).
+                let side = max(1, min(i.size.width, i.size.height))
+                let size = CGSize(width: (264 * i.size.width / side).rounded(), height: (264 * i.size.height / side).rounded())
+                return await i.byPreparingThumbnail(ofSize: size) ?? i
             }.value
             if reached { asked.insert(event.key) }
             if let image { pictures[event.key] = image }
@@ -518,7 +559,9 @@ struct CameraEventsList: View {
             let fetching = Task { await CameraHistoryClient.media(event) }
             // A moment for the clip, which comes in a second or so over the home network.
             var file: URL?
-            let until = Date().addingTimeInterval(event.clip && CameraHistoryClient.reached ? 2.5 : 0)
+            // (None when its picture is here already: that plays now, and the clip takes its place when it comes.)
+            let here = CameraHistoryStore.has(event.key, "jpg") ?? CameraHistoryStore.has(event.key, "alert.jpg")
+            let until = Date().addingTimeInterval(event.clip && CameraHistoryClient.reached && here == nil ? 2.5 : 0)
             while file == nil, Date() < until {
                 try? await Task.sleep(nanoseconds: 150_000_000)
                 file = CameraHistoryStore.has(event.key, "mp4")

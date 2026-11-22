@@ -195,7 +195,10 @@ func formPost(_ url: String, _ fields: [String: String], basic: (String, String)
     let (d, resp) = try await URLSession.shared.data(for: r)
     let json = (try? JSONSerialization.jsonObject(with: d) as? [String: Any]) ?? [:]
     guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
-        let msg = (json["error_description"] as? String) ?? (json["error"] as? String) ?? "HTTP \((resp as? HTTPURLResponse)?.statusCode ?? 0)"
+        // Its code too, when it gives words as well ("Bad Request (invalid_grant)"): the code is what says the sign-in
+        // itself was turned down (it was dropped whenever words came, and a dead sign-in was tried again at every ask).
+        let code = json["error"] as? String, words = json["error_description"] as? String
+        let msg = words.map { w in code.map { c in w.contains(c) ? w : "\(w) (\(c))" } ?? w } ?? code ?? "HTTP \((resp as? HTTPURLResponse)?.statusCode ?? 0)"
         throw OAuthRelay.Failure.refused(msg)
     }
     return json

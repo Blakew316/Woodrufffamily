@@ -935,8 +935,10 @@ final class SettingsSync {
         let stIn = (has("kc:st.refresh") || has("kc:st.token"))
             && (any(["kc:st.client", "kc:st.secret", "kc:st.token"]) || (keys.contains("kc:st.refresh") && !had("kc:st.refresh")))
         let stOut = (had("kc:st.refresh") || had("kc:st.token")) && !has("kc:st.refresh") && !has("kc:st.token")
+        // (Google's refresh token stays the same when it's renewed, so a different one is a new sign-in: one that came
+        // where an older, turned-down one was held left the cameras saying "Connect the cameras again.")
         let nestIn = has("kc:nest.refresh")
-            && (any(["kc:nest.project", "kc:nest.client", "kc:nest.secret", "kc:nest.scopes"]) || (keys.contains("kc:nest.refresh") && !had("kc:nest.refresh")))
+            && (any(["kc:nest.project", "kc:nest.client", "kc:nest.secret", "kc:nest.scopes"]) || keys.contains("kc:nest.refresh"))
         let nestOut = had("kc:nest.refresh") && !has("kc:nest.refresh")
         let dreoIn = any(["kc:dreo."]) && has("kc:dreo.email") && has("kc:dreo.password")
         let dreoOut = had("kc:dreo.email") && had("kc:dreo.password") && !(has("kc:dreo.email") && has("kc:dreo.password"))
