@@ -53,6 +53,8 @@ final class NestCameras {
     @ObservationIgnored private var refusedSignIn: String? {
         didSet { if signInRefused != (refusedSignIn != nil) { signInRefused = refusedSignIn != nil } }
     }
+    /// The sign-in was marked refused because its client or secret wasn't here (not by Google): cleared when they come.
+    @ObservationIgnored private var refusedForKeys = false
     /// Google refused this device's sign-in: Settings → Cameras offers to connect again (in place, without signing any
     /// device out), and the tiles say "Connect the cameras again."
     private(set) var signInRefused = false
@@ -118,7 +120,12 @@ final class NestCameras {
         if canAlert != alerts { canAlert = alerts }
         guard connected, !Demo.isOn else { return }
         // A sign-in that came from another device in place of the one Google refused here: tried as it comes.
-        if let refused = refusedSignIn, Keychain.get("nest.refresh") != refused { refusedSignIn = nil }
+        // So does the client and secret it lacked, when they come (it wasn't Google that refused it then).
+        if let refused = refusedSignIn,
+           Keychain.get("nest.refresh") != refused || (refusedForKeys && clientID != nil && Keychain.get("nest.secret") != nil) {
+            refusedSignIn = nil
+            refusedForKeys = false
+        }
         noteSignIn()
         shareSignIn()
         #if os(iOS) || os(tvOS)
@@ -266,8 +273,10 @@ final class NestCameras {
         let task = Task<String, Error> { @MainActor in
             defer { self.refreshing = nil }
             guard let r = Keychain.get("nest.refresh"), let id = self.clientID, let sec = Keychain.get("nest.secret") else {
-                // Nothing to renew it with: as good as refused (nothing asks again until a sign-in comes).
+                // Nothing to renew it with: as good as refused (nothing asks again until a sign-in, or the missing
+                // keys, come).
                 self.refusedSignIn = Keychain.get("nest.refresh") ?? ""
+                self.refusedForKeys = true
                 throw OAuthRelay.Failure.refused("Connect the cameras again.")
             }
             // The sign-in Google refused a moment ago: not asked again until another one arrives.
@@ -295,6 +304,7 @@ final class NestCameras {
                 let why = error.localizedDescription
                 if ["invalid_grant", "expired or revoked", "invalid_client", "unauthorized_client"].contains(where: { why.contains($0) }) {
                     self.refusedSignIn = r
+                    self.refusedForKeys = false
                     throw OAuthRelay.Failure.refused("Connect the cameras again.")
                 }
                 throw error
@@ -1577,8 +1587,10 @@ struct CameraLiveView: View {
             if streams.replay?.camera == camera.id { streams.replay = nil }
             if streams.expanded == camera.id { streams.expanded = nil }
             streams.hide(camera.id)
-            // (Not while another camera is being opened from a tapped alert: the tiles keep waiting for it.)
-            if streams.opening == nil || streams.opening == camera.id { streams.unfocus() }
+            // (Not while another camera is being opened from a tapped alert: the tiles keep waiting for it. This
+            // camera's own alert, tapped while it was open, is over with it.)
+            if streams.opening == camera.id { streams.opened(camera.id) }
+            if streams.opening == nil { streams.unfocus() }
             #if os(iOS) || os(tvOS)
             CameraAwake.release()
             #endif
@@ -2128,6 +2140,10 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
             wanted = true
             said = nil
             shareFreshSince = nil
+            // The wait for the Mac's picture counts from now (left from before, it looked long overdue, and the tile
+            // started Google's stream for the second before the Mac's picture came: a command for nothing).
+            shareTryingSince = nil
+            lastFreshArrival = nil
             ticking()
         } else if retry != nil {
             // Asked again while Google's stream waits to try again (the network came back): it tries now, if wanted.
