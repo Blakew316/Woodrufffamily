@@ -336,6 +336,7 @@ final class ShareFeed {
     private var reader: MJPEGReader?
     private var readerRate: Rate?
     private var readerTailscale = false
+    private var readerHost: String?
     /// The stream was ended here for a new rate (not by the Mac or the network).
     private var cutForRate = false
     /// Waiting before asking again, after the share didn't answer.
@@ -363,18 +364,27 @@ final class ShareFeed {
         resting = false
     }
 
-    /// The network came back: a feed waiting after the share didn't answer asks again now.
+    /// The network came back (or changed): a feed waiting after the share didn't answer asks again now, and one on the
+    /// Tailscale address goes over to the home one when that can be asked now (home again).
     func nudge() {
-        guard resting else { return }
-        stop()
-        start()
+        Self.hostsAt = .distantPast
+        if resting { stop(); start(); return }
+        if let h = readerHost, CameraPlan.isTailscale(h), Self.hosts().contains(where: { !CameraPlan.isTailscale($0) }) {
+            reader?.cancel()
+        }
     }
 
-    /// Opened, closed, or now behind an open camera: the stream starts again at its new rate now.
+    /// Opened, closed, or now behind an open camera: the stream starts again at its new rate now. And a stream that
+    /// has gone quiet (the Mac sends a picture at least every three seconds: this device was asleep, or its network
+    /// changed) is asked for again now, rather than once its connection gives up eight seconds in.
     func checkRate() {
-        guard let r = reader, let had = readerRate, had != rate(readerTailscale) else { return }
-        cutForRate = true
-        r.cancel()
+        guard let r = reader else { return }
+        if let had = readerRate, had != rate(readerTailscale) {
+            cutForRate = true
+            r.cancel()
+        } else if Date().timeIntervalSince(sink.lastArrival) > 3.5, sink.arrivals > 0 {
+            r.cancel()
+        }
     }
 
     /// From the sink, on the main thread.
@@ -393,7 +403,10 @@ final class ShareFeed {
             let hosts = Self.hosts()
             var host: String?
             if let token = Self.token(), !hosts.isEmpty {
-                host = Self.good.flatMap { hosts.contains($0) ? $0 : nil }
+                // The address that answered last, unless it's the Tailscale one while the home one can be asked (they
+                // race again then: at home, the home one answers first).
+                let home = hosts.contains { !CameraPlan.isTailscale($0) }
+                host = Self.good.flatMap { hosts.contains($0) && !(home && CameraPlan.isTailscale($0)) ? $0 : nil }
                 if host == nil, let won = await TVCameraFeed.race(hosts, id: camera, token: token, side: rate(false).side) {
                     guard !Task.isCancelled else { return }
                     Self.good = won.0
@@ -439,9 +452,11 @@ final class ShareFeed {
             self.reader = reader
             readerRate = r
             readerTailscale = tail
+            readerHost = host
             cutForRate = false
             let sink = self.sink
             let before = sink.arrivals
+            sink.connected()
             // Nothing in three seconds (the Mac sends one at once): it isn't answering from there.
             let deadline = Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
@@ -495,8 +510,18 @@ final class ShareFeed {
         return keptToken
     }
 
+    private static var keptHosts: [String] = []
+    private static var hostsAt = Date.distantPast
+
+    /// The Mac's addresses this device should ask now, best first (`CameraShareHosts`: its home address only while this
+    /// device is on the home network, never on another Wi‑Fi, where the family's key would go to whoever has that
+    /// address there). Looked at again every few seconds, and at once when the network changes (`nudge`).
     static func hosts() -> [String] {
-        (UserDefaults.standard.string(forKey: CameraShareKey.hostsKey) ?? "").split(separator: ",").map(String.init).filter { !$0.isEmpty }
+        if Date().timeIntervalSince(hostsAt) > 5 {
+            keptHosts = CameraShareHosts.usable()
+            hostsAt = Date()
+        }
+        return keptHosts
     }
 
     /// This device can ask the Mac Studio for its pictures (the family code and the Mac's addresses are here).
@@ -510,7 +535,24 @@ final class ShareSink: @unchecked Sendable {
     private var pending: ShareFeed.Picture?
     private var scheduled = false
     private var count = 0
+    private var lastAt = Date.distantPast
     weak var feed: ShareFeed?
+
+    /// When a picture last came down the stream (or the stream was last asked for).
+    var lastArrival: Date {
+        lock.lock(); defer { lock.unlock() }
+        return lastAt
+    }
+
+    /// A new stream was asked for: its quiet is counted from now.
+    func connected() {
+        lock.lock(); lastAt = Date(); lock.unlock()
+    }
+
+    /// A picture came down the stream (kept out of `read`: no lock is taken in an async function itself).
+    private func arrived() {
+        lock.lock(); count += 1; lastAt = Date(); lock.unlock()
+    }
 
     /// How many pictures have come down the stream (the same one again included).
     var arrivals: Int {
@@ -524,7 +566,7 @@ final class ShareSink: @unchecked Sendable {
         var last: Data?
         for await f in reader.frames {
             n += 1
-            lock.lock(); count += 1; lock.unlock()
+            arrived()
             // The same picture again (the Mac has no newer one): nothing new to show.
             if let last, last == f.jpeg { continue }
             last = f.jpeg

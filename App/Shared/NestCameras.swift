@@ -2274,6 +2274,8 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
                         if !Task.isCancelled { self.fallBack("answer: \(error.localizedDescription)") }
                         return
                     }
+                    // (Let go while the answer went in: see below.)
+                    guard self.running, !Task.isCancelled else { return }
                     // Not live 8 seconds after Google's answer: the web page takes over for this camera, or, once the
                     // native player has played it, it starts again. (Counted from the answer, not the start: the wait
                     // for Google, whose commands go two seconds apart, isn't the player's.)
@@ -2292,6 +2294,9 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
                 } else {
                     _ = try? await self.web.evaluateJavaScript("answer(\(js)[0])")
                 }
+                // Let go while the answer went in (a tile back on the Mac's picture, a pause): nothing more for this
+                // start, whose renewals and watchdogs would otherwise act on the next one's.
+                guard self.running, !Task.isCancelled else { return }
                 self.keepAlive()
                 // Not live within 15 seconds of Google's answer: start over.
                 self.watchdog?.cancel()

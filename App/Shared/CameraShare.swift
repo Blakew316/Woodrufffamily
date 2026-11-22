@@ -107,6 +107,8 @@ final class CameraShare {
     private var latest: [FrameKey: Shot] = [:]
     /// When each size of each camera was last asked for (its picture is kept fresh for a while after).
     private var sideAskedAt: [FrameKey: Date] = [:]
+    /// Connections whose request has all come (being answered): `closeIfStuck` gives them longer.
+    private var arrived: Set<ObjectIdentifier> = []
     private var token: String?
     /// When an Apple TV last asked for each camera: its stream is kept live, and its picture fresh, for a while after.
     private var askedAt: [String: Date] = [:]
@@ -176,10 +178,9 @@ final class CameraShare {
         guard let l = try? NWListener(using: params, on: port) else { startLater(); return }
         l.newConnectionHandler = { [weak self] c in
             c.start(queue: .main)
-            // An Apple TV that went away mid-request: never left open.
-            // (A picture stream, GET /mjpeg, stays open: it ends itself.)
+            // An Apple TV that went away mid-request: never left open (`closeIfStuck`).
             DispatchQueue.main.asyncAfter(deadline: .now() + 15) {
-                Task { @MainActor in if !CameraShare.shared.isStreaming(c) { c.cancel() } }
+                Task { @MainActor in CameraShare.shared.closeIfStuck(c) }
             }
             Task { @MainActor in self?.read(c, Data()) }
         }
@@ -203,6 +204,19 @@ final class CameraShare {
                 try? await Task.sleep(nanoseconds: 600_000_000_000)
                 publish()
             }
+        }
+    }
+
+    /// Fifteen seconds after a connection opened: one whose request still hasn't all come is closed (a device that went
+    /// away mid-request). One whose request came is being answered, and has two minutes in all: an event's clip of a few
+    /// MB over Tailscale or a phone's network takes a while, and was cut off at fifteen seconds. A picture stream (GET
+    /// /mjpeg) ends itself.
+    private func closeIfStuck(_ c: NWConnection) {
+        let answering = arrived.remove(ObjectIdentifier(c)) != nil
+        guard !isStreaming(c) else { return }
+        guard answering else { c.cancel(); return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 105) {
+            Task { @MainActor in if !CameraShare.shared.isStreaming(c) { c.cancel() } }
         }
     }
 
@@ -231,15 +245,29 @@ final class CameraShare {
         guard getifaddrs(&list) == 0, let first = list else { return [] }
         defer { freeifaddrs(list) }
         var home: [String] = [], tail: [String] = []
+        let on = IFF_UP | IFF_RUNNING
         for p in sequence(first: first, next: { $0.pointee.ifa_next }) {
             guard let sa = p.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) else { continue }
+            // Only the Mac's own networks: an interface that's up and running, Ethernet or Wi‑Fi (en*) or Tailscale's
+            // (utun*). (Every private address on every interface was published: a virtual machine's, Docker's or
+            // Internet Sharing's bridge too, which the Apple TVs and iPhones then asked in vain.)
+            guard Int32(truncatingIfNeeded: p.pointee.ifa_flags) & on == on else { continue }
+            let name = String(cString: p.pointee.ifa_name)
+            guard name.hasPrefix("en") || name.hasPrefix("utun") else { continue }
             var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
             guard getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 else { continue }
             let ip = String(cString: host)
             if ip.hasPrefix("100.") { tail.append(ip) }
-            else if ip.hasPrefix("192.168.") || ip.hasPrefix("10.") || ip.hasPrefix("172.") { home.append(ip) }
+            else if ip.hasPrefix("192.168.") || ip.hasPrefix("10.") || Self.isPrivate172(ip) { home.append(ip) }
         }
         return Array(Set(home)).sorted() + Array(Set(tail)).sorted()
+    }
+
+    /// 172.16.0.0 to 172.31.255.255, the private part of 172 (the rest of 172 is public).
+    nonisolated static func isPrivate172(_ ip: String) -> Bool {
+        let parts = ip.split(separator: ".")
+        guard parts.count == 4, parts[0] == "172", let second = Int(parts[1]) else { return false }
+        return (16...31).contains(second)
     }
 
     private func read(_ c: NWConnection, _ got: Data) {
@@ -248,6 +276,7 @@ final class CameraShare {
                 guard let self else { return }
                 var all = got
                 if let data { all.append(data) }
+                if all.range(of: Data("\r\n\r\n".utf8)) != nil { self.arrived.insert(ObjectIdentifier(c)) }
                 if all.range(of: Data("\r\n\r\n".utf8)) != nil, CameraShare.isStream(all) {
                     self.stream(String(decoding: all, as: UTF8.self), c)
                 } else if all.range(of: Data("\r\n\r\n".utf8)) != nil {
@@ -317,12 +346,21 @@ final class CameraShare {
         // GET /clip?id=<event's short id>&k=<key>: the event's clip, when Google sent one.
         if url.path == "/clip" {
             guard id.count <= 32, id.allSatisfy(\.isHexDigit) else { return reply(c, "403 Forbidden", nil) }
-            let clip = CameraHistory.clip(id)
+            // Read, and its answer made, off the main thread: a clip is a few MB.
+            let file = Self.historyClip(id)
+            var made: (reply: Data, size: Int)? = await Task.detached(priority: .userInitiated) { () -> (reply: Data, size: Int)? in
+                guard let file, let clip = try? Data(contentsOf: file), !clip.isEmpty else { return nil }
+                return (CameraShare.replyData("200 OK", clip, type: "video/mp4"), clip.count)
+            }.value
+            // (Where CameraHistory keeps it, read on the main thread as before, should that place ever change.)
+            if made == nil, CameraHistory.hasClip(id), let clip = CameraHistory.clip(id) {
+                made = (Self.replyData("200 OK", clip, type: "video/mp4"), clip.count)
+            }
             // In the log, as an event's picture is: which device took its clip (the app itself on an iPhone, as its
             // alert arrives or its camera's page is opened).
-            let sent = clip.map { "\($0.count / 1024) KB sent" } ?? "none kept"
+            let sent = made.map { "\($0.size / 1024) KB sent" } ?? "none kept"
             PushRelay.log.notice("event \(id, privacy: .public): its clip asked for by \(Self.asker(request), privacy: .public), \(sent, privacy: .public)")
-            if let clip { return reply(c, "200 OK", clip, type: "video/mp4") }
+            if let made { return c.send(content: made.reply, completion: .contentProcessed { _ in c.cancel() }) }
             return reply(c, "404 Not Found", nil)
         }
         // [side]: how large (an iPhone's tile asks for a small one); the Apple TVs don't say, and get 1280 as before.
@@ -381,10 +419,21 @@ final class CameraShare {
     /// [taken]: when the picture was taken, when it isn't the moment, in X-Picture-Taken (seconds since 1970). An iPhone
     /// from before doesn't look for it.
     private func reply(_ c: NWConnection, _ status: String, _ jpeg: Data?, type: String = "image/jpeg", taken: Date? = nil) {
+        c.send(content: Self.replyData(status, jpeg, type: type, taken: taken), completion: .contentProcessed { _ in c.cancel() })
+    }
+
+    /// An answer as it goes down the connection: its head, then [body].
+    nonisolated static func replyData(_ status: String, _ body: Data?, type: String = "image/jpeg", taken: Date? = nil) -> Data {
         let when = taken.map { String(format: "X-Picture-Taken: %.0f\r\n", $0.timeIntervalSince1970) } ?? ""
-        var out = Data("HTTP/1.1 \(status)\r\nContent-Type: \(type)\r\nContent-Length: \(jpeg?.count ?? 0)\r\n\(when)Cache-Control: no-store\r\nConnection: close\r\n\r\n".utf8)
-        if let jpeg { out.append(jpeg) }
-        c.send(content: out, completion: .contentProcessed { _ in c.cancel() })
+        var out = Data("HTTP/1.1 \(status)\r\nContent-Type: \(type)\r\nContent-Length: \(body?.count ?? 0)\r\n\(when)Cache-Control: no-store\r\nConnection: close\r\n\r\n".utf8)
+        if let body { out.append(body) }
+        return out
+    }
+
+    /// Where CameraHistory keeps an event's clip (its `file(_:_:)`): read here off the main thread.
+    nonisolated private static func historyClip(_ key: String) -> URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("Woodruff Family/CameraHistory/\(key).mp4")
     }
 }
 
@@ -526,10 +575,17 @@ extension CameraShare {
     }
 
     /// Sent (handed to the network, so a slow Apple TV is never sent more than it takes); false once it's gone.
+    /// A part that hasn't gone in ten seconds (the device walked out of the Wi‑Fi's reach without a word) lets the
+    /// connection go: its stream ends with it (`streamFPS`), and this Mac stops making that camera's pictures for it,
+    /// which it did at the stream's rate for up to ten minutes.
     private func send(_ c: NWConnection, _ data: Data) async -> Bool {
-        await withCheckedContinuation { (k: CheckedContinuation<Bool, Never>) in
+        let giveUp = DispatchWorkItem { c.cancel() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: giveUp)
+        let ok = await withCheckedContinuation { (k: CheckedContinuation<Bool, Never>) in
             c.send(content: data, completion: .contentProcessed { e in k.resume(returning: e == nil) })
         }
+        giveUp.cancel()
+        return ok
     }
 
     /// A camera's picture, with how many seconds old it is (X-Frame-Age: the Apple TVs and iPhones don't call one
