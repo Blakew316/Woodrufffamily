@@ -441,6 +441,24 @@ final class NestCameras {
     @ObservationIgnored private var holdFor: [String: Date] = [:]
     /// Renewals of live streams waiting their turn: new starts for tiles wait behind them.
     @ObservationIgnored private var urgent = 0
+    /// When this device sent each of its commands of the last minute (`perMinute`).
+    @ObservationIgnored private var sentAt: [Date] = []
+    /// After Google refused one (too many), nothing more is sent until then, for any camera: the family's minute is
+    /// used up, and a command sent before it frees is refused too (and counted).
+    @ObservationIgnored private var refusedUntil = Date.distantPast
+    /// Google refused the last one: one command at a time goes (every `afterRefusal` s), until one is let through.
+    @ObservationIgnored private var probing = false
+
+    /// Google allows the family ten camera commands a minute, all its devices together. This one sends at most eight
+    /// in any minute (the Mac Studio keeps six cameras live; an iPhone opening one needs a command or two), the last two
+    /// of them only for a live stream's renewal or the camera that's open. Past that a command waits for the minute to
+    /// free up, rather than being refused: renewals refused, and tried again every two seconds, kept the family's
+    /// minute used up until every camera's stream ran out.
+    static let perMinute = 8
+    /// The last of each minute's commands kept for renewals and the open camera.
+    static let keptForUrgent = 2
+    /// After a refusal: how long nothing is sent, and how soon the refused one may be tried again, at the least.
+    static let afterRefusal: Double = 8
 
     /// [first]: a live stream's renewal, which goes ahead of new starts for tiles. [deadline]: the latest a refused one
     /// may wait until (its stream ends soon after): from then it's tried every two seconds. [refused]: said after the
@@ -464,28 +482,43 @@ final class NestCameras {
             // A second at a time: a camera opened meanwhile stops waiting behind the others.
             if wait > 0 { try await Task.sleep(nanoseconds: UInt64(min(wait, 1) * 1_000_000_000)); continue }
             if !ahead, urgent > 0 { try await Task.sleep(nanoseconds: 250_000_000); continue }
-            // Half a second between any two (a refusal is retried in seconds), longer for the same camera.
-            nextAny = Date().addingTimeInterval(0.5)
-            nextFor[cam] = Date().addingTimeInterval(8)
+            // The family's minute: nothing while Google's refusal holds, and no more than this device's share of it.
+            let now = Date()
+            let held = refusedUntil.timeIntervalSince(now)
+            if held > 0 { try await Task.sleep(nanoseconds: UInt64(min(held, 1) * 1_000_000_000)); continue }
+            sentAt.removeAll { now.timeIntervalSince($0) >= 60 }
+            let room = Self.perMinute - (ahead ? 0 : Self.keptForUrgent)
+            if sentAt.count >= room, let oldest = sentAt.first {
+                let free = 60 - now.timeIntervalSince(oldest)
+                try await Task.sleep(nanoseconds: UInt64(min(max(free, 0.05), 1) * 1_000_000_000)); continue
+            }
+            // Half a second between any two, longer for the same camera.
+            nextAny = now.addingTimeInterval(0.5)
+            nextFor[cam] = now.addingTimeInterval(8)
+            sentAt.append(now)
+            if probing { refusedUntil = now.addingTimeInterval(Self.afterRefusal) }
             do {
                 let r = try await op()
                 backoff[cam] = nil
+                if probing {
+                    probing = false
+                    refusedUntil = .distantPast
+                }
                 return r
             } catch is RateLimited {
-                // Google's refusals pass in seconds: try again soon (3, 6, 12… up to a minute), not after 40 s, and hold
-                // the other cameras back only briefly.
+                // The family's minute is used up: nothing goes for a few seconds (any camera), and this one is tried
+                // again after 8, 12, 24… up to a minute; a renewal no later than just before its stream's end, but never
+                // sooner than 8 s (every two seconds, five cameras at once, kept the minute used up).
                 refusals += 1
-                var b = min(60, (backoff[cam] ?? 1.5) * 2)
+                var b = min(60, max(Self.afterRefusal, (backoff[cam] ?? 3) * 2))
                 backoff[cam] = b
-                // A renewal never waits past its stream's end: up to then, then every two seconds.
-                if let deadline {
-                    let left = deadline.timeIntervalSinceNow
-                    b = left > 2 ? min(b, left) : 2
-                }
+                if let deadline { b = max(Self.afterRefusal, min(b, deadline.timeIntervalSinceNow)) }
                 let who = cameras.first(where: { $0.id == cam })?.name ?? cam
                 Logger(subsystem: "com.woodruff.family", category: "camera").notice("Google refused a camera command (too many): \(who, privacy: .public) waits \(Int(b), privacy: .public) s")
                 holdFor[cam] = Date().addingTimeInterval(b)
-                nextAny = Date().addingTimeInterval(3)
+                refusedUntil = max(refusedUntil, Date().addingTimeInterval(Self.afterRefusal))
+                probing = true
+                nextAny = Date().addingTimeInterval(Self.afterRefusal)
                 if refusals >= 2 { refused?() }
             } catch is Busy {
                 // A couple of quick retries; after that the player starts over with a fresh offer.
@@ -2765,7 +2798,10 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
         watchExpiry()
         renew = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 210_000_000_000)   // 3½ minutes, inside Google's five
+                // 3½ minutes, inside Google's five, less up to 45 s by camera: the Mac Studio starts its six cameras
+                // together, and their renewals, all in the same few seconds, were more commands than Google allows
+                // the family in a minute.
+                try? await Task.sleep(nanoseconds: UInt64((210 - Self.spread(self.camera.id)) * 1_000_000_000))
                 guard let self, self.running, let s = self.session, !Task.isCancelled else { return }
                 // On the web page past its while (`fallBack`): started over on the native player, in place of this
                 // renewal. (A stream that keeps playing never starts over by itself: a camera kept live, as the Mac
@@ -2795,6 +2831,11 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
                 } else { self.reconnect(); return }
             }
         }
+    }
+
+    /// How many seconds sooner than the others [camera]'s stream is renewed (0 to 44, the same each time).
+    static func spread(_ camera: String) -> Double {
+        Double(camera.utf8.reduce(0) { ($0 &* 31 &+ Int($1)) & 0xffff } % 45)
     }
 
     /// Open in the big view, or filling the Mac's window: someone is watching it.
