@@ -15,6 +15,10 @@ import WoodruffKit
 #if os(iOS) || os(tvOS)
 import AVFoundation
 #endif
+#if os(iOS)
+// The system's player, for an event's clip full screen (`ReplayClip`).
+import AVKit
+#endif
 
 /// Where the cameras are kept between launches (on this device only: never synced).
 private let nestCamerasKey = "nestCameras"
@@ -1483,6 +1487,13 @@ struct CameraLiveView: View {
     @State private var appeared = false
     /// iPhone: how far the card has been pulled down (past a point, it closes).
     @State private var drag: CGFloat = 0
+    /// iPhone: the drag under way on the card, as it began (where, and whether it's the card's): heard once, whether
+    /// it began on the picture or the pane round it (`cardSwipe`).
+    @State private var swipe: (start: CGPoint, mine: Bool)?
+    #if os(iOS)
+    /// The event's clip playing in the picture: the card's Full Screen button opens it in the system's player.
+    @State private var clipOnCard: ReplayClip?
+    #endif
     #if os(macOS)
     /// Mac, opened from an alert: its picture of the moment, shown until the stream is live.
     @State private var alertPicture: NSImage?
@@ -1680,6 +1691,37 @@ struct CameraLiveView: View {
         player.setMuted(muted || (replay != nil && !showLive))
     }
 
+    /// A drag that begins mostly across an event's clip playing in the picture: the clip's (it moves through it,
+    /// `ReplayClipView`), not the card's.
+    private func acrossClip(_ t: CGSize) -> Bool {
+        #if os(iOS)
+        return clipOnCard != nil && abs(t.width) > abs(t.height)
+        #else
+        return false
+        #endif
+    }
+
+    /// iPhone: the card's swipe down. Past a point (or flicked), it closes; short of it, it springs back. On the pane
+    /// round the picture as before, and on the picture itself alongside the clip's own drag ([onPicture]): an event's
+    /// clip has a drag of its own across it, which kept the pane's from ever starting there. Whichever hears a drag
+    /// first decides it, once.
+    private func cardSwipe(onPicture: Bool) -> some Gesture {
+        DragGesture(minimumDistance: 10, coordinateSpace: .global)
+            .onChanged { v in
+                if swipe?.start != v.startLocation {
+                    swipe = (start: v.startLocation, mine: !(onPicture && acrossClip(v.translation)))
+                }
+                guard swipe?.mine == true else { return }
+                drag = v.translation.height
+            }
+            .onEnded { v in
+                guard let s = swipe else { return }
+                swipe = nil
+                if s.mine, v.translation.height > 110 || v.predictedEndTranslation.height > 260 { close() }
+                else { withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) { drag = 0 } }
+            }
+    }
+
     #if os(tvOS)
     /// Apple TV: how the picture stands, under the camera's name. Opened from an alert, it also says what the remote's
     /// Play/Pause button goes to (the live picture, or back to the alert's moment).
@@ -1786,12 +1828,7 @@ struct CameraLiveView: View {
                 .offset(y: max(0, drag))
                 .scaleEffect(appeared ? 1 : 0.92)
                 .opacity(appeared ? 1 : 0)
-                .gesture(DragGesture()
-                    .onChanged { drag = $0.translation.height }
-                    .onEnded { v in
-                        if v.translation.height > 110 || v.predictedEndTranslation.height > 260 { close() }
-                        else { withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) { drag = 0 } }
-                    })
+                .gesture(cardSwipe(onPicture: false))
         }
         .presentationBackground(.clear)
         .onAppear { withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) { appeared = true } }
@@ -1816,8 +1853,17 @@ struct CameraLiveView: View {
                     LiveWebView(player: player).id(reattach).allowsHitTesting(false)
                     // (A new view for each event: one picked from the list under the picture starts afresh, with
                     // nothing of the event before it.)
+                    #if os(iOS)
+                    // Its clip, once it's playing, is what the card's Full Screen button opens.
+                    EventReplayView(replay: r, none: { withAnimation(.smooth(duration: 0.25)) { showLive = true } },
+                                    clipShown: { clip, up in
+                                        if up { clipOnCard = clip } else if clipOnCard === clip { clipOnCard = nil }
+                                    })
+                        .id(r.key)
+                    #else
                     EventReplayView(replay: r) { withAnimation(.smooth(duration: 0.25)) { showLive = true } }
                         .id(r.key)
+                    #endif
                 }
             } else if fullScreen {
                 Color.black
@@ -1826,6 +1872,11 @@ struct CameraLiveView: View {
             }
         }
         .aspectRatio(16 / 9, contentMode: .fit)
+        #if os(iOS)
+        // A swipe down on the picture closes the card, alongside the drag across an event's clip (`cardSwipe`). (Not
+        // on the name or the buttons over it: those are the pane's, as before.)
+        .simultaneousGesture(cardSwipe(onPicture: true))
+        #endif
         // The name over the top of the picture, on a soft shade so it reads on any scene.
         .overlay(alignment: .top) {
             HStack(alignment: .top, spacing: 10) {
@@ -1870,6 +1921,10 @@ struct CameraLiveView: View {
                 .accessibilityLabel(muted ? "Turn Sound On" : "Turn Sound Off")
                 if showLive || replay == nil {
                     GlassCircle(symbol: "arrow.up.left.and.arrow.down.right", size: 30) { fullScreen = true }
+                        .accessibilityLabel("Full Screen")
+                } else if let clip = clipOnCard {
+                    // An event's clip playing: the system's player, from where the clip is.
+                    GlassCircle(symbol: "arrow.up.left.and.arrow.down.right", size: 30) { clip.openFullScreen() }
                         .accessibilityLabel("Full Screen")
                 }
                 #endif
@@ -3564,10 +3619,15 @@ struct CameraReplay: Equatable {
 /// already on this device (the clip or picture the notification extension kept, what the alert itself showed, else the
 /// Mac's small picture from the push), then Google's clip when that comes: played straight from Google while it's
 /// still downloading, and from the file once it's here. With none of them it hands over to live ([none]); a clip that
-/// doesn't come leaves the picture up with Retry.
+/// doesn't come leaves the picture up with Retry. iPhone and iPad: the clip is a player (`ReplayClipView`), and one
+/// that won't play (a broken or partial file) goes, the event's picture in its place.
 struct EventReplayView: View {
     let replay: CameraReplay
     var none: () -> Void
+    #if os(iOS)
+    /// Its clip is up and playing (true), or has gone (false): the card's Full Screen button is for it meanwhile.
+    var clipShown: (ReplayClip, Bool) -> Void = { _, _ in }
+    #endif
     @State private var file: URL?
     @State private var image: UIImage?
     /// Google's clip, playing from Google while the file downloads.
@@ -3577,6 +3637,11 @@ struct EventReplayView: View {
     /// Google's clip (or snapshot) didn't come in time: the picture stays, with Retry.
     @State private var failed = false
     @State private var attempt = 0
+    #if os(iOS)
+    /// The clips that turned out not to play, by path (Google's, streamed, as `streamed`): passed over from then on.
+    @State private var broken: Set<String> = []
+    private static let streamed = "streamed"
+    #endif
 
     /// How long Google's clip is waited for before Retry shows (a picture stays up meanwhile).
     private static let wait: Double = 8
@@ -3588,6 +3653,21 @@ struct EventReplayView: View {
             if let image, !clipReady {
                 Image(uiImage: image).resizable().scaledToFit()
             }
+            #if os(iOS)
+            // The clip as a player: a tap pauses it, a drag across moves through it, and a swipe down is still the
+            // card's. One that won't play goes, and the event's picture takes its place (`clipBroke`).
+            if let file, file.pathExtension == "mp4" {
+                ReplayClipView(asset: AVURLAsset(url: file), ready: { clipReady = true },
+                               broke: { clipBroke(file.path) }, shown: clipShown)
+                    .id(file)
+            } else if let remote {
+                ReplayClipView(asset: remote, ready: { clipReady = true }, broke: { clipBroke(Self.streamed) },
+                               shown: clipShown)
+                    .id(ObjectIdentifier(remote))
+            } else if image == nil {
+                ProgressView().tint(.white)
+            }
+            #else
             // (No touches for the clip: a swipe down on it closes the camera, as anywhere on the card.)
             if let file, file.pathExtension == "mp4" {
                 LoopingClip(asset: AVURLAsset(url: file)) { clipReady = true }.id(file).allowsHitTesting(false)
@@ -3596,6 +3676,7 @@ struct EventReplayView: View {
             } else if image == nil {
                 ProgressView().tint(.white)
             }
+            #endif
         }
         #if !os(tvOS)
         // (Apple TV's camera has no buttons over its picture: Play/Pause goes to the live picture, and going back to
@@ -3615,8 +3696,16 @@ struct EventReplayView: View {
     private func load() async {
         failed = false
         // Nothing waits before the first picture: no sign-in, no network. A clip kept here is the best there is.
-        let here = [CameraEventMedia.cached(replay.key), replay.media].compactMap { $0 }
-            .filter { FileManager.default.fileExists(atPath: $0.path) }
+        var near = [CameraEventMedia.cached(replay.key), replay.media]
+        #if os(iOS)
+        // After a clip that wouldn't play: the event's own picture as this device keeps it, too (an event opened
+        // from the list has only its clip here otherwise).
+        if !broken.isEmpty {
+            near += [CameraHistoryStore.has(replay.key, "jpg"), CameraHistoryStore.has(replay.key, "alert.jpg")]
+        }
+        #endif
+        let here = near.compactMap { $0 }
+            .filter { FileManager.default.fileExists(atPath: $0.path) && usable($0) }
         let kept = here.first { $0.pathExtension == "mp4" } ?? here.first
         if let kept, kept.pathExtension == "mp4" { file = kept; return }
         // A picture kept here first; the push's small one only when there's none (decoded first, it held the kept
@@ -3635,7 +3724,7 @@ struct EventReplayView: View {
         // out of reach) showed only its picture.
         let fromMac = Task { () -> Bool in
             guard let f = await macClip(), !Task.isCancelled else { return false }
-            if !playing() { file = f }
+            if !playing(), usable(f) { file = f }
             return true
         }
         #endif
@@ -3652,7 +3741,7 @@ struct EventReplayView: View {
         if let got, got != kept {
             // Already playing (from Google, or the Mac's): kept on this device for next time, the clip on screen isn't
             // started over.
-            if got.pathExtension == "mp4" { if !playing() { file = got } } else { await show(got) }
+            if got.pathExtension == "mp4" { if !playing(), usable(got) { file = got } } else { await show(got) }
         }
         #if os(iOS)
         if playing() {
@@ -3671,6 +3760,28 @@ struct EventReplayView: View {
         // Only a picture: if a clip (or Google's snapshot) was to come, it can be asked for again.
         failed = clipURL != nil || (file == nil && replay.event != nil)
     }
+
+    /// Not a clip that has turned out not to play here.
+    private func usable(_ f: URL) -> Bool {
+        #if os(iOS)
+        return !broken.contains(f.path)
+        #else
+        return true
+        #endif
+    }
+
+    #if os(iOS)
+    /// A clip that won't play (a broken or partial file: its item failed). It goes, the picture under it stays (or
+    /// comes), and the replay goes on as for an event without a clip, passing over what wouldn't play: the event's
+    /// picture, else live. Nothing more is said.
+    private func clipBroke(_ which: String) {
+        broken.insert(which)
+        clipReady = false
+        if which == Self.streamed { remote = nil } else if file?.path == which { file = nil }
+        failed = false
+        attempt += 1
+    }
+    #endif
 
     #if os(iOS)
     /// The Mac Studio's copy of the event's clip (its camera's history), fetched to this device: nil when it has none,
@@ -3702,6 +3813,10 @@ struct EventReplayView: View {
             let check: @Sendable () async -> Bool? = { ((try? await asset.load(.isPlayable)) ?? false) ? true : nil }
             if await FirstOf<Bool>(1).run([check], deadline: Date().addingTimeInterval(3)) == true {
                 guard !Task.isCancelled, file?.pathExtension != "mp4" else { return }
+                #if os(iOS)
+                // (Not again once it has failed to play: the file, when it comes, is tried instead.)
+                guard !broken.contains(Self.streamed) else { return }
+                #endif
                 remote = asset
                 return
             }
@@ -3710,7 +3825,7 @@ struct EventReplayView: View {
     }
 
     private func show(_ f: URL) async {
-        if f.pathExtension == "mp4" { file = f; return }
+        if f.pathExtension == "mp4" { if usable(f) { file = f }; return }
         let path = f.path
         let img = await Task.detached(priority: .userInitiated) { () -> UIImage? in
             guard let i = UIImage(contentsOfFile: path) else { return nil }
@@ -3728,7 +3843,456 @@ struct EventReplayView: View {
     }
 }
 
-/// A short clip playing on a loop, muted, filling its frame: a file on this device, or Google's clip as it streams in.
+#if os(iOS)
+/// An event's clip as the camera's picture plays it (iPhone and iPad): from the start and on a loop, muted (the clips
+/// have no sound); paused and played on by a tap, moved through by a drag across the picture, and opened full screen
+/// in the system's player from where it is. What the clip is gets read before it plays, by AVFoundation off the main
+/// thread; one that won't play (a broken or partial file) says so once (`onFail`), and the event's picture takes its
+/// place. It pauses while the app is away and plays on as it comes back, unless it was paused here.
+@Observable @MainActor
+final class ReplayClip {
+    /// Where it is in the clip, from 0 to 1 (the line along the bottom of the picture).
+    private(set) var progress: Double = 0
+    /// Paused by a tap (or in the system's player): the play symbol shows meanwhile.
+    private(set) var paused = false
+    /// A finger is moving through it.
+    private(set) var scrubbing = false
+    /// Let go: its picture has gone, or it won't play.
+    @ObservationIgnored private(set) var stopped = false
+    /// It won't play (said once).
+    @ObservationIgnored var onFail: (() -> Void)?
+
+    let player = AVQueuePlayer()
+    private let asset: AVAsset
+    @ObservationIgnored private var looper: AVPlayerLooper?
+    /// The clip's length, as it was read.
+    @ObservationIgnored private var length: Double = 0
+    @ObservationIgnored private var ticker: Any?
+    @ObservationIgnored private var watches: [NSKeyValueObservation] = []
+    @ObservationIgnored private var notes: [NSObjectProtocol] = []
+    @ObservationIgnored private var loading: Task<Void, Never>?
+    /// Where the drag began in the clip, and whether it was playing then (it plays on when the finger lifts).
+    @ObservationIgnored private var scrubFrom: Double = 0
+    @ObservationIgnored private var playAfterScrub = false
+    /// The newest place the drag asks for while a seek is under way: one seek at a time, each to the newest place
+    /// once the one before is done, so the picture keeps up with the finger.
+    @ObservationIgnored private var chase: Double?
+    @ObservationIgnored private var seeking = false
+    /// The system's player while it's open; whether it was playing as it began to close, and as the app went away.
+    @ObservationIgnored private var big: ReplayClipController?
+    @ObservationIgnored private var bigPlaying = false
+    @ObservationIgnored private var bigResume = false
+
+    init(asset: AVAsset) {
+        self.asset = asset
+        player.isMuted = true
+        // Plays as soon as there's a frame, rather than waiting to buffer more (a few seconds of clip).
+        player.automaticallyWaitsToMinimizeStalling = false
+        let center = NotificationCenter.default
+        notes = [
+            center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.resigning() }
+            },
+            center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.wentAway() }
+            },
+            center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.cameBack() }
+            },
+            // A file cut short stops partway.
+            center.addObserver(forName: Notification.Name.AVPlayerItemFailedToPlayToEndTime, object: nil, queue: .main) { [weak self] note in
+                let item = note.object as? AVPlayerItem
+                MainActor.assumeIsolated { self?.stoppedPartway(item) }
+            },
+        ]
+        loading = Task { [weak self] in await self?.load() }
+    }
+
+    /// Reads what the clip is (whether it plays, how long it is, its picture) without holding up the main thread, then
+    /// plays it on a loop from the start.
+    private func load() async {
+        let read = try? await asset.load(.isPlayable, .duration)
+        let video = (try? await asset.loadTracks(withMediaType: .video)) ?? []
+        guard !stopped, !Task.isCancelled else { return }
+        guard let read, read.0, !video.isEmpty else { fail(); return }
+        let seconds = read.1.seconds
+        length = seconds.isFinite && seconds > 0 ? seconds : 0
+        let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = 1
+        let looper = AVPlayerLooper(player: player, templateItem: item)
+        self.looper = looper
+        // (Heard on whatever thread AVFoundation changes them on; looked at on the main one.)
+        watches = [
+            looper.observe(\.status, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor in self?.check() }
+            },
+            player.observe(\.currentItem?.status, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor in self?.check() }
+            },
+        ]
+        ticker = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 30), queue: .main) { [weak self] time in
+            MainActor.assumeIsolated { self?.ticked(time) }
+        }
+        if !paused, UIApplication.shared.applicationState != .background { player.play() }
+    }
+
+    /// The length of the time round playing now (as read, until its item says).
+    private var itemLength: Double {
+        let d = player.currentItem?.duration.seconds ?? 0
+        return d.isFinite && d > 0 ? d : length
+    }
+
+    private func ticked(_ time: CMTime) {
+        guard !scrubbing, !seeking, time.isNumeric else { return }
+        let whole = itemLength
+        guard whole > 0 else { return }
+        progress = min(1, max(0, time.seconds / whole))
+    }
+
+    private func check() {
+        guard !stopped else { return }
+        if looper?.status == .failed || player.status == .failed || player.currentItem?.status == .failed { fail() }
+    }
+
+    private func stoppedPartway(_ item: AVPlayerItem?) {
+        guard let item, player.items().contains(where: { $0 === item }) else { return }
+        fail()
+    }
+
+    private func fail() {
+        guard !stopped else { return }
+        let told = onFail
+        stop()
+        told?()
+    }
+
+    /// A tap on the picture: paused, or playing on.
+    func toggle() {
+        guard !stopped, big == nil else { return }
+        paused.toggle()
+        if paused { player.pause() } else { player.play() }
+    }
+
+    /// A finger has begun across the picture: the clip holds still under it.
+    func beginScrub() {
+        guard !stopped, looper != nil, big == nil else { return }
+        if !scrubbing { playAfterScrub = !paused }
+        scrubbing = true
+        scrubFrom = progress
+        player.pause()
+    }
+
+    /// The finger is [share] of the picture's width from where it began (below 0: back).
+    func scrub(by share: Double) {
+        guard scrubbing, !stopped else { return }
+        let to = min(1, max(0, scrubFrom + share))
+        progress = to
+        let whole = itemLength
+        guard whole > 0 else { return }
+        // Short of the very end, where the looper would go on to the next time round.
+        chase = min(to * whole, max(0, whole - 0.05))
+        if !seeking { seekToChase() }
+    }
+
+    /// The finger has lifted: it plays on from there if it was playing.
+    func endScrub() {
+        guard scrubbing else { return }
+        scrubbing = false
+        if playAfterScrub, !paused, !stopped, big == nil { player.play() }
+    }
+
+    private func seekToChase() {
+        guard let to = chase, !stopped else { seeking = false; return }
+        chase = nil
+        seeking = true
+        player.seek(to: CMTime(seconds: to, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor in self?.seekToChase() }
+        }
+    }
+
+    /// The card's Full Screen button: the clip in the system's player (its own play and pause, scrubber and AirPlay),
+    /// from where it is, over everything. Its close brings the card back with the clip where the player left it.
+    func openFullScreen() {
+        guard !stopped, big == nil, looper != nil, let top = NativePlayer.top(), top.presentedViewController == nil,
+              !top.isBeingPresented, !top.isBeingDismissed else { return }
+        if scrubbing { endScrub() }
+        let at = player.currentTime()
+        let playing = !paused
+        player.pause()
+        let p = AVPlayer(playerItem: AVPlayerItem(asset: asset))
+        p.isMuted = true
+        p.seek(to: at, toleranceBefore: .zero, toleranceAfter: .zero)
+        let c = ReplayClipController()
+        c.player = p
+        c.allowsPictureInPicturePlayback = false
+        // (A camera's clip, not something playing: nothing on the Lock Screen for it.)
+        c.updatesNowPlayingInfoCenter = false
+        // Over the card, which stays as it is underneath: the camera isn't taken for closed meanwhile.
+        c.modalPresentationStyle = .overFullScreen
+        c.onLeaving = { [weak self, weak p] in
+            self?.bigPlaying = (p?.timeControlStatus ?? .paused) != .paused
+        }
+        c.onGone = { [weak self] in self?.bigClosed() }
+        big = c
+        bigPlaying = playing
+        top.present(c, animated: true)
+        if playing { p.play() }
+        // UIKit can refuse a presentation without a word: then it's as if it had closed at once.
+        Task { @MainActor [weak self, weak c] in
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard let self, let c, self.big === c, c.presentingViewController == nil else { return }
+            self.bigClosed()
+        }
+    }
+
+    /// The system's player has closed: the card's clip goes on from where it left it, playing if it was (from the
+    /// start if it had played to its end), else paused there.
+    private func bigClosed() {
+        guard let c = big else { return }
+        big = nil
+        c.onLeaving = nil
+        c.onGone = nil
+        let p = c.player
+        let at = p?.currentTime() ?? player.currentTime()
+        p?.pause()
+        c.player = nil
+        guard !stopped else { return }
+        let whole = itemLength
+        let ended = whole > 0 && at.isNumeric && at.seconds >= whole - 0.1
+        let playOn = bigPlaying || ended
+        let to = ended || !at.isNumeric ? CMTime.zero : at
+        paused = !playOn
+        if whole > 0 { progress = min(1, max(0, to.seconds / whole)) }
+        player.seek(to: to, toleranceBefore: .zero, toleranceAfter: .zero)
+        if playOn, UIApplication.shared.applicationState != .background { player.play() }
+    }
+
+    /// What the system's player was doing as the app began to go away (before iOS pauses it).
+    private func resigning() {
+        if let p = big?.player { bigResume = p.timeControlStatus != .paused } else { bigResume = false }
+    }
+
+    /// Away from the app: paused (iOS stops a picture that can't be seen anyway).
+    private func wentAway() {
+        if let p = big?.player { p.pause() } else { player.pause() }
+    }
+
+    /// Back in the app: playing on as it was (a clip paused here stays paused).
+    private func cameBack() {
+        guard !stopped else { return }
+        if let p = big?.player {
+            if bigResume { p.play() }
+        } else if !paused, !scrubbing, looper != nil {
+            player.play()
+        }
+    }
+
+    /// Its picture has gone (or it won't play): it stops, and everything that watched it goes, the looper with them.
+    func stop() {
+        guard !stopped else { return }
+        stopped = true
+        onFail = nil
+        loading?.cancel()
+        loading = nil
+        if let t = ticker { player.removeTimeObserver(t) }
+        ticker = nil
+        watches.forEach { $0.invalidate() }
+        watches = []
+        notes.forEach { NotificationCenter.default.removeObserver($0) }
+        notes = []
+        looper?.disableLooping()
+        looper = nil
+        player.pause()
+        player.removeAllItems()
+        // The system's player over it, if it's open, goes with it.
+        if let c = big {
+            big = nil
+            c.onLeaving = nil
+            c.onGone = nil
+            c.player?.pause()
+            c.player = nil
+            Task { @MainActor in
+                if c.presentingViewController != nil, !c.isBeingDismissed { c.dismiss(animated: false) }
+            }
+        }
+    }
+}
+
+/// The system's player for an event's clip, saying when it begins to close (what it was doing then is what the
+/// card's clip does next) and when it has gone (its close button, or a swipe down).
+final class ReplayClipController: AVPlayerViewController {
+    var onLeaving: (() -> Void)?
+    var onGone: (() -> Void)?
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        onLeaving?()
+    }
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        if isBeingDismissed || presentingViewController == nil { onGone?() }
+    }
+}
+
+/// An event's clip filling the camera's picture as a player: it plays from the start and loops (muted). A tap pauses
+/// it, with a play symbol in the middle meanwhile, and another plays on; the thin line along the bottom is where it
+/// is, and a drag across the picture moves through it (playing on when the finger lifts, if it was playing). A drag
+/// that begins mostly up or down is the card's: a swipe down still closes it.
+private struct ReplayClipView: View {
+    let asset: AVAsset
+    /// Its first frame is on screen (the picture under it can go).
+    var ready: () -> Void
+    /// It won't play.
+    var broke: () -> Void
+    /// It's up and playing (true), or gone (false).
+    var shown: (ReplayClip, Bool) -> Void
+    @State private var clip: ReplayClip?
+    /// Its first frame has been on screen.
+    @State private var up = false
+    @State private var width: CGFloat = 1
+    /// The drag under way, as it began: across (the clip's) or not (the card's).
+    @State private var drag: (start: CGPoint, across: Bool)?
+    /// A finger is dragging on the picture (false again however the drag ends, cancelled too).
+    @GestureState private var dragging = false
+
+    var body: some View {
+        ZStack {
+            if let clip {
+                ReplayClipSurface(clip: clip, ready: {
+                    guard !clip.stopped else { return }
+                    up = true
+                    ready()
+                    shown(clip, true)
+                }, gone: {
+                    // (Said after this update: it goes as the view does.)
+                    Task { @MainActor in shown(clip, false) }
+                    clip.stop()
+                })
+                // (Only a picture: the touches are the gestures below, over the whole of it.)
+                .allowsHitTesting(false)
+                if up {
+                    ReplayClipMarks(clip: clip)
+                    ReplayClipLine(clip: clip)
+                }
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { if up { clip?.toggle() } }
+        .simultaneousGesture(scrub)
+        .onChange(of: dragging) { _, now in if !now { endDrag() } }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = max(1, $0) }
+        .onAppear {
+            guard clip == nil else { return }
+            let c = ReplayClip(asset: asset)
+            c.onFail = broke
+            clip = c
+        }
+    }
+
+    /// Across the picture, through the clip: the whole width is the whole clip, from where it was. Decided as the drag
+    /// begins, as the card decides it (`CameraLiveView.cardSwipe`), on the same measure.
+    private var scrub: some Gesture {
+        DragGesture(minimumDistance: 10, coordinateSpace: .global)
+            .updating($dragging) { _, on, _ in on = true }
+            .onChanged { v in
+                guard up, let clip else { return }
+                if drag?.start != v.startLocation {
+                    let across = abs(v.translation.width) > abs(v.translation.height)
+                    drag = (start: v.startLocation, across: across)
+                    if across { clip.beginScrub() }
+                }
+                guard drag?.across == true else { return }
+                clip.scrub(by: Double(v.translation.width / width))
+            }
+            .onEnded { _ in endDrag() }
+    }
+
+    private func endDrag() {
+        if drag?.across == true { clip?.endScrub() }
+        drag = nil
+    }
+}
+
+/// The play symbol in the middle while the clip is paused (a tap on it, or anywhere on the picture, plays it on).
+private struct ReplayClipMarks: View {
+    let clip: ReplayClip
+
+    var body: some View {
+        ZStack {
+            if clip.paused && !clip.scrubbing {
+                GlassCircle(symbol: "play.fill", size: 52) { clip.toggle() }
+                    .accessibilityLabel("Play")
+                    .transition(.opacity)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .animation(.easeOut(duration: 0.15), value: clip.paused && !clip.scrubbing)
+    }
+}
+
+/// Where the clip is: a thin line along the bottom edge of the picture, between the card's rounded corners, a little
+/// thicker while a finger moves through it.
+private struct ReplayClipLine: View {
+    let clip: ReplayClip
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            Capsule().fill(.white.opacity(0.25))
+            Capsule().fill(.white).scaleEffect(x: CGFloat(clip.progress), y: 1, anchor: .leading)
+        }
+        .frame(height: clip.scrubbing ? 5 : 3)
+        .shadow(color: .black.opacity(0.35), radius: 1.5)
+        // (Clear of the card's corners, whose curve runs a little past their 28 points.)
+        .padding(.horizontal, 32)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        .animation(.easeOut(duration: 0.15), value: clip.scrubbing)
+        .allowsHitTesting(false)
+    }
+}
+
+/// The clip's picture: the player's layer, the whole picture in its frame.
+private struct ReplayClipSurface: UIViewRepresentable {
+    let clip: ReplayClip
+    /// Its first frame is on screen.
+    var ready: () -> Void
+    /// It has gone from the screen.
+    var gone: () -> Void
+
+    final class Surface: UIView {
+        override class var layerClass: AnyClass { AVPlayerLayer.self }
+        var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+        var readyWatch: NSKeyValueObservation?
+        var gone: (() -> Void)?
+    }
+
+    func makeUIView(context: Context) -> Surface {
+        let v = Surface()
+        v.playerLayer.videoGravity = .resizeAspect
+        v.playerLayer.player = clip.player
+        let ready = self.ready
+        v.readyWatch = v.playerLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { layer, _ in
+            guard layer.isReadyForDisplay else { return }
+            DispatchQueue.main.async { ready() }
+        }
+        v.gone = gone
+        return v
+    }
+
+    func updateUIView(_ v: Surface, context: Context) {}
+
+    static func dismantleUIView(_ v: Surface, coordinator: ()) {
+        v.readyWatch?.invalidate()
+        v.readyWatch = nil
+        v.playerLayer.player = nil
+        let gone = v.gone
+        v.gone = nil
+        gone?()
+    }
+}
+#endif
+
+#if os(tvOS)
+/// Apple TV: a short clip playing on a loop, muted, filling its frame: a file on this device, or Google's clip as it
+/// streams in.
 private struct LoopingClip: UIViewRepresentable {
     let asset: AVAsset
     /// Its first frame is on screen.
@@ -3778,6 +4342,7 @@ private struct LoopingClip: UIViewRepresentable {
         v.looper = nil
     }
 }
+#endif
 #endif
 
 
