@@ -141,10 +141,19 @@ enum CameraHistoryClient {
         // Its home address only on the home network (the key isn't sent to whatever has that address elsewhere).
         let hosts = CameraShareHosts.usable()
         guard !hosts.isEmpty else { return nil }
-        let jobs: [@Sendable () async -> Data?] = hosts.map { host in
-            { await ask(host, path, id: id, token: token, timeout: timeout) }
+        // Best first (the home address at home), the next only if that hasn't answered in a moment: asked all at once,
+        // every clip came down twice (home and Tailscale, a few megabytes each), and the Mac Studio sent both. A clip
+        // is given longer before the next is tried, as it takes longer to come.
+        let stagger = path == "/clip" ? 2.5 : 0.8
+        let jobs: [@Sendable () async -> Data?] = hosts.enumerated().map { i, host in
+            {
+                if i > 0 { try? await Task.sleep(nanoseconds: UInt64(Double(i) * stagger * 1_000_000_000)) }
+                if Task.isCancelled { return nil }
+                return await ask(host, path, id: id, token: token, timeout: timeout)
+            }
         }
-        return await FirstOf<Data>(jobs.count).run(jobs, deadline: Date().addingTimeInterval(timeout + 0.3))
+        let deadline = Date().addingTimeInterval(timeout + 0.3 + stagger * Double(hosts.count - 1))
+        return await FirstOf<Data>(jobs.count).run(jobs, deadline: deadline)
     }
 
     private static func ask(_ host: String, _ path: String, id: String, token: String, timeout: Double) async -> Data? {
