@@ -57,16 +57,17 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
         let repeated = !test && (CameraEventMedia.pushArrived(key) || CameraEventMedia.shownHere(key))
         // When it happened (the Mac says): for the alert's line in the family's log, and for how old it is.
         let happened = text("h").flatMap { Double($0) }.map { Date(timeIntervalSince1970: $0) }
-        // More than two minutes after its event: the Mac makes such an alert quiet (it went stale while it was made),
-        // and an update that reaches this iPhone that late is old news too. Either stays as quiet as its push.
+        // More than two minutes after its event: the Mac makes such an alert quiet (it went stale while it was made), and
+        // one that reaches this iPhone that late is old news too (it was off the network, and Apple kept the push for it):
+        // into the list quietly, never a sound or a Time Sensitive banner for something long over.
         let stale = happened.map { Date().timeIntervalSince($0) > 120 } ?? false
         // The Mac's picture is the camera's kept one, not the moment (nothing newer came): when it was taken. The widgets
         // say that time, and never put it over a newer picture (it can be ten minutes old).
         let keptAt = text("pt").flatMap { Double($0) }.map { Date(timeIntervalSince1970: $0) }
-        if repeated {
+        if repeated || stale {
             c.sound = nil
             c.interruptionLevel = .passive
-        } else if request.content.interruptionLevel == .passive, CameraEventMedia.notesPushes, !stale {
+        } else if request.content.interruptionLevel == .passive, CameraEventMedia.notesPushes {
             // That alert, as the Mac's first alerts are: Time Sensitive, through Sleep and the other Focuses.
             c.sound = .default
             c.interruptionLevel = .timeSensitive
@@ -101,16 +102,20 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
         let wait = hasPicture ? Self.quick : Self.budget
         let deadline = Date().addingTimeInterval(wait)
         DispatchQueue.global().asyncAfter(deadline: .now() + wait + 1) { [weak self] in self?.finish() }
-        // The widgets' line has the event and the push's picture at once (they reload when the alert is shown): the
-        // doorbell's Live Activity, which the Mac starts a moment after this push, shows this ring, not an older one.
+        // The widgets' line has the event at once, dated when it happened (they reload when the alert is shown), and the
+        // push's picture when it's the whole scene: a small picture cut close on who was seen isn't the camera's picture
+        // (the alert's whole one goes in when it comes). The doorbell's Live Activity, which the Mac starts a moment after
+        // this push, has the ring's own small picture meanwhile. The same alert again (its quiet update) changes neither:
+        // its event is the one already there, and its time stays the event's.
         let line = Self.widgetLine(camera: camera, name: request.content.body, ring: text("ring") != nil)
-        PhoneWidgetShare.saveCamera(id: line.camera, name: line.name, doorbell: line.doorbell, jpeg: thumbStill, event: Self.tag(title),
-                                    takenAt: keptAt)
+        PhoneWidgetShare.saveCamera(id: line.camera, name: line.name, doorbell: line.doorbell,
+                                    jpeg: macFocus == nil && !repeated ? thumbStill : nil, event: repeated ? nil : Self.tag(title),
+                                    takenAt: keptAt, eventAt: happened)
         lock.lock(); widget = line; lock.unlock()
 
         Task {
             // Noted for the camera's page on this device: its list has the event whatever becomes of this alert.
-            CameraEventMedia.noteAlert(key: key, camera: camera, title: title)
+            CameraEventMedia.noteAlert(key: key, camera: camera, title: title, at: happened ?? Date())
             // The Mac Studio's own close-up of who or what was seen, asked for at the same time as its whole picture:
             // cut there from the camera's full-size frame, and a small file, so it comes quickly even far from home
             // and nothing large is decoded here (this step has little memory).
@@ -168,9 +173,12 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
                 // than the push's small picture, which is what they showed when the whole picture didn't come.
                 let size = CameraEventMedia.pixelSize(macClose).map { " (\($0.width)x\($0.height))" } ?? ""
                 self.set([a], "The Mac’s close-up of its subject attached\(size)", source: "the Mac’s close-up", cut: true)
-                if let file = got?.file, let still = await CameraEventMedia.still(file, at: clipTime ?? 1) {
-                    self.keep(still: still, takenAt: got?.fromMac == true ? keptAt : nil)
-                } else if let still = await CameraEventMedia.still(macClose) { self.keep(still: still, takenAt: keptAt) }
+                // (The Mac's picture dated as the Mac said with it, else as its push says.)
+                if let file = got?.file, let still = await CameraEventMedia.still(file, at: clipTime) {
+                    self.keep(still: still, takenAt: got?.fromMac == true ? (got?.takenAt ?? keptAt) : nil)
+                } else if let still = await CameraEventMedia.still(macClose) {
+                    self.keep(still: still, takenAt: (got?.fromMac == true ? got?.takenAt : nil) ?? keptAt)
+                }
             } else if let got {
                 let file = got.file
                 let isClip = file.pathExtension == "mp4"
@@ -201,7 +209,7 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
                     if showsClip, let s = Self.stillAttachment(look.still ?? thumbStill) { all.append(s) }
                     self.set(all, shown == file ? "\(source) attached" : "\(source), close on its subject, attached",
                              source: got.fromMac ? "the Mac’s full picture" : isClip ? "Google’s clip" : "Google’s snapshot", cut: shown != file)
-                    if let still = look.still { self.keep(still: still, takenAt: got.fromMac ? keptAt : nil) }
+                    if let still = look.still { self.keep(still: still, takenAt: got.fromMac ? (got.takenAt ?? keptAt) : nil) }
                 } else if isClip, let still = look.still, let s = Self.stillAttachment(still) {
                     // The clip itself couldn't go in: its picture does.
                     self.set([s], "The clip’s picture attached", source: "Google’s clip, its picture")
@@ -228,15 +236,24 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
     }
 
     /// The alert's picture, unless it has already gone: what it is ([source]), and whether it's cut close on its subject.
+    /// The copy made for an attachment that isn't the alert's (the one it replaces, or one that came too late) is let go:
+    /// the system takes only the ones the alert goes with.
     private func set(_ attachments: [UNNotificationAttachment], _ note: String, source: String, cut: Bool = false) {
+        var unused: [URL] = []
         lock.lock()
-        if handler != nil, let c = content {
+        // (Not once it's being finished: what it goes out with is what its notes say.)
+        if handler != nil, !finishing, let c = content {
+            let now = Set(attachments.map(\.url))
+            unused = c.attachments.map(\.url).filter { !now.contains($0) }
             c.attachments = attachments
             what = note
             self.source = source
             self.cut = cut
+        } else {
+            unused = attachments.map(\.url)
         }
         lock.unlock()
+        for u in unused { try? FileManager.default.removeItem(at: u) }
     }
 
     /// Whether the alert has a picture yet.
@@ -262,12 +279,12 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
         return CameraEventMedia.attachment(file, identifier: "still")
     }
 
-    /// The camera's latest picture the widgets have (kept by the app and by earlier alerts), when it's at most ten
-    /// minutes old. An older one isn't the camera now: alerts at a quarter to ten at night went with the drive in
-    /// daylight.
+    /// The camera's latest picture the widgets have (kept by the app and by earlier alerts), when it's at most a minute
+    /// old: it goes with the alert as the event's picture. An older one isn't the camera now (alerts at a quarter to ten
+    /// at night went with the drive in daylight), nor the moment: the alert goes with no picture then.
     private static func latestPicture(camera: String) -> URL? {
         guard let line = PhoneWidgetShare.loadCameras().first(where: { $0.id == camera }), let name = line.file,
-              let at = line.at, Date().timeIntervalSince(at) < 600,
+              let at = line.at, Date().timeIntervalSince(at) < 60,
               let url = PhoneWidgetShare.artURL(name), FileManager.default.fileExists(atPath: url.path) else { return nil }
         return url
     }
@@ -298,27 +315,46 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
         PhoneWidgetShare.reloadWidgets(showing: line.camera)
     }
 
-    /// Out of time: shown with the picture it has (the Mac's small one at least, when the push had it).
+    /// Out of time: shown with the picture it has (the Mac's small one at least, when the push had it). If the widgets
+    /// and notes are still being written (`finish` began), the alert is handed back now and that work is left.
     override func serviceExtensionTimeWillExpire() {
-        finish()
+        lock.lock()
+        let busy = finishing
+        lock.unlock()
+        if busy { deliver() } else { finish() }
     }
 
-    /// [noting]: a camera's alert (Camera Alerts says what picture it had). The widgets are brought up to date first,
-    /// however it ends (picture, hard stop or out of time): the extension can be stopped once the alert is handed back.
-    private func finish(noting: Bool = true) {
+    /// The widgets and notes are being brought up to date, the alert not handed back yet.
+    private var finishing = false
+
+    /// The alert handed back, exactly once (whoever comes first: `finish` once its work is done, or the end of time).
+    private func deliver() {
         lock.lock()
-        let h = handler, c = content, note = what, line = widget, still = betterStill, stillAt = betterStillAt
-        let alert = entry, picture = source, close = cut
+        let h = handler, c = content
         handler = nil
         lock.unlock()
-        guard let h, let c else { return }
+        if let h, let c { h(c) }
+    }
+
+    /// [noting]: a camera's alert (Camera Alerts says what picture it had). Once, however it ends (picture, hard stop or
+    /// out of time): the widgets are brought up to date and its notes written, then the alert is handed back (iOS may
+    /// end this step the moment it has the alert, and what came after was lost). Should that work be held up in the
+    /// shared container, the end of the step's time hands the alert back without waiting for it.
+    private func finish(noting: Bool = true) {
+        lock.lock()
+        guard handler != nil, content != nil, !finishing else { lock.unlock(); return }
+        finishing = true
+        let c = content, note = what, line = widget, still = betterStill, stillAt = betterStillAt
+        let alert = entry, picture = source, close = cut
+        lock.unlock()
+        let pictured = !(c?.attachments.isEmpty ?? true)
         if let line { Self.updateWidgets(line, still: still, takenAt: stillAt) }
         if noting { CameraEventMedia.noteLastPush(note) }
         // Its line in the family's log, which the app passes on.
         if noting, let alert {
             CameraEventMedia.noteAlertLine(CameraEventMedia.alertLine(camera: alert.camera, title: alert.title, happened: alert.happened,
-                                                                      picture: c.attachments.isEmpty ? "none" : picture, cut: close))
+                                                                      picture: pictured ? picture : "none", cut: close))
         }
-        h(c)
+        deliver()
     }
 }

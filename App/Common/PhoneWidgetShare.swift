@@ -145,8 +145,9 @@ enum PhoneWidgetShare {
     @discardableResult
     /// [takenAt]: when [jpeg] was taken, when it wasn't just now (the Mac Studio's kept picture of a camera whose stream
     /// had stopped): the widget says that time, and a picture older than the one it has is never put in its place.
+    /// [eventAt]: when [event] happened, when that's known (Google's time): the widget's tag says that, not when it came.
     static func saveCamera(id: String, name: String, doorbell: Bool, jpeg: Data? = nil, event: String? = nil,
-                           takenAt: Date? = nil) -> Bool {
+                           takenAt: Date? = nil, eventAt: Date? = nil) -> Bool {
         guard let dir = container else { return false }
         let list = dir.appendingPathComponent("cameras.json")
         var saved = false
@@ -166,7 +167,7 @@ enum PhoneWidgetShare {
             }
             if let event {
                 line.event = event
-                line.eventAt = Date()
+                line.eventAt = eventAt ?? Date()
             }
             // In its place: past the doorbell and the driveway the widget shows the first cameras in the list, so a
             // save never changes which ones (an alert from a camera it doesn't show then never needs a reload).

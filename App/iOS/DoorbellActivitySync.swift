@@ -14,6 +14,8 @@ final class DoorbellActivitySync {
     private var finishing: Set<String> = []
     /// The time asked of iOS to keep running in the background meanwhile, by activity.
     private var holds: [String: UIBackgroundTaskIdentifier] = [:]
+    /// The ones ended at once for a newer ring's (they're not ended again at their minute).
+    private var replaced: Set<String> = []
     /// How long it stays after the ring.
     static let shows: TimeInterval = 60
 
@@ -50,6 +52,16 @@ final class DoorbellActivitySync {
     /// there and then, still leaving the Lock Screen at that minute.
     private func finish(_ a: Activity<DoorbellAttributes>) {
         let id = a.id
+        // A newer ring's activity: the older ones go at once (each was seen out to its own minute, one over the other).
+        var showing = Activity<DoorbellAttributes>.activities.filter { $0.activityState == .active || $0.activityState == .stale }
+        if !showing.contains(where: { $0.id == id }) { showing.append(a) }
+        let older = Self.older(showing.map { (id: $0.id, at: $0.content.state.at) })
+        for o in showing where older.contains(o.id) && !replaced.contains(o.id) {
+            replaced.insert(o.id)
+            release(o.id)
+            Task { await o.end(nil, dismissalPolicy: .immediate) }
+        }
+        guard !older.contains(id) else { return }
         guard !finishing.contains(id) else { return }
         let until = a.content.state.at.addingTimeInterval(Self.shows)
         guard until > Date() else {
@@ -68,10 +80,18 @@ final class DoorbellActivitySync {
             while Date() < until, me.holds[id] != nil, UIApplication.shared.backgroundTimeRemaining > 10 {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
-            await a.end(nil, dismissalPolicy: until > Date() ? .after(until) : .immediate)
+            if !me.replaced.contains(id) { await a.end(nil, dismissalPolicy: until > Date() ? .after(until) : .immediate) }
             me.finishing.remove(id)
+            me.replaced.remove(id)
             me.release(id)
         }
+    }
+
+    /// Of the activities showing ([all], each with when it rang), the ones a newer ring's replaces: all but the newest
+    /// (of two for the same moment, one stays).
+    static func older(_ all: [(id: String, at: Date)]) -> Set<String> {
+        guard let newest = all.max(by: { $0.at < $1.at || ($0.at == $1.at && $0.id < $1.id) }) else { return [] }
+        return Set(all.map(\.id).filter { $0 != newest.id })
     }
 
     /// The background time asked for [id] is given back.

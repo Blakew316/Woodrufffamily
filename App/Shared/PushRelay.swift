@@ -274,13 +274,13 @@ final class PushRelay {
 
     /// Sends one alert to every iPhone (only on the Mac that's the sender; elsewhere nothing happens). Returns the
     /// sending, done once it has gone to every iPhone or given up (retries and all: up to half a minute), nil when
-    /// nothing is sent.
+    /// nothing is sent: false when it reached none of them though it could have (`send`).
     /// [sound] false: a quiet update of an alert already shown (a camera's clip that came after it).
     /// [passive]: an update of an alert already shown (a camera's better picture): it replaces it in the list without
     /// lighting the screen or showing a second banner.
     @discardableResult
     func relay(id: String, title: String, body: String, category: String? = nil, userInfo: [String: String] = [:], sound: Bool = true,
-               passive: Bool = false) -> Task<Void, Never>? {
+               passive: Bool = false) -> Task<Bool, Never>? {
         guard isSender, !tokens.isEmpty else { return nil }
         // Numbered now, in the order they're asked for (`superseded`).
         sends += 1
@@ -335,7 +335,10 @@ final class PushRelay {
     /// A push's payload as Apple gets it.
     static func payload(id: String, title: String, body: String, category: String?, userInfo: [String: String], sound: Bool,
                         passive: Bool = false) -> [String: Any] {
-        var aps: [String: Any] = ["alert": ["title": title, "body": body], "thread-id": userInfo["tv"] ?? id.components(separatedBy: "-").first ?? "woodruff"]
+        // A camera's alerts in one group of their own, as the iPhone's own copies of them are ("nest-" and the camera).
+        let camera = userInfo["camera"].flatMap { $0.isEmpty ? nil : "nest-" + $0 }
+        var aps: [String: Any] = ["alert": ["title": title, "body": body],
+                                  "thread-id": userInfo["tv"] ?? camera ?? id.components(separatedBy: "-").first ?? "woodruff"]
         if sound { aps["sound"] = "default" }
         if passive {
             aps["interruption-level"] = "passive"
@@ -383,26 +386,30 @@ final class PushRelay {
     }
 
     /// [n]: this send's number (`relay`): its posts stop once a newer send of the same alert has begun.
+    /// False when it reached no iPhone though it could have: every post failed in a way that may not happen again (no
+    /// way to Apple, Apple busy). True when one got there, there was nothing to send to, or Apple turned each down for
+    /// good (sent again, it would be turned down again); and when the push key can't be read or the alert can't be made.
+    @discardableResult
     private func send(id: String, title: String, body: String, category: String?, userInfo: [String: String], sound: Bool = true,
-                      passive: Bool = false, n: Int? = nil) async {
-        guard let auth = token() else { lastError = "The push key couldn’t be read. Add it again."; return }
+                      passive: Bool = false, n: Int? = nil) async -> Bool {
+        guard let auth = token() else { lastError = "The push key couldn’t be read. Add it again."; return true }
         var payload = Self.payload(id: id, title: title, body: body, category: category, userInfo: userInfo, sound: sound, passive: passive)
-        guard var data = Self.encoded(payload) else { return }
+        guard var data = Self.encoded(payload) else { return true }
         // Apple takes at most 4 KB. The picture matters most: the clip's long link goes first (the iPhone can only use
         // it with its own camera sign-in), then the event id, the picture's framing, and only then the picture.
         for drop in ["clip", "event", "f", "thumb"] where data.count > Self.pushLimit {
             guard payload[drop] != nil else { continue }
             payload[drop] = nil
-            guard let smaller = Self.encoded(payload) else { return }
+            guard let smaller = Self.encoded(payload) else { return true }
             data = smaller
             PushRelay.log.notice("push too big: left out \(drop, privacy: .public), now \(data.count, privacy: .public) bytes")
         }
-        var gone: [String] = []
+        var gone: [(device: String, token: String)] = []
         var anySent = false
         var failure: String?
         let kind = userInfo["camera"] != nil ? "camera" : "alert"
         Self.log.notice("push \(id, privacy: .public) (\(kind, privacy: .public)): \(data.count) bytes, picture \(payload["thumb"] != nil ? "in it" : "none", privacy: .public), sound \(sound ? "yes" : "no", privacy: .public)")
-        var fixed: [String: String] = [:]
+        var fixed: [String: (env: String, token: String)] = [:]
         // A push address is hex (it arrives through the synced settings: nothing else goes into the path).
         let targets = tokens.filter { !$0.value.token.isEmpty && $0.value.token.allSatisfy(\.isHexDigit) }
         let message = data
@@ -411,29 +418,37 @@ final class PushRelay {
             for (device, t) in targets {
                 g.addTask {
                     var env = t.env == "production" ? "production" : "development"
+                    var key = auth
                     // (Each post is made only while no newer send of this alert has begun: `superseded`.)
-                    var (code, reason) = await self.post(message, token: t, env: env, id: id, auth: auth, n: n)
+                    var (code, reason) = await self.post(message, token: t, env: env, id: id, auth: key, n: n)
+                    // The signed key ran out, or Apple didn't take it: signed afresh (once, however many iPhones it
+                    // turned down) and sent again.
+                    if code == 403, reason == "ExpiredProviderToken" || reason == "InvalidProviderToken",
+                       let fresh = await self.renewedToken(after: key) {
+                        key = fresh
+                        (code, reason) = await self.post(message, token: t, env: env, id: id, auth: key, n: n)
+                    }
                     // It didn't get to Apple, or Apple was busy: once more a second later (the same alert: a second
                     // copy replaces the first).
                     if code == 0 || code == 429 || code >= 500 {
                         try? await Task.sleep(nanoseconds: 1_000_000_000)
-                        (code, reason) = await self.post(message, token: t, env: env, id: id, auth: auth, n: n)
+                        (code, reason) = await self.post(message, token: t, env: env, id: id, auth: key, n: n)
                     }
                     // Still not to Apple at all (this Mac's internet out for a moment): twice more, 5 and then 20
                     // seconds on, rather than the iPhones never getting it.
                     for wait: UInt64 in [5, 20] where code == 0 {
                         try? await Task.sleep(nanoseconds: wait * 1_000_000_000)
-                        (code, reason) = await self.post(message, token: t, env: env, id: id, auth: auth, n: n)
+                        (code, reason) = await self.post(message, token: t, env: env, id: id, auth: key, n: n)
                     }
                     var moved = false
                     // An address for the other service (an iPhone that signed up with the wrong one): try that one, and keep it.
                     if reason == "BadDeviceToken" {
                         let other = env == "production" ? "development" : "production"
-                        let (c2, r2) = await self.post(message, token: t, env: other, id: id, auth: auth, n: n)
+                        let (c2, r2) = await self.post(message, token: t, env: other, id: id, auth: key, n: n)
                         if c2 == Self.dropped { code = c2; reason = r2 }
                         else if c2 == 200 || r2 != "BadDeviceToken" { code = c2; reason = r2; env = other; moved = true }
                     }
-                    return Sent(device: device, name: t.name, env: env, code: code, reason: reason, moved: moved)
+                    return Sent(device: device, name: t.name, token: t.token, env: env, code: code, reason: reason, moved: moved)
                 }
             }
             var all: [Sent] = []
@@ -441,24 +456,25 @@ final class PushRelay {
             return all
         }
         for r in sent {
-            if r.moved { fixed[r.device] = r.env }
-            Self.log.notice("push \(id, privacy: .public) to \(r.name, privacy: .public) (\(r.env, privacy: .public)): \(r.code) \(r.reason, privacy: .public)")
+            if r.moved { fixed[r.device] = (env: r.env, token: r.token) }
+            Self.log.notice("push \(id, privacy: .public) to \(Self.named(r.name, r.device), privacy: .public) (\(r.env, privacy: .public)): \(r.code) \(r.reason, privacy: .public)")
             if r.code == 200 { anySent = true; continue }
             // Left to the newer send of it, which has its own retries: nothing failed.
             if r.code == Self.dropped { continue }
-            if r.code == 410 || r.reason == "BadDeviceToken" || r.reason == "Unregistered" { gone.append(r.device) }
+            if r.code == 410 || r.reason == "BadDeviceToken" || r.reason == "Unregistered" { gone.append((device: r.device, token: r.token)) }
             if r.code == 403 { jwt = nil }
             failure = "\(r.name): \(r.code == 0 ? r.reason : Self.explain(r.reason))"
         }
+        // (Only the address that was used: one the iPhone has handed over since, in the same place, stays.)
         if !fixed.isEmpty {
             var all = Saved.load(Self.tokensKey, as: [String: Token].self) ?? [:]
-            for (d, e) in fixed { all[d]?.env = e }
+            for (d, e) in fixed where all[d]?.token == e.token { all[d]?.env = e.env }
             tokens = all
             Saved.save(Self.tokensKey, all)
         }
         if !gone.isEmpty {
             var all = Saved.load(Self.tokensKey, as: [String: Token].self) ?? [:]
-            for g in gone { all[g] = nil }
+            for g in gone where all[g.device]?.token == g.token { all[g.device] = nil }
             tokens = all
             Saved.save(Self.tokensKey, all)
         }
@@ -467,16 +483,42 @@ final class PushRelay {
         // A camera alert: the camera widgets of the iPhones that show that camera are reloaded by a push once it has
         // been kept for them.
         if anySent, let camera = userInfo["camera"] { widgetsChanged(camera: camera) }
-        // The doorbell rang: its Live Activity on each iPhone that can show one.
+        // The doorbell rang: its Live Activity on each iPhone that can show one, dated when it rang. (With the key as it
+        // is now: the alert's posts may have signed it afresh.)
         if userInfo["ring"] == "1", let camera = userInfo["camera"] {
-            await startDoorbell(camera: camera, name: body, thumb: userInfo["thumb"], auth: auth)
+            let rang = userInfo["h"].flatMap { Double($0) }.map { Date(timeIntervalSince1970: $0) }
+            await startDoorbell(camera: camera, name: body, key: userInfo["key"], rang: rang, thumb: userInfo["thumb"], auth: token() ?? auth)
         }
+        return Self.reached(sent.map { (code: $0.code, reason: $0.reason) })
+    }
+
+    /// Whether a send whose posts came to [results] got as far as it can: one reached an iPhone, there was none to send
+    /// to, each was left to a newer send of the alert, or Apple turned each down for good. False only when none got
+    /// there and one may yet (it never reached Apple, or Apple was busy): its alert is sent again then.
+    nonisolated static func reached(_ results: [(code: Int, reason: String)]) -> Bool {
+        if results.isEmpty || results.contains(where: { $0.code == 200 }) { return true }
+        return !results.contains { $0.code == 0 || $0.code == 429 || $0.code >= 500 }
+    }
+
+    /// An iPhone as the log names it: its name and the start of its id (the family's iPhones are all called "iPhone").
+    nonisolated private static func named(_ name: String, _ device: String) -> String {
+        "\(name) \(device.prefix(6))"
+    }
+
+    /// The push key signed afresh after Apple turned down [failed] (run out, or not taken): once, however many posts it
+    /// turned down at the same time (each asking for a new one would be too many renewals for Apple).
+    private func renewedToken(after failed: String) -> String? {
+        if let j = jwt, j.0 != failed { return j.0 }
+        jwt = nil
+        return token()
     }
 
     /// What one iPhone's push came to.
     private struct Sent: Sendable {
         var device: String
         var name: String
+        /// The address it went to.
+        var token: String
         var env: String
         var code: Int
         var reason: String
@@ -488,15 +530,19 @@ final class PushRelay {
     /// [thumb]: the ring's small picture (the alert push's): the activity shows the moment it arrives, before the
     /// alert's own picture step on the iPhone is done, and with only the door's last kept picture it showed an earlier
     /// moment, or none.
-    private func startDoorbell(camera: String, name: String, thumb: String?, auth: String) async {
+    /// [rang]: when it rang (Google's time, the alert's "h"; else now): the activity says that time and is seen out a
+    /// minute after it. [key]: the ring's alert (its short id): a tap on the activity replays the ring.
+    private func startDoorbell(camera: String, name: String, key: String?, rang: Date?, thumb: String?, auth: String) async {
         let now = Date()
         // Dates in ActivityKit's state are seconds since 2001 (Codable's default).
-        let at = now.timeIntervalSinceReferenceDate
+        let at = (rang ?? now).timeIntervalSinceReferenceDate
+        var attributes = ["camera": camera, "name": name]
+        if let key, !key.isEmpty { attributes["key"] = key }
         var aps: [String: Any] = [
             "timestamp": Int(now.timeIntervalSince1970),
             "event": "start",
             "attributes-type": "DoorbellAttributes",
-            "attributes": ["camera": camera, "name": name],
+            "attributes": attributes,
             "content-state": ["at": at],
             "stale-date": Int(now.timeIntervalSince1970) + 120,
             // Shown as the activity itself (not a second banner), quietly: the alert already rang.
@@ -508,12 +554,20 @@ final class PushRelay {
             aps["content-state"] = ["at": at, "thumb": thumb]
             if let bigger = Self.encoded(["aps": aps]), bigger.count <= Self.pushLimit - 32 { data = bigger }
         }
-        for (_, t) in tokens {
+        var gone: [(device: String, start: String)] = []
+        for (device, t) in tokens {
             guard let start = t.start, !start.isEmpty, start.allSatisfy(\.isHexDigit) else { continue }
             let (code, reason) = await post(data, token: t, env: t.env == "production" ? "production" : "development",
                                             id: "doorbell", auth: auth, liveActivity: start)
-            Self.log.notice("doorbell activity to \(t.name, privacy: .public): \(code) \(reason, privacy: .public)")
+            Self.log.notice("doorbell activity to \(Self.named(t.name, device), privacy: .public): \(code) \(reason, privacy: .public)")
+            // An address Apple no longer takes is let go (the iPhone hands over its new one when Woodruff next opens there).
+            if code == 410 || reason == "BadDeviceToken" || reason == "Unregistered" { gone.append((device: device, start: start)) }
         }
+        guard !gone.isEmpty else { return }
+        var all = Saved.load(Self.tokensKey, as: [String: Token].self) ?? [:]
+        for g in gone where all[g.device]?.start == g.start { all[g.device]?.start = nil }
+        tokens = all
+        Saved.save(Self.tokensKey, all)
     }
 
     // MARK: Mac: the iPhones' camera widgets
@@ -557,7 +611,7 @@ final class PushRelay {
         guard let auth = token() else { return }
         // Nothing to show: it only says the widgets' content changed.
         let message = Data(#"{"aps":{"content-changed":true}}"#.utf8)
-        var gone: [String] = []
+        var gone: [(device: String, widgets: String)] = []
         for (device, t) in tokens {
             guard let widgets = t.widgets, !widgets.isEmpty, widgets.allSatisfy(\.isHexDigit), t.widgetsShow(cameras) else { continue }
             var env = t.env == "production" ? "production" : "development"
@@ -568,12 +622,12 @@ final class PushRelay {
                 let (c2, r2) = await post(message, token: t, env: other, id: "widgets", auth: auth, widgets: widgets)
                 if c2 == 200 || r2 != "BadDeviceToken" { code = c2; reason = r2; env = other }
             }
-            Self.log.notice("widgets push to \(t.name, privacy: .public) (\(env, privacy: .public)): \(code) \(reason, privacy: .public)")
-            if code == 410 || reason == "BadDeviceToken" || reason == "Unregistered" { gone.append(device) }
+            Self.log.notice("widgets push to \(Self.named(t.name, device), privacy: .public) (\(env, privacy: .public)): \(code) \(reason, privacy: .public)")
+            if code == 410 || reason == "BadDeviceToken" || reason == "Unregistered" { gone.append((device: device, widgets: widgets)) }
         }
         guard !gone.isEmpty else { return }
         var all = Saved.load(Self.tokensKey, as: [String: Token].self) ?? [:]
-        for g in gone { all[g]?.widgets = nil }
+        for g in gone where all[g.device]?.widgets == g.widgets { all[g.device]?.widgets = nil }
         tokens = all
         Saved.save(Self.tokensKey, all)
     }
@@ -606,8 +660,10 @@ final class PushRelay {
         // Same ID as the alert itself: a repeat (from a second Mac, or the iPhone's own) replaces it.
         if liveActivity == nil, widgets == nil { r.setValue(String(id.prefix(64)), forHTTPHeaderField: "apns-collapse-id") }
         // The widgets' push isn't kept for an iPhone that's switched off or out of reach: Apple keeps only one push per
-        // app for it, which has to stay the alert (the alert's add-on reloads the widgets when it does arrive).
-        r.setValue(widgets != nil ? "0" : String(Int(Date().timeIntervalSince1970) + 3600), forHTTPHeaderField: "apns-expiration")
+        // app for it, which has to stay the alert (the alert's add-on reloads the widgets when it does arrive). The
+        // doorbell's Live Activity is kept two minutes: one that came later would show a ring long over as if it were now.
+        let now = Int(Date().timeIntervalSince1970)
+        r.setValue(widgets != nil ? "0" : liveActivity != nil ? String(now + 120) : String(now + 3600), forHTTPHeaderField: "apns-expiration")
         do {
             let (d, resp) = try await URLSession.shared.data(for: r)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0

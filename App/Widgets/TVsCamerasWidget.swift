@@ -240,7 +240,7 @@ struct DoorbellLiveActivity: Widget {
                 .background(WidgetBackdrop())   // the app icon's colours
                 .activityBackgroundTint(WidgetPalette.navyBottom)
                 .activitySystemActionForegroundColor(.white)
-                .widgetURL(Self.link(context.attributes))
+                .widgetURL(Self.link(context.attributes, rang: context.state.at))
         } dynamicIsland: { context in
             let a = context.attributes
             return DynamicIsland {
@@ -256,7 +256,7 @@ struct DoorbellLiveActivity: Widget {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    Link(destination: Self.link(a)) {
+                    Link(destination: Self.link(a, rang: context.state.at)) {
                         Text("Open").font(.subheadline.weight(.semibold)).padding(.horizontal, 10).padding(.vertical, 6)
                             .background(.white.opacity(0.18), in: Capsule())
                     }
@@ -268,13 +268,19 @@ struct DoorbellLiveActivity: Widget {
             } minimal: {
                 Image(systemName: "video.doorbell.fill").foregroundStyle(.orange)
             }
-            .widgetURL(Self.link(a))
+            .widgetURL(Self.link(a, rang: context.state.at))
             .keylineTint(.orange)
         }
     }
 
-    static func link(_ a: DoorbellAttributes) -> URL {
-        URL(string: "woodruff://camera?id=\(a.camera.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "")")!
+    /// The doorbell's camera, with the ring replayed above it ([key], when its push named it, and when it [rang]), as
+    /// a tap on its alert does.
+    static func link(_ a: DoorbellAttributes, rang: Date) -> URL {
+        var url = "woodruff://camera?id=\(a.camera.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "")"
+        if let key = a.key, !key.isEmpty, key.allSatisfy(\.isHexDigit) {
+            url += "&key=\(key)&at=\(Int(rang.timeIntervalSince1970))"
+        }
+        return URL(string: url)!
     }
 }
 

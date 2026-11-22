@@ -14,4 +14,7 @@ struct DoorbellAttributes: ActivityAttributes {
     }
     var camera: String
     var name: String
+    /// The ring's alert (its event's short id), so a tap on the activity replays the ring. Optional: a push that starts
+    /// one without it (a Mac from before) still starts it.
+    var key: String? = nil
 }

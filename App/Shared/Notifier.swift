@@ -63,9 +63,9 @@ enum Notifier {
 
     /// Shows an alert here and, on the Mac that sends for the family, pushes the same alert (same ID) to every
     /// iPhone, so it arrives even when Woodruff is closed there. Returns that push, done once it has gone (its retries
-    /// included), nil when none goes.
+    /// included): false when it reached no iPhone though it could have (`PushRelay.send`); nil when none goes.
     @discardableResult
-    static func deliver(_ c: UNMutableNotificationContent, id: String, relay: Bool = true) -> Task<Void, Never>? {
+    static func deliver(_ c: UNMutableNotificationContent, id: String, relay: Bool = true) -> Task<Bool, Never>? {
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: c, trigger: nil))
         #if os(macOS)
         if relay {
@@ -93,13 +93,15 @@ final class NotificationHandler: NSObject, UNUserNotificationCenterDelegate, @un
         let camera = (notification.request.content.userInfo["camera"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         // An update of an alert already shown (its better picture): into the list only, not a second banner.
         let update = notification.request.content.interruptionLevel == .passive
+        // A first alert, as it happens: not an update, nor one that came late or was caught up on (those have no sound).
+        let fresh = !update && notification.request.content.sound != nil
         DispatchQueue.main.async {
             if let key { MainActor.assumeIsolated { _ = Self.presentedKeys.insert(key) } }
             completionHandler(update ? [.list] : [.banner, .list, .sound])
             #if os(iOS)
             // A camera alert while Woodruff is open: its camera starts connecting now, so a tap on the banner opens it
-            // already live (let go again in a minute if it isn't tapped).
-            if let camera { MainActor.assumeIsolated { CameraStreams.shared.warm(camera) } }
+            // already live (let go again in a minute if it isn't tapped). Only for a first alert, as it happens.
+            if let camera, fresh { MainActor.assumeIsolated { CameraStreams.shared.warm(camera) } }
             #endif
         }
     }
@@ -113,15 +115,63 @@ final class NotificationHandler: NSObject, UNUserNotificationCenterDelegate, @un
     }
 
     /// The picture or clip the alert itself carried (what the notification extension attached), copied out of the
-    /// notification's store so the camera view can show the very same moment.
-    private static func attachedMedia(_ content: UNNotificationContent) -> URL? {
+    /// notification's store so the camera view can show the very same moment. (The copy made for the last one is let
+    /// go: they were left in the temporary folder, one for every alert opened.)
+    @MainActor private static func attachedMedia(_ content: UNNotificationContent) -> URL? {
         // The clip when it carried one (its still is for Apple Watch).
         guard let a = content.attachments.first(where: { $0.url.pathExtension == "mp4" }) ?? content.attachments.first else { return nil }
         let url = a.url
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         let copy = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + "." + url.pathExtension)
-        return (try? FileManager.default.copyItem(at: url, to: copy)) != nil ? copy : nil
+        guard (try? FileManager.default.copyItem(at: url, to: copy)) != nil else { return nil }
+        if let old = lastCopy { try? FileManager.default.removeItem(at: old) }
+        lastCopy = copy
+        return copy
+    }
+
+    /// The copy `attachedMedia` made last.
+    @MainActor private static var lastCopy: URL?
+
+    /// What a camera's replay shows the moment it opens, kept on this device for the event [key]: its clip in the
+    /// camera's history (the Mac's, or Google's), else the clip or snapshot the notification step kept (ten minutes),
+    /// else the event's whole picture in the history, else the alert's own attachment ([content]).
+    @MainActor static func replayMedia(key: String, content: UNNotificationContent?) -> URL? {
+        let kept = CameraEventMedia.cached(key)
+        #if os(iOS)
+        // (What the notification step keeps lasts ten minutes; the history keeps the Mac's clip and whole picture longer.)
+        if let clip = CameraHistoryStore.has(key, "mp4") { return clip }
+        if kept == nil, let whole = CameraHistoryStore.has(key, "jpg") { return whole }
+        #endif
+        if kept?.pathExtension == "mp4" { return kept }
+        return content.flatMap { attachedMedia($0) } ?? kept
+    }
+
+    /// The doorbell's Live Activity was tapped (its link names the ring, [key]): that camera opens with the ring replayed
+    /// above it, as when its alert is tapped. The alert itself, while it's still in Notification Center, gives the rest
+    /// (Google's clip, the Mac's small picture).
+    @MainActor static func replayRing(camera: String, key: String, at: Date?) {
+        UserDefaults.standard.set("home", forKey: "section")
+        CameraStreams.shared.replay = CameraReplay(camera: camera, key: key, event: nil, clip: nil, title: "Someone’s at the door",
+                                                   at: at ?? Date(), media: replayMedia(key: key, content: nil), thumb: nil)
+        CameraStreams.shared.requested = camera
+        CameraStreams.shared.openFromAlert(camera)
+        Task { @MainActor in
+            let delivered = await UNUserNotificationCenter.current().deliveredNotifications()
+            guard let n = delivered.first(where: { ($0.request.content.userInfo["key"] as? String) == key }),
+                  CameraStreams.shared.replay?.key == key else { return }
+            CameraStreams.shared.replay = Self.replay(n.request.content, camera: camera, key: key, delivered: n.date)
+        }
+    }
+
+    /// The replay of the camera alert [content] (its event [key], on [camera]): dated when the event happened (the push's
+    /// "h"), else when it was [delivered] (which, after its quiet update, is the update's time).
+    @MainActor private static func replay(_ content: UNNotificationContent, camera: String, key: String, delivered: Date) -> CameraReplay {
+        let info = content.userInfo
+        func text(_ k: String) -> String? { (info[k] as? String).flatMap { $0.isEmpty ? nil : $0 } }
+        let happened = text("h").flatMap { Double($0) }.map { Date(timeIntervalSince1970: $0) }
+        return CameraReplay(camera: camera, key: key, event: text("event"), clip: text("clip"), title: content.title,
+                            at: happened ?? delivered, media: replayMedia(key: key, content: content), thumb: text("thumb"))
     }
 
     @MainActor private func handle(_ response: UNNotificationResponse) {
@@ -133,19 +183,11 @@ final class NotificationHandler: NSObject, UNUserNotificationCenterDelegate, @un
             // A camera or doorbell alert: straight to that camera's live view.
             if let cameraID, action == UNNotificationDefaultActionIdentifier {
                 UserDefaults.standard.set("home", forKey: "section")
-                // What it saw, replayed above the live view.
-                let info = response.notification.request.content.userInfo
-                func text(_ k: String) -> String? { (info[k] as? String).flatMap { $0.isEmpty ? nil : $0 } }
-                let key = text("key") ?? response.notification.request.identifier
-                // The clip or snapshot the notification extension (or this device) already fetched and kept for this
-                // event, else a copy of the alert's own attachment: shown the moment the camera opens, never fetched again.
-                let kept = CameraEventMedia.cached(key)
-                CameraStreams.shared.replay = CameraReplay(camera: cameraID, key: key,
-                                                           event: text("event"), clip: text("clip"),
-                                                           title: response.notification.request.content.title,
-                                                           at: response.notification.date,
-                                                           media: kept?.pathExtension == "mp4" ? kept : (Self.attachedMedia(response.notification.request.content) ?? kept),
-                                                           thumb: text("thumb"))
+                // What it saw, replayed above the live view: the clip or picture already on this device for this event
+                // (`replayMedia`), shown the moment the camera opens, never fetched again.
+                let content = response.notification.request.content
+                let key = (content.userInfo["key"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? response.notification.request.identifier
+                CameraStreams.shared.replay = Self.replay(content, camera: cameraID, key: key, delivered: response.notification.date)
                 CameraStreams.shared.requested = cameraID
                 // Its live picture starts connecting now, before the camera's view is up and ahead of anything else
                 // the app is starting.

@@ -257,11 +257,25 @@ struct WoodruffApp: App {
                         UserDefaults.standard.set("home", forKey: "section")
                         return
                     }
-                    // woodruff://camera?id=… (the TVs & Cameras widget): that camera, live.
+                    // woodruff://camera?id=… (the TVs & Cameras widget): that camera, live, its stream started first as for a
+                    // tapped alert (the tiles behind it waited). With &key=… (the doorbell's Live Activity): that ring
+                    // replayed above it, as its alert does when tapped.
                     if url.scheme == "woodruff" && url.host == "camera" {
-                        let id = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "id" }?.value
+                        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+                        let id = items?.first { $0.name == "id" }?.value
+                        let key = items?.first { $0.name == "key" }?.value
+                        let rang = items?.first { $0.name == "at" }?.value.flatMap { Double($0) }.map { Date(timeIntervalSince1970: $0) }
                         UserDefaults.standard.set("home", forKey: "section")
-                        if let id, !id.isEmpty { CameraStreams.shared.requested = id }
+                        if let id, !id.isEmpty {
+                            if let key, !key.isEmpty, key.allSatisfy(\.isHexDigit) {
+                                NotificationHandler.replayRing(camera: id, key: key, at: rang)
+                            } else {
+                                // Live: an alert's replay left for this camera isn't shown over it.
+                                if CameraStreams.shared.replay?.camera == id { CameraStreams.shared.replay = nil }
+                                CameraStreams.shared.requested = id
+                                CameraStreams.shared.openFromAlert(id)
+                            }
+                        }
                         return
                     }
                     if url.scheme == "woodruff" && url.host == "remote" {
@@ -370,6 +384,8 @@ struct WoodruffApp: App {
         // Closed a while: iOS wakes the app now and then to check for doorbell and camera alerts.
         .backgroundTask(.appRefresh(AlertsRefresh.id)) {
             await NestAlerts.shared.pullOnce(timeout: 15)
+            // The alerts it started go out before iOS suspends the app (each gets its picture first): twenty seconds at most.
+            await NestAlerts.shared.alertsOut(within: 20)
             await AlertsRefresh.schedule()
             #if os(iOS)
             // And each camera's last events, with their pictures and clips, while the Mac Studio can be reached.

@@ -20,6 +20,11 @@ enum CameraEventMedia {
 
     private static var store: UserDefaults? { UserDefaults(suiteName: group) }
 
+    /// One change at a time to the lists kept in the app group (read, changed, written back): two alerts' notification
+    /// steps can run at once in one process, and one's change was lost to the other's (its key gone, its quiet update
+    /// then sounded again).
+    private static let lists = NSLock()
+
     static var folder: URL? {
         #if os(macOS)
         // The Mac app isn't in this app group (its own is the team's), so its own temporary folder. Asked for this
@@ -56,6 +61,7 @@ enum CameraEventMedia {
     /// picture when this iPhone couldn't get one, replaced the push's alert or came as a second one.
     static func notePushKey(_ key: String) {
         guard let s = store, !key.isEmpty else { return }
+        lists.lock(); defer { lists.unlock() }
         let now = Date().timeIntervalSince1970
         var keys = (s.dictionary(forKey: "push.keys") as? [String: Double] ?? [:]).filter { now - $0.value < 3600 }
         keys[key] = now
@@ -76,6 +82,7 @@ enum CameraEventMedia {
     /// it comes after all, takes its place quietly.
     static func noteShownHere(_ key: String) {
         guard let s = store, !key.isEmpty else { return }
+        lists.lock(); defer { lists.unlock() }
         let now = Date().timeIntervalSince1970
         var keys = (s.dictionary(forKey: "shown.keys") as? [String: Double] ?? [:]).filter { now - $0.value < 3600 }
         keys[key] = now
@@ -109,14 +116,19 @@ enum CameraEventMedia {
     /// app passes them on the next time it runs (`Diagnostics.takeExtensionAlerts`).
     static func noteAlertLine(_ line: String) {
         guard let s = store else { return }
+        lists.lock(); defer { lists.unlock() }
         let lines = (s.stringArray(forKey: "alert.lines") ?? []) + ["\(Date().timeIntervalSince1970)|\(line)"]
         s.set(Array(lines.suffix(20)), forKey: "alert.lines")
     }
 
     /// The lines the extension noted since they were last taken, each with when, taken out of the store.
     static func takeAlertLines() -> [(at: Date, line: String)] {
-        guard let s = store, let lines = s.stringArray(forKey: "alert.lines"), !lines.isEmpty else { return [] }
-        s.removeObject(forKey: "alert.lines")
+        guard let s = store else { return [] }
+        lists.lock()
+        let lines = s.stringArray(forKey: "alert.lines") ?? []
+        if !lines.isEmpty { s.removeObject(forKey: "alert.lines") }
+        lists.unlock()
+        guard !lines.isEmpty else { return [] }
         return lines.compactMap { entry -> (at: Date, line: String)? in
             guard let bar = entry.firstIndex(of: "|"), let t = Double(entry[..<bar]) else { return nil }
             return (at: Date(timeIntervalSince1970: t), line: String(entry[entry.index(after: bar)...]))
@@ -193,8 +205,8 @@ enum CameraEventMedia {
     /// own from the whole picture.
     static func fromMac(key: String, deadline: Date, close: Bool = false) async -> (file: URL, takenAt: Date?)? {
         guard let s = store, let token = s.string(forKey: "cam.shareToken"), !token.isEmpty, let f = folder else { return nil }
-        let hosts = (s.string(forKey: "cam.shareHosts") ?? "").split(separator: ",").map(String.init).filter { !$0.isEmpty }
-        guard !hosts.isEmpty, key.allSatisfy(\.isHexDigit) else { return nil }
+        let all = (s.string(forKey: "cam.shareHosts") ?? "").split(separator: ",").map(String.init).filter { !$0.isEmpty }
+        guard !all.isEmpty, key.allSatisfy(\.isHexDigit) else { return nil }
         // Asked again soon, and often: an iPhone woken by the alert has no network for its first second or more, and
         // a request made then fails at once. (The close-up was asked for once, so on a sleeping iPhone it never came;
         // the whole picture was asked for again only after longer and longer waits, and ran out of time.)
@@ -202,6 +214,15 @@ enum CameraEventMedia {
         while !Task.isCancelled {
             let left = deadline.timeIntervalSinceNow
             guard left > 0.3 else { return nil }
+            // The Mac Studio's home address only while this iPhone is on that network (on another Wi‑Fi it's another
+            // machine, and the share key would go to it); its Tailscale address always. Looked at again each time: the
+            // Wi‑Fi can come up while this waits.
+            let hosts = usableHosts(all, mine: wifiAddress())
+            if hosts.isEmpty {
+                try? await Task.sleep(nanoseconds: UInt64(min(pause, max(0, deadline.timeIntervalSinceNow - 0.3)) * 1_000_000_000))
+                pause = min(pause + 0.15, 1)
+                continue
+            }
             // (A request that hangs is given up after a second and a half and made again; one that's coming in has
             // until the deadline.)
             let answered = Answered()
@@ -219,6 +240,41 @@ enum CameraEventMedia {
             if close, answered.isSet { return nil }
             try? await Task.sleep(nanoseconds: UInt64(min(pause, max(0, deadline.timeIntervalSinceNow - 0.3)) * 1_000_000_000))
             pause = min(pause + 0.15, 1)
+        }
+        return nil
+    }
+
+    /// Of the Mac Studio's addresses [hosts], the ones to ask from this device, whose own Wi‑Fi address is [mine]: a
+    /// private one (10/8, 172.16/12, 192.168/16: a different machine on every other network) only when [mine] is on its
+    /// network (the same first three parts; a Deco's 192.168.68 to 71 are one network), any other always.
+    static func usableHosts(_ hosts: [String], mine: String?) -> [String] {
+        func parts(_ ip: String) -> [Int]? {
+            let p = ip.split(separator: ".").compactMap { Int($0) }
+            return p.count == 4 ? p : nil
+        }
+        func isPrivate(_ p: [Int]) -> Bool { p[0] == 10 || (p[0] == 192 && p[1] == 168) || (p[0] == 172 && (16...31).contains(p[1])) }
+        func network(_ p: [Int]) -> String {
+            if p[0] == 192, p[1] == 168, (68...71).contains(p[2]) { return "192.168.68" }
+            return "\(p[0]).\(p[1]).\(p[2])"
+        }
+        let here = mine.flatMap(parts).map(network)
+        return hosts.filter { h in
+            guard let p = parts(h), isPrivate(p) else { return true }
+            return here == network(p)
+        }
+    }
+
+    /// This device's own IPv4 address on its Wi‑Fi (en0), nil when it has none (off Wi‑Fi, or not up yet).
+    static func wifiAddress() -> String? {
+        var list: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&list) == 0, let first = list else { return nil }
+        defer { freeifaddrs(list) }
+        for p in sequence(first: first, next: { $0.pointee.ifa_next }) {
+            let i = p.pointee
+            guard let addr = i.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET), String(cString: i.ifa_name) == "en0" else { continue }
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            guard getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 else { continue }
+            return String(cString: host)
         }
         return nil
     }
@@ -258,7 +314,8 @@ enum CameraEventMedia {
         let fromGoogle: @Sendable () async -> (file: URL, fromMac: Bool, takenAt: Date?)? = {
             let f: URL?
             if let google { f = await google.value }
-            else { f = await fetch(camera: camera, eventID: eventID, clipURL: clipURL, key: key, until: deadline) }
+            // (Not the picture kept for the event: that can be the Mac's, which the other half gets itself.)
+            else { f = await fetch(camera: camera, eventID: eventID, clipURL: clipURL, key: key, until: deadline, keptPicture: false) }
             return f.map { ($0, false, nil) }
         }
         if prefersMac {
@@ -383,9 +440,13 @@ enum CameraEventMedia {
 
     /// The same by [deadline]: the clip and the snapshot are asked for at once, each again while Google isn't ready
     /// (a clip comes a few seconds after the event), and the first that comes is the one.
-    static func fetch(camera: String, eventID: String?, clipURL: String?, key: String, until deadline: Date, using: String? = nil) async -> URL? {
+    /// [keptPicture] false: a picture already kept for the event isn't given back as Google's (it can be the Mac's, which
+    /// the first push's notification step kept under the same name); only a kept clip is.
+    static func fetch(camera: String, eventID: String?, clipURL: String?, key: String, until deadline: Date, using: String? = nil,
+                      keptPicture: Bool = true) async -> URL? {
         // A clip kept is the best there is; a snapshot kept is replaced only by the event's clip, never asked for again.
-        let kept = cached(key)
+        let found = cached(key)
+        let kept = usableKept(found, keptPicture: keptPicture)
         if let kept, kept.pathExtension == "mp4" || (clipURL ?? "").isEmpty { return kept }
         guard let f = folder else { return kept }
         prune(f)
@@ -393,11 +454,17 @@ enum CameraEventMedia {
         if let clipURL, !clipURL.isEmpty, let u = URL(string: clipURL) {
             jobs.append { await clip(u, key: key, folder: f, using: using, deadline: deadline) }
         }
-        if kept == nil, let eventID, !eventID.isEmpty, makesSnapshots(camera) {
+        if found == nil, let eventID, !eventID.isEmpty, makesSnapshots(camera) {
             jobs.append { await snapshot(camera: camera, eventID: eventID, key: key, folder: f, using: using, deadline: deadline) }
         }
         guard !jobs.isEmpty else { return kept }
         return await FirstOf<URL>(jobs.count).run(jobs, deadline: deadline) ?? kept
+    }
+
+    /// What's kept for an event ([found]) that `fetch` may give back: a clip always; a picture only with [keptPicture].
+    static func usableKept(_ found: URL?, keptPicture: Bool) -> URL? {
+        guard let found else { return nil }
+        return keptPicture || found.pathExtension == "mp4" ? found : nil
     }
 
     /// The cameras that make no snapshots of their events, as Google's own list of what each can do says (none that
@@ -408,6 +475,7 @@ enum CameraEventMedia {
     /// the list has been read) is asked as before.
     static func keepNoSnapshots(_ cameras: [String]) {
         let d = snapshotStore
+        lists.lock(); defer { lists.unlock() }
         if d?.stringArray(forKey: "noSnapshots") != cameras { d?.set(cameras, forKey: "noSnapshots") }
     }
 
@@ -543,7 +611,7 @@ enum CameraEventMedia {
         #else
         let side = fullSide
         #endif
-        guard let image = await picture(file, maxSide: side, at: time ?? 1),
+        guard let image = await picture(file, maxSide: side, at: time),
               let cut = SubjectCrop.crop(image, unit: focus), cut.width >= 64, cut.height >= 64, let f = folder else { return nil }
         // Made clear first, on its own tones (a car seen across the street from the porch came out milky): then
         // enlarged and sharpened, which shows more of edges that are there. (On an iPhone, whose notification step has
@@ -800,7 +868,7 @@ enum CameraEventMedia {
 
     /// A picture of the moment for the TVs & Cameras widget: a JPEG at most 480 pixels across. [time]: a clip's frame
     /// that far in (a second in when it isn't said).
-    static func still(_ file: URL, at time: Double = 1) async -> Data? {
+    static func still(_ file: URL, at time: Double? = nil) async -> Data? {
         guard let image = await picture(file, at: time) else { return nil }
         return widgetStill(image)
     }
@@ -815,12 +883,18 @@ enum CameraEventMedia {
 
     /// The moment as an image at most [maxSide] pixels across: the snapshot itself, or a clip's frame [time] seconds
     /// in (a second, unless the Mac Studio picked another: `ClipMoment`; its first frame for a clip shorter than that).
-    static func picture(_ file: URL, maxSide: Int = 480, at time: Double = 1) async -> CGImage? {
+    /// A time that's said is that very frame (within a tenth of a second after it): the Mac picked it for who it shows,
+    /// and the nearest keyframe, which is what's taken otherwise, can be a second or two away.
+    static func picture(_ file: URL, maxSide: Int = 480, at time: Double? = nil) async -> CGImage? {
         if file.pathExtension == "mp4" {
             let generator = AVAssetImageGenerator(asset: AVURLAsset(url: file))
             generator.appliesPreferredTrackTransform = true
             generator.maximumSize = CGSize(width: maxSide, height: maxSide)
-            if let i = try? await generator.image(at: CMTime(seconds: max(0, time), preferredTimescale: 600)).image { return i }
+            if time != nil {
+                generator.requestedTimeToleranceBefore = .zero
+                generator.requestedTimeToleranceAfter = CMTime(seconds: 0.1, preferredTimescale: 600)
+            }
+            if let i = try? await generator.image(at: CMTime(seconds: max(0, time ?? 1), preferredTimescale: 600)).image { return i }
             return try? await generator.image(at: .zero).image
         }
         guard let src = CGImageSourceCreateWithURL(file as CFURL, nil) else { return nil }
