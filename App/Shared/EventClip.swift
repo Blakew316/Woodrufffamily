@@ -5,13 +5,15 @@ import CoreVideo
 import ImageIO
 
 /// An event's own short film, made on the Mac Studio from the pictures of the camera's stream it keeps (Google sends
-/// no clip for most of the family's cameras, so their events had a photo and nothing to play). It runs from a few
-/// seconds before the event to a few after, each picture shown for as long as it was the newest, so things move at
-/// the speed they happened: about five pictures every two seconds, enough to see who came and where they went.
+/// no clip for most of the family's cameras, so their events had a photo and nothing to play), when there's no video
+/// of it (`CameraRecorder`, which is tried first). It runs from a few seconds before the event to a few after, each
+/// picture shown for as long as it was the newest, so things move at the speed they happened: about five pictures every
+/// two seconds, enough to see who came and where they went.
 enum EventClip {
-    /// How far before the event it starts, and how far after it ends.
-    static let before: TimeInterval = 3
-    static let after: TimeInterval = 7
+    /// How far before the event an event's clip starts, and how far after it ends (the video's and this film's): 16 s,
+    /// within the 24 s of video `CameraRecorder` keeps, so its frames from before the wait and after it meet.
+    static let before: TimeInterval = 4
+    static let after: TimeInterval = 12
     /// The fewest pictures worth a film.
     static let fewest = 5
     /// No wider than this (the event's photo stays full size; the film is fetched by a phone).

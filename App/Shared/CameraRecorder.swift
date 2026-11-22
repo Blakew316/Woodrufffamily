@@ -7,44 +7,55 @@ import Foundation
 import VideoToolbox
 import os
 
-/// Each camera's last twenty seconds as real video, on the Mac that sends the family's alerts
-/// (`FrameGrabber.keepsMoments`), so an event's clip is the camera's own motion at its own frame rate (at most 15 a
-/// second) from a few seconds before the event to the seconds after it. Until now the clip was a slideshow of the
-/// pictures kept for alerts (`EventClip.write`), two and a half a second; that stays as the fallback when there's no
-/// video here (the camera's frames came from the software decoder, the stream had just started, or nothing was kept).
+/// Each camera's last twenty-four seconds as real video, on the Mac that sends the family's alerts
+/// (`FrameGrabber.keepsMoments`), so an event's clip is the camera's own motion at its own frame rate (up to 30 a
+/// second) from a few seconds before the event to the seconds after it. The slideshow of the pictures kept for alerts
+/// (`EventClip.write`) stays as the fallback when there's no video here.
 ///
-/// `FrameGrabber.renderFrame` hands over each frame the hardware decoder made (`feed`, on WebRTC's thread: a lock and a
-/// dispatch, nothing that waits). At most 15 a second go to the camera's own H.264 encoder (VideoToolbox, the Mac's
-/// media engine), on the camera's own serial queue, with a keyframe at least every second; the encoded frames are kept,
-/// compressed, from a keyframe at least twenty seconds back. A new encoder is made when the picture's size changes (a
-/// stream starts small and grows). `clip` writes an event's stretch of them to an MP4 as they are (no new encode).
+/// `FrameGrabber.renderFrame` hands over each frame (`feed`, on WebRTC's thread: a lock and a dispatch, nothing that
+/// waits); those the hardware decoder made go, at most 30 a second, to the camera's own H.264 encoder (VideoToolbox,
+/// the Mac's media engine) on the camera's own serial queue, with a keyframe at least every second. The encoder makes
+/// one fixed size whatever size the stream is at: Google's stream changes size often (it adapts to the bandwidth, and
+/// starts small after each reconnect), and an encoder per size cut the clips into short pieces. So each frame is scaled
+/// (VTPixelTransferSession, the media engine's scaler) to the camera's target: its shape snapped to 16:9, 4:3, 1:1, 3:4
+/// or 9:16 when it's within 3% of one, at about 1920 × 1080's pixels. A frame already that size goes as it is. A new
+/// encoder is made only when the target changes (another shape or rotation). The encoded frames are kept, compressed,
+/// from a keyframe at least 24 seconds back. `clip` writes an event's stretch of them to an MP4 as they are.
+///
+/// Where the frames go is counted per camera and second (offered, dropped by the rate limit, by a full encoder, for
+/// not being the hardware decoder's, by the encoder itself, lost, kept), and each clip's log line says it.
 ///
 /// Limits, so nothing grows without bound:
-/// - Memory: about 3 Mbit/s for 1080p (4 at most), so about 8 MB per camera for its 20 s and the keyframe before;
-///   never more than 16 MB or 450 frames per camera, nor more than 12 cameras (192 MB at the very worst; about 50 MB
-///   for the family's six). At most 3 decoded frames per camera wait for its encoder; more are dropped, not queued.
-///   A clip being made holds its own frames (the same buffers, not copies) until it's written.
-/// - CPU: the encoding is the media engine's. On WebRTC's thread, per frame: two locks and, at most 15 times a second,
-///   a dispatch. Per encoded frame: a few reads of the sample and an append; once a second, the oldest second goes.
-///   Where a hardware encoder can't be had, VideoToolbox's software one is used (logged), a fraction of a core each.
+/// - Memory: about 3.5 Mbit/s, so about 11 MB per camera for its 24 s and the keyframe before; never more than 24 MB
+///   or 800 frames per camera, nor more than 8 cameras (192 MB at the very worst; about 65 MB for the family's six).
+///   At most 8 frames per camera wait for its encoder (more are dropped, not queued), and at most 10 scaled frames
+///   (3 MB each at 1080p) are made per camera; with an encoder keeping up, 1 or 2 are in use. A clip being made holds
+///   its own frames (the same buffers, not copies) until it's written.
+/// - CPU: scaling and encoding are the media engine's. On WebRTC's thread, per frame: three locks and, at most 30
+///   times a second, a dispatch. Per encoded frame: a few reads of the sample and an append; once a second, the
+///   oldest second goes. Where a hardware encoder can't be had, VideoToolbox's software one is used (logged).
 /// - A camera whose frames stop has its encoder let go after 10 s and everything else after 45 s; all of it goes
 ///   within a couple of seconds of `keepsMoments` going false.
 enum CameraRecorder {
     /// Frames a second, at most.
-    static let fps: Double = 15
+    static let fps: Double = 30
     /// A keyframe at least this often (the encoder's own setting; one is asked for if it's late by a fifth more).
     static let keyEvery: Double = 1
     /// How far back the video goes (from a keyframe at or before then).
-    static let span: Double = 20
+    static let span: Double = 24
     /// The most kept per camera, whatever the span.
-    static let maxBytes = 16_000_000
-    static let maxFrames = 450
+    static let maxBytes = 24_000_000
+    static let maxFrames = 800
     /// The most cameras recorded at once.
-    static let maxCameras = 12
+    static let maxCameras = 8
     /// The fewest seconds worth a clip: under that, the slideshow.
     static let fewestSeconds: Double = 2
-    /// Decoded frames handed to a camera's encoder and not yet back, at most.
-    fileprivate static let maxInFlight = 3
+    /// The encoder's picture has about this many pixels, whatever the stream's size (1920 × 1080).
+    static let pixels = 1920 * 1080
+    /// Frames handed to a camera's encoder and not yet back, at most.
+    fileprivate static let maxInFlight = 8
+    /// Scaled frames made per camera, at most (those in use come back to be used again).
+    fileprivate static let maxScaled = 10
     /// A second player for the same camera (one replacing another) is recorded once the first's frames have stopped
     /// this long.
     fileprivate static let handOver: Double = 1
@@ -60,54 +71,70 @@ enum CameraRecorder {
     /// so on up to five minutes.
     fileprivate static let retryAfter: Double = 10
     fileprivate static let retryAtMost: Double = 300
-    /// The clip's clock (90 kHz, video's usual).
-    fileprivate static let timescale: CMTimeScale = 90_000
+    /// The clip's clock: 600 a second (QuickTime's usual for video; every common frame rate is a whole number of it).
+    fileprivate static let timescale: CMTimeScale = 600
     /// How long after the clip's end it waits for the encoder's last frames.
     fileprivate static let settle: Double = 1
     /// The longest it waits for a clip's end to come, and the longest clip.
     fileprivate static let maxWait: Double = 30
     fileprivate static let maxWindow: Double = 60
+    /// A pause in the stream longer than this (a reconnect) ends a stretch: the clip is the longest stretch, and the
+    /// frame after a pause is made a keyframe so the next stretch starts at once.
+    fileprivate static let maxGap: Double = 2
 
     fileprivate static let log = Logger(subsystem: "com.woodruff.family", category: "camera")
 
     // MARK: Fed by the stream
 
-    /// One decoded frame of [camera]'s stream, from [source] (its `FrameGrabber`), on WebRTC's thread. Never waits:
-    /// a frame the encoder has no room for is dropped.
-    static func feed(_ pixels: CVPixelBuffer, rotation: Int, camera: String, source: AnyObject) {
+    /// One frame of [camera]'s stream, from [source] (its `FrameGrabber`), on WebRTC's thread: [pixels] is the
+    /// hardware decoder's picture, nil for one it didn't make (only counted). Never waits: a frame the encoder has no
+    /// room for is dropped.
+    static func feed(_ pixels: CVPixelBuffer?, rotation: Int, camera: String, source: AnyObject) {
         guard FrameGrabber.keepsMoments, !camera.isEmpty, let recorder = recorder(for: camera, create: true) else { return }
         recorder.take(pixels, rotation: rotation, at: Clock.now(), wall: Date(), from: ObjectIdentifier(source))
     }
 
     // MARK: An event's clip
 
-    /// [camera]'s video from the last keyframe at or before [from] to [to], as an MP4 at [file], and how long it is.
-    /// It waits until [to] has passed (and a second more, for the encoder's last frames). The frames from before the
-    /// wait are taken first, so none of them can age out while it waits. nil (and nothing at [file]) when there's no
-    /// video of it: the camera isn't recorded here, or under `fewestSeconds` of it was kept; the slideshow then.
-    static func clip(camera: String, from: Date, to: Date, file: URL) async -> (url: URL, seconds: Double)? {
+    /// [camera]'s video from the last keyframe at or before [from] to [to], as an MP4 at [file], and how long it is
+    /// ([name] is the camera's, for the log). It waits until [to] has passed (and a second more, for the encoder's last
+    /// frames). The frames from before the wait are taken first, so none of them can age out while it waits. nil (and
+    /// nothing at [file]) when there's no video of it: the camera isn't recorded here, or under `fewestSeconds` of it
+    /// was kept; the slideshow then.
+    static func clip(camera: String, name: String? = nil, from: Date, to: Date, file: URL) async -> (url: URL, seconds: Double)? {
         let length = to.timeIntervalSince(from)
         guard length > 0, length <= maxWindow, let recorder = recorder(for: camera, create: false) else { return nil }
+        let label = name ?? short(camera)
         let early = recorder.frames(from: from, to: to)
         let wait = to.timeIntervalSinceNow + settle
         if wait.isFinite, wait > 0 { try? await Task.sleep(nanoseconds: UInt64(min(wait, maxWait) * 1_000_000_000)) }
         let late = recorder.frames(from: from, to: to)
+        let counted = recorder.counted(from: from, to: to)
         let all = Cut.merge(early, late)
-        guard let run = Cut.pick(all, atLeast: fewestSeconds) else {
-            let kept = Cut.runs(all).map { Cut.seconds($0) }.max() ?? 0
-            let left = String(format: "%.1f", kept), name = short(camera)
-            CameraRecorder.log.notice("camera video for \(name, privacy: .public): \(left, privacy: .public) s kept, too little for a clip")
+        guard let run = Cut.pick(all, atLeast: fewestSeconds, maxGap: maxGap), let first = run.first else {
+            let kept = Cut.runs(all, maxGap: maxGap).map { Cut.seconds($0) }.max() ?? 0
+            let line = Report.none(kept: kept, tally: counted.tally, over: counted.seconds)
+            CameraRecorder.log.notice("camera video for \(label, privacy: .public): \(line, privacy: .public)")
             return nil
         }
-        guard let seconds = await write(run, to: file) else { return nil }
-        return (file, seconds)
+        guard let made = await write(run, to: file) else { return nil }
+        let line = Report.clip(width: first.width, height: first.height, frames: run.count, seconds: made.seconds,
+                               nominal: made.nominal, tally: counted.tally, over: counted.seconds)
+        CameraRecorder.log.notice("camera video for \(label, privacy: .public): \(line, privacy: .public)")
+        return (file, made.seconds)
     }
 
     /// [run] (one shape, from a keyframe, in decode order) as an MP4 at [file], as it was encoded: its length in
-    /// seconds, or nil (and no file) when it couldn't be written.
-    private static func write(_ run: [RecordedFrame], to file: URL) async -> Double? {
+    /// seconds and the frame rate it's written at (nil: each frame at its own time), or nil (and no file) when it
+    /// couldn't be written.
+    private static func write(_ run: [RecordedFrame], to file: URL) async -> (seconds: Double, nominal: Double?)? {
         guard let first = run.first, let last = run.last else { return nil }
-        let ticks = Cut.ticks(run.map { $0.time }, scale: Double(timescale))
+        let times = run.map { $0.time }
+        // Each frame at the slot nearest its own time on the stream's frame rate (30, 15, …), so players show that
+        // rate (a passthrough track has no setting for it: it's read from the frames' times); each at its own time
+        // when they don't fit one closely.
+        let nominal = Cut.nominalRate(times, scale: Double(timescale))
+        let ticks = Cut.ticks(times, scale: Double(timescale), fps: nominal)
         guard ticks.count == run.count, let end = ticks.last else { return nil }
         let length = Double(end.start + end.length) / Double(timescale)
         // Retimed to start at zero, each frame lasting until the next (copies share the frames' data). Should a copy
@@ -145,6 +172,8 @@ enum CameraRecorder {
         // As it was encoded (no settings: passthrough), in the format the encoder made (checked as H.264 video when kept).
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: nil, sourceFormatHint: first.format)
         input.expectsMediaDataInRealTime = false
+        // The track's clock, the frames' own (set before writing starts, as it must be).
+        input.mediaTimeScale = timescale
         if first.rotation % 360 != 0 { input.transform = CGAffineTransform(rotationAngle: CGFloat(first.rotation) * .pi / 180) }
         guard writer.canAdd(input) else { return nil }
         writer.add(input)
@@ -181,7 +210,7 @@ enum CameraRecorder {
             try? FileManager.default.removeItem(at: file)
             return nil
         }
-        return length
+        return (length, retimed ? nominal : nil)
     }
 
     // MARK: The cameras recorded
@@ -220,11 +249,13 @@ enum CameraRecorder {
     /// The monotonic clock (seconds since the Mac started; it doesn't jump when the wall clock is set).
     fileprivate enum Clock {
         static func now() -> Double { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000 }
+        /// [date] on the monotonic clock.
+        static func at(_ date: Date) -> Double { now() + date.timeIntervalSinceNow }
     }
 
-    /// The average bit rate for a [width] by [height] picture: about 3 Mbit/s for 1080p, 1.4 for 720p.
+    /// The average bit rate for a [width] by [height] picture: about 3.5 Mbit/s for 1080p.
     fileprivate static func bitRate(width: Int, height: Int) -> Int {
-        Int(min(max(Double(width) * Double(height) * 1.5, 500_000), 4_000_000))
+        Int(min(max(Double(width) * Double(height) * 1.7, 500_000), 5_000_000))
     }
 }
 
@@ -238,12 +269,15 @@ fileprivate struct RecordedFrame: CameraRecorderSample {
     let bytes: Int
     var shape: Int
     let rotation: Int
+    /// The encoder's picture size.
+    let width: Int
+    let height: Int
     var seq: Int
 }
 
-/// One camera's encoder and its kept video. `take` is called on WebRTC's thread, the encoder is driven on [queue],
-/// and the encoder hands frames back on a thread of its own; [lock] guards what they share. It's never held while
-/// calling into VideoToolbox (whose handler may be called before the call returns, and takes it).
+/// One camera's encoder and its kept video. `take` is called on WebRTC's thread, the scaler and encoder are driven
+/// on [queue], and the encoder hands frames back on a thread of its own; [lock] guards what they share. It's never
+/// held while calling into VideoToolbox (whose handler may be called before the call returns, and takes it).
 fileprivate final class Recorder: @unchecked Sendable {
     let camera: String
     private let queue: DispatchQueue
@@ -253,6 +287,8 @@ fileprivate final class Recorder: @unchecked Sendable {
     private var ring = CameraRecorder.Ring<RecordedFrame>(span: CameraRecorder.span, maxBytes: CameraRecorder.maxBytes,
                                                           maxCount: CameraRecorder.maxFrames)
     private var gate = CameraRecorder.Gate(fps: CameraRecorder.fps)
+    /// Where the frames went, per second of the last forty.
+    private var book = CameraRecorder.TallyBook(seconds: 40)
     /// Frames dispatched to [queue] and not yet handed to the encoder, and handed to it and not yet back.
     private var queued = 0
     private var pending = 0
@@ -274,9 +310,13 @@ fileprivate final class Recorder: @unchecked Sendable {
 
     // Only on [queue].
     private var session: VTCompressionSession?
-    private var width = 0
-    private var height = 0
-    private var rotation = 0
+    /// The encoder's picture: its size and rotation.
+    private var target: CameraRecorder.Target?
+    private var transfer: VTPixelTransferSession?
+    private var pool: CVPixelBufferPool?
+    private var poolFormat: OSType = 0
+    private var poolWidth = 0
+    private var poolHeight = 0
     private var lastTime = -Double.infinity
     private var askedKeyAt = -Double.infinity
     private var failures = 0
@@ -294,6 +334,7 @@ fileprivate final class Recorder: @unchecked Sendable {
     deinit {
         // Let go before this always (`endSession`); this is in case.
         if let s = session { VTCompressionSessionInvalidate(s) }
+        if let t = transfer { VTPixelTransferSessionInvalidate(t) }
     }
 
     func start() {
@@ -307,18 +348,52 @@ fileprivate final class Recorder: @unchecked Sendable {
         return ring.window(from: from, to: to)
     }
 
-    /// On WebRTC's thread: the frame goes to the encoder if it's due (at most 15 a second) and there's room.
-    func take(_ pixels: CVPixelBuffer, rotation: Int, at now: Double, wall: Date, from source: ObjectIdentifier) {
+    /// Where the frames went from [from] to [to], and over how many seconds.
+    func counted(from: Date, to: Date) -> (tally: CameraRecorder.Tally, seconds: Int) {
+        let a = CameraRecorder.Clock.at(from), b = CameraRecorder.Clock.at(to)
+        lock.lock()
+        defer { lock.unlock() }
+        return book.total(from: a, to: b)
+    }
+
+    /// Counts a frame of [time] (the monotonic clock) under [key].
+    private func note(_ key: WritableKeyPath<CameraRecorder.Tally, Int>, at time: Double) {
+        lock.lock()
+        book.count(key, at: time)
+        lock.unlock()
+    }
+
+    /// On WebRTC's thread: the frame goes to the encoder if it's due (at most 30 a second) and there's room.
+    func take(_ pixels: CVPixelBuffer?, rotation: Int, at now: Double, wall: Date, from source: ObjectIdentifier) {
         lock.lock()
         guard !retired else { lock.unlock(); return }
+        book.count(\.offered, at: now)
         // One stream per camera: another player's frames for it (one taking over from another) wait until the first's stop.
-        if let owner, owner != source, now - lastFrameAt < CameraRecorder.handOver { lock.unlock(); return }
+        if let owner, owner != source, now - lastFrameAt < CameraRecorder.handOver {
+            book.count(\.otherPlayer, at: now)
+            lock.unlock()
+            return
+        }
         owner = source
         lastFrameAt = now
-        let due = queued + pending < CameraRecorder.maxInFlight && gate.admit(now)
-        if due { queued += 1 }
+        guard let pixels else {
+            book.count(\.notHardware, at: now)
+            lock.unlock()
+            return
+        }
+        if !gate.wouldAdmit(now) {
+            book.count(\.gate, at: now)
+            lock.unlock()
+            return
+        }
+        if queued + pending >= CameraRecorder.maxInFlight {
+            book.count(\.inFlight, at: now)
+            lock.unlock()
+            return
+        }
+        _ = gate.admit(now)
+        queued += 1
         lock.unlock()
-        guard due else { return }
         queue.async { [weak self] in self?.encode(pixels, rotation: rotation, at: now, wall: wall) }
     }
 
@@ -336,24 +411,26 @@ fileprivate final class Recorder: @unchecked Sendable {
             endSession()
             let delay = backOff(at: time)
             CameraRecorder.log.notice("camera video for \(CameraRecorder.short(self.camera), privacy: .public): the encoder failed frame after frame, starting it again in \(delay, privacy: .public) s")
+            note(\.lost, at: time)
             return
         }
         // Each frame's time must be later than the one before (the encoder's rule).
-        guard time > lastTime else { return }
+        guard time > lastTime else { note(\.lost, at: time); return }
         let w = CVPixelBufferGetWidth(pixels), h = CVPixelBufferGetHeight(pixels)
-        guard w >= 64, h >= 64, w <= 4096, h <= 4096 else { return }
-        if session == nil || w != width || h != height || rotation != self.rotation {
+        guard w >= 16, h >= 16, w <= 8192, h <= 8192 else { note(\.lost, at: time); return }
+        // The encoder's size stays whatever the stream's size: a new encoder only for another shape or rotation.
+        let want = CameraRecorder.Target.of(width: w, height: h, rotation: rotation, keeping: target, pixels: CameraRecorder.pixels)
+        if session == nil || want != target {
             endSession()
-            guard time >= nextTry else { return }
-            guard let made = Self.makeSession(width: w, height: h) else {
+            guard time >= nextTry else { note(\.lost, at: time); return }
+            guard let made = Self.makeSession(width: want.width, height: want.height) else {
                 let delay = backOff(at: time)
-                CameraRecorder.log.notice("camera video for \(CameraRecorder.short(self.camera), privacy: .public): no H.264 encoder for \(w, privacy: .public)x\(h, privacy: .public), trying again in \(delay, privacy: .public) s")
+                CameraRecorder.log.notice("camera video for \(CameraRecorder.short(self.camera), privacy: .public): no H.264 encoder for \(want.width, privacy: .public)x\(want.height, privacy: .public), trying again in \(delay, privacy: .public) s")
+                note(\.lost, at: time)
                 return
             }
             session = made.session
-            width = w
-            height = h
-            self.rotation = rotation
+            target = want
             askedKeyAt = -Double.infinity
             failures = 0
             lock.lock()
@@ -363,14 +440,23 @@ fileprivate final class Recorder: @unchecked Sendable {
             lastFormat = nil
             lastOutputAt = time
             lock.unlock()
-            let rate = String(format: "%.1f", Double(CameraRecorder.bitRate(width: w, height: h)) / 1_000_000)
-            CameraRecorder.log.notice("camera video for \(CameraRecorder.short(self.camera), privacy: .public): recording \(w, privacy: .public)x\(h, privacy: .public) at \(rate, privacy: .public) Mbit/s (\(made.hardware ? "hardware" : "software", privacy: .public) encoder)")
+            let rate = String(format: "%.1f", Double(CameraRecorder.bitRate(width: want.width, height: want.height)) / 1_000_000)
+            CameraRecorder.log.notice("camera video for \(CameraRecorder.short(self.camera), privacy: .public): recording \(want.width, privacy: .public)x\(want.height, privacy: .public) at \(rate, privacy: .public) Mbit/s (\(made.hardware ? "hardware" : "software", privacy: .public) encoder), the stream \(w, privacy: .public)x\(h, privacy: .public)")
         }
-        guard let session else { return }
+        guard let session, let target else { note(\.lost, at: time); return }
+        // The stream's picture at the encoder's size (as it is when it's that size already).
+        let picture: CVPixelBuffer
+        if w == target.width, h == target.height {
+            picture = pixels
+        } else {
+            guard let scaled = scaled(pixels, width: target.width, height: target.height) else { note(\.lost, at: time); return }
+            picture = scaled
+        }
+        let gap = time - lastTime
         lastTime = time
-        // A keyframe is asked for when the encoder's own is late.
+        // A keyframe is asked for when the encoder's own is late, and after a pause (the next stretch starts at once).
         var properties: CFDictionary?
-        if time - max(askedKeyAt, keyAt) >= CameraRecorder.keyEvery * 1.2 {
+        if time - max(askedKeyAt, keyAt) >= CameraRecorder.keyEvery * 1.2 || gap > CameraRecorder.maxGap {
             askedKeyAt = time
             properties = [kVTEncodeFrameOptionKey_ForceKeyFrame as String: true] as CFDictionary
         }
@@ -378,15 +464,17 @@ fileprivate final class Recorder: @unchecked Sendable {
         pending += 1
         let gen = generation
         lock.unlock()
-        let status = VTCompressionSessionEncodeFrame(session, imageBuffer: pixels,
-                                                     presentationTimeStamp: CMTime(seconds: time, preferredTimescale: CameraRecorder.timescale),
+        let size = (width: target.width, height: target.height)
+        let status = VTCompressionSessionEncodeFrame(session, imageBuffer: picture,
+                                                     presentationTimeStamp: CMTime(seconds: time, preferredTimescale: 90_000),
                                                      duration: .invalid, frameProperties: properties, infoFlagsOut: nil,
                                                      outputHandler: { [weak self] result, flags, sample in
-            self?.encoded(result, flags, sample, generation: gen, wall: wall, rotation: rotation)
+            self?.encoded(result, flags, sample, generation: gen, time: time, wall: wall, rotation: rotation, size: size)
         })
         guard status != noErr else { failures = 0; return }
         lock.lock()
         if gen == generation { pending = max(0, pending - 1) }
+        book.count(\.lost, at: time)
         lock.unlock()
         failures += 1
         if status == kVTInvalidSessionErr || failures >= 5 {
@@ -394,6 +482,26 @@ fileprivate final class Recorder: @unchecked Sendable {
             let delay = backOff(at: time)
             CameraRecorder.log.notice("camera video for \(CameraRecorder.short(self.camera), privacy: .public): the encoder failed (\(Int(status), privacy: .public)), starting it again in \(delay, privacy: .public) s")
         }
+    }
+
+    /// On [queue]: [source] scaled to [width] by [height] (the media engine's scaler, into a buffer of a pool of the
+    /// source's own format), or nil.
+    private func scaled(_ source: CVPixelBuffer, width: Int, height: Int) -> CVPixelBuffer? {
+        let format = CVPixelBufferGetPixelFormatType(source)
+        if pool == nil || poolFormat != format || poolWidth != width || poolHeight != height {
+            pool = Self.makePool(format: format, width: width, height: height)
+            poolFormat = format
+            poolWidth = width
+            poolHeight = height
+        }
+        if transfer == nil { transfer = Self.makeTransfer() }
+        guard let pool, let transfer else { return nil }
+        // No more than [maxScaled] made: one past that waits for one to come back (the frame is dropped).
+        let aux = [kCVPixelBufferPoolAllocationThresholdKey as String: CameraRecorder.maxScaled] as CFDictionary
+        var out: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(kCFAllocatorDefault, pool, aux, &out) == kCVReturnSuccess, let out,
+              VTPixelTransferSessionTransferImage(transfer, from: source, to: out) == noErr else { return nil }
+        return out
     }
 
     /// On [queue]: no new encoder until a while from [time] (longer each time in a row); how long, in seconds.
@@ -405,7 +513,8 @@ fileprivate final class Recorder: @unchecked Sendable {
     }
 
     /// On the encoder's thread (or [queue], before the encode call returns): a frame back from the encoder, kept.
-    private func encoded(_ status: OSStatus, _ flags: VTEncodeInfoFlags, _ sample: CMSampleBuffer?, generation gen: Int, wall: Date, rotation: Int) {
+    private func encoded(_ status: OSStatus, _ flags: VTEncodeInfoFlags, _ sample: CMSampleBuffer?, generation gen: Int,
+                         time: Double, wall: Date, rotation: Int, size: (width: Int, height: Int)) {
         let now = CameraRecorder.Clock.now()
         // What's needed of it, read before the lock is taken.
         var frame: RecordedFrame?
@@ -415,39 +524,57 @@ fileprivate final class Recorder: @unchecked Sendable {
             let pts = CMSampleBufferGetPresentationTimeStamp(sample)
             if pts.isValid, pts.isNumeric, pts.seconds.isFinite {
                 frame = RecordedFrame(buffer: sample, format: format, time: pts.seconds, wall: wall, isKey: CameraRecorder.isKey(sample),
-                                      bytes: max(0, CMSampleBufferGetTotalSampleSize(sample)), shape: 0, rotation: rotation, seq: 0)
+                                      bytes: max(0, CMSampleBufferGetTotalSampleSize(sample)), shape: 0, rotation: rotation,
+                                      width: size.width, height: size.height, seq: 0)
             }
         }
         lock.lock()
         defer { lock.unlock() }
-        guard gen == generation, !retired else { return }
+        guard gen == generation, !retired else {
+            book.count(\.lost, at: time)
+            return
+        }
         pending = max(0, pending - 1)
         lastOutputAt = now
         outputErrors = status == noErr ? 0 : outputErrors + 1
         guard var frame else {
-            // A frame lost (not one the encoder chose to drop, which nothing after it needs): nothing more is kept
-            // until the next keyframe, since what follows may need it.
-            if !flags.contains(.frameDropped) { ring.breakChain() }
+            if flags.contains(.frameDropped) {
+                // The encoder chose to drop it: nothing after it needs it.
+                book.count(\.encoder, at: time)
+            } else {
+                // A frame lost: nothing more is kept until the next keyframe, since what follows may need it.
+                book.count(\.lost, at: time)
+                ring.breakChain()
+            }
             return
         }
         if let last = lastFormat, !(last === frame.format || CMFormatDescriptionEqual(last, otherFormatDescription: frame.format)) { shape += 1 }
         lastFormat = frame.format
         frame.shape = shape
         if frame.isKey { lastKeyAt = frame.time }
-        if ring.append(frame, now: now) { delivered = true }
+        if ring.append(frame, now: now) {
+            delivered = true
+            book.count(\.kept, at: time)
+        } else {
+            book.count(\.lost, at: time)
+        }
     }
 
-    /// On [queue]: the encoder goes (what it still hands back is left out).
+    /// On [queue]: the encoder and its scaler go (what it still hands back is left out).
     private func endSession() {
         lock.lock()
         generation += 1
         pending = 0
         outputErrors = 0
         lock.unlock()
+        if let t = transfer {
+            transfer = nil
+            VTPixelTransferSessionInvalidate(t)
+        }
+        pool = nil
         guard let s = session else { return }
         session = nil
-        width = 0
-        height = 0
+        target = nil
         VTCompressionSessionInvalidate(s)
     }
 
@@ -481,6 +608,7 @@ fileprivate final class Recorder: @unchecked Sendable {
 
     /// An H.264 encoder for [width] by [height] pictures: the hardware's, else the software one.
     private static func makeSession(width: Int, height: Int) -> (session: VTCompressionSession, hardware: Bool)? {
+        guard width >= 64, height >= 64, width <= 4096, height <= 4096 else { return nil }
         for hardware in [true, false] {
             let spec: [String: Any] = hardware
                 ? [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true]
@@ -512,10 +640,32 @@ fileprivate final class Recorder: @unchecked Sendable {
         _ = put(kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: Int(CameraRecorder.fps * CameraRecorder.keyEvery)))
         _ = put(kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: CameraRecorder.fps))
         _ = put(kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: rate))
-        // At most twice the average in any one second (bytes, then seconds).
-        _ = put(kVTCompressionPropertyKey_DataRateLimits, [NSNumber(value: rate / 4), NSNumber(value: 1)] as CFArray)
+        // At most three times the average in any one second (bytes, then seconds): loose, so the encoder doesn't drop
+        // frames to keep to it.
+        _ = put(kVTCompressionPropertyKey_DataRateLimits, [NSNumber(value: rate * 3 / 8), NSNumber(value: 1)] as CFArray)
         _ = VTCompressionSessionPrepareToEncodeFrames(session)
         return true
+    }
+
+    /// A pool of IOSurface-backed [format] buffers of [width] by [height], for the scaled frames.
+    private static func makePool(format: OSType, width: Int, height: Int) -> CVPixelBufferPool? {
+        let attributes: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: format,
+            kCVPixelBufferWidthKey as String: width,
+            kCVPixelBufferHeightKey as String: height,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
+        ]
+        var made: CVPixelBufferPool?
+        guard CVPixelBufferPoolCreate(kCFAllocatorDefault, nil, attributes as CFDictionary, &made) == kCVReturnSuccess else { return nil }
+        return made
+    }
+
+    /// The media engine's scaler (whole picture to whole picture, the default).
+    private static func makeTransfer() -> VTPixelTransferSession? {
+        var made: VTPixelTransferSession?
+        guard VTPixelTransferSessionCreate(allocator: kCFAllocatorDefault, pixelTransferSessionOut: &made) == noErr, let made else { return nil }
+        _ = VTSessionSetProperty(made, key: kVTPixelTransferPropertyKey_RealTime, value: kCFBooleanTrue)
+        return made
     }
 }
 
@@ -640,10 +790,10 @@ extension CameraRecorder {
     }
 
     /// At most [fps] frames a second of a stream's, evenly: frames on a grid one interval apart, each let through
-    /// up to a quarter interval early, the grid starting again (at the frame, less that quarter) when it has fallen
-    /// more than an interval behind, after a pause or a slower stretch, so there's no burst to catch up. A stream at
-    /// or under [fps] keeps every frame, even with its frames a quarter interval early or late; a faster one keeps
-    /// [fps] a second on average (16 in a second at the most).
+    /// up to 0.4 of an interval early, the grid starting again (at the frame, less that) when it has fallen more than
+    /// an interval behind, after a pause or a slower stretch, so there's no burst to catch up. A stream at or under
+    /// [fps] keeps every frame, even with its frames 0.4 of an interval early or late; a faster one keeps [fps] a
+    /// second on average.
     struct Gate {
         let interval: Double
         let slack: Double
@@ -651,17 +801,167 @@ extension CameraRecorder {
 
         init(fps: Double) {
             interval = 1 / max(fps, 1)
-            slack = interval / 4
+            slack = interval * 0.4
             due = nil
         }
 
-        mutating func admit(_ t: Double) -> Bool {
+        /// Whether a frame at [t] would be let through (nothing changes).
+        func wouldAdmit(_ t: Double) -> Bool {
             guard t.isFinite else { return false }
             if let due, t < due - slack { return false }
+            return true
+        }
+
+        mutating func admit(_ t: Double) -> Bool {
+            guard wouldAdmit(t) else { return false }
             var base = due ?? t
             if base < t - interval { base = t - slack }
             due = base + interval
             return true
+        }
+    }
+
+    /// The encoder's picture for a stream: its shape and rotation, at about [pixels] pixels.
+    struct Target: Equatable {
+        let width: Int
+        let height: Int
+        let rotation: Int
+
+        /// The shapes a picture is snapped to when it's within 3% of one (width, height).
+        static let shapes: [(Int, Int)] = [(16, 9), (4, 3), (1, 1), (3, 4), (9, 16)]
+        static let snap = 0.03
+
+        /// The target for a [width] by [height] frame at [rotation]: [current] when the frame's shape is within 3% of
+        /// it at the same rotation (a stream that changes size keeps its encoder); else the nearest standard shape
+        /// within 3%, else the frame's own, at about [pixels] pixels, even sides, 64 to 4096 each.
+        static func of(width: Int, height: Int, rotation: Int, keeping current: Target?, pixels: Int) -> Target {
+            let w = max(width, 1), h = max(height, 1)
+            let aspect = Double(w) / Double(h)
+            if let c = current, c.rotation == rotation, c.width > 0, c.height > 0,
+               abs(aspect / (Double(c.width) / Double(c.height)) - 1) <= snap {
+                return c
+            }
+            let area = Double(max(pixels, 64 * 64))
+            var best: (Int, Int)?
+            var nearest = Double.infinity
+            for (p, q) in shapes {
+                let off = abs(aspect / (Double(p) / Double(q)) - 1)
+                if off <= snap, off < nearest {
+                    best = (p, q)
+                    nearest = off
+                }
+            }
+            if let shape = best {
+                let (p, q) = shape
+                // Whole units of the shape, so it's exact; an even unit when a side would be odd.
+                var unit = Int((area / Double(p * q)).squareRoot().rounded())
+                if (p % 2 == 1 || q % 2 == 1), unit % 2 == 1 { unit += 1 }
+                unit = max(unit, 2)
+                return Target(width: clamp(p * unit), height: clamp(q * unit), rotation: rotation)
+            }
+            let tw = (area * aspect).squareRoot(), th = (area / aspect).squareRoot()
+            return Target(width: clamp(even(tw)), height: clamp(even(th)), rotation: rotation)
+        }
+
+        private static func even(_ x: Double) -> Int {
+            guard x.isFinite else { return 64 }
+            return Int((min(max(x, 0), 100_000) / 2).rounded()) * 2
+        }
+
+        private static func clamp(_ x: Int) -> Int { min(max(x, 64), 4096) / 2 * 2 }
+    }
+
+    /// Where a camera's frames went in one stretch of time.
+    struct Tally: Equatable {
+        /// Handed to the recorder.
+        var offered = 0
+        /// Not the hardware decoder's (left out).
+        var notHardware = 0
+        /// Another player's for the same camera (left out).
+        var otherPlayer = 0
+        /// Over the frame rate (dropped).
+        var gate = 0
+        /// The encoder had as many as it may have waiting (dropped).
+        var inFlight = 0
+        /// The encoder dropped it.
+        var encoder = 0
+        /// Lost on the way (no encoder, a failed scale or encode, not decodable after a lost frame).
+        var lost = 0
+        /// Kept as video.
+        var kept = 0
+
+        mutating func add(_ o: Tally) {
+            offered += o.offered
+            notHardware += o.notHardware
+            otherPlayer += o.otherPlayer
+            gate += o.gate
+            inFlight += o.inFlight
+            encoder += o.encoder
+            lost += o.lost
+            kept += o.kept
+        }
+    }
+
+    /// A Tally for each second (of the monotonic clock) of the last [seconds]: a fixed set, each used again for a
+    /// later second.
+    struct TallyBook {
+        private var stamps: [Int]
+        private var tallies: [Tally]
+
+        init(seconds: Int) {
+            let n = max(seconds, 1)
+            stamps = Array(repeating: Int.min, count: n)
+            tallies = Array(repeating: Tally(), count: n)
+        }
+
+        /// One more under [key], for time [t].
+        mutating func count(_ key: WritableKeyPath<Tally, Int>, at t: Double) {
+            guard t.isFinite, abs(t) < 1e12 else { return }
+            let s = Int(t.rounded(.down))
+            let n = stamps.count
+            let i = ((s % n) + n) % n
+            if stamps[i] != s {
+                stamps[i] = s
+                tallies[i] = Tally()
+            }
+            tallies[i][keyPath: key] += 1
+        }
+
+        /// What was counted from [from] to [to] (the whole seconds they touch), and how many seconds that is.
+        func total(from: Double, to: Double) -> (tally: Tally, seconds: Int) {
+            guard from.isFinite, to.isFinite, to >= from, abs(from) < 1e12, abs(to) < 1e12 else { return (Tally(), 0) }
+            let a = Int(from.rounded(.down)), b = Int(to.rounded(.down))
+            var sum = Tally()
+            for i in stamps.indices where stamps[i] >= a && stamps[i] <= b { sum.add(tallies[i]) }
+            return (sum, b - a + 1)
+        }
+    }
+
+    /// The log's words for a clip.
+    enum Report {
+        /// "clip 1920×1080, 300 frames in 16.0 s (18.8 fps); stream offered 29.9 a second, dropped 0 gate / 0 in
+        /// flight / 0 not hardware / 0 encoder / 0 other player / 2 lost; kept 18.7 a second; written at 30 fps"
+        static func clip(width: Int, height: Int, frames: Int, seconds: Double, nominal: Double?, tally: Tally, over: Int) -> String {
+            let rate = seconds > 0 ? Double(frames) / seconds : 0
+            let at = nominal.map { "written at \(number($0)) fps" } ?? "written at the frames' own times"
+            return "clip \(width)×\(height), \(frames) frames in \(String(format: "%.1f", seconds)) s (\(String(format: "%.1f", rate)) fps); "
+                + stream(tally, over: over) + "; " + at
+        }
+
+        /// "no clip (1.4 s kept); stream offered …"
+        static func none(kept: Double, tally: Tally, over: Int) -> String {
+            "no clip (\(String(format: "%.1f", kept)) s kept); " + stream(tally, over: over)
+        }
+
+        static func stream(_ t: Tally, over: Int) -> String {
+            let s = Double(max(over, 1))
+            return "stream offered \(String(format: "%.1f", Double(t.offered) / s)) a second, dropped \(t.gate) gate / \(t.inFlight) in flight / "
+                + "\(t.notHardware) not hardware / \(t.encoder) encoder / \(t.otherPlayer) other player / \(t.lost) lost; "
+                + "kept \(String(format: "%.1f", Double(t.kept) / s)) a second"
+        }
+
+        private static func number(_ x: Double) -> String {
+            x == x.rounded() ? String(Int(x)) : String(format: "%.2f", x)
         }
     }
 
@@ -673,12 +973,13 @@ extension CameraRecorder {
             return early + late.filter { $0.seq > last.seq }
         }
 
-        /// [samples] in unbroken runs: each from a keyframe, of one shape, with nothing missing between its frames.
-        static func runs<S: CameraRecorderSample>(_ samples: [S]) -> [[S]] {
+        /// [samples] in unbroken runs: each from a keyframe, of one shape, with nothing missing between its frames
+        /// and no pause longer than [maxGap] seconds (a reconnect) inside it.
+        static func runs<S: CameraRecorderSample>(_ samples: [S], maxGap: Double = .infinity) -> [[S]] {
             var runs: [[S]] = []
             var current: [S] = []
             for s in samples {
-                if let prev = current.last, s.seq == prev.seq + 1, s.shape == prev.shape {
+                if let prev = current.last, s.seq == prev.seq + 1, s.shape == prev.shape, s.time - prev.time <= maxGap {
                     current.append(s)
                     continue
                 }
@@ -689,13 +990,13 @@ extension CameraRecorder {
             return runs
         }
 
-        /// How long the last of frames at [times] is shown: as long as the gap before it, within a 30th of a second
+        /// How long the last of frames at [times] is shown: as long as the gap before it, within a 60th of a second
         /// and half a second (a 15th when it's the only one).
         static func lastLength(_ times: [Double]) -> Double {
             guard times.count >= 2 else { return 1.0 / 15 }
             let gap = times[times.count - 1] - times[times.count - 2]
             guard gap.isFinite else { return 1.0 / 15 }
-            return min(max(gap, 1.0 / 30), 0.5)
+            return min(max(gap, 1.0 / 60), 0.5)
         }
 
         /// How long [run] plays.
@@ -705,10 +1006,10 @@ extension CameraRecorder {
         }
 
         /// The longest run in [samples] (the later of two as long), when it plays for at least [atLeast] seconds.
-        static func pick<S: CameraRecorderSample>(_ samples: [S], atLeast: Double) -> [S]? {
+        static func pick<S: CameraRecorderSample>(_ samples: [S], atLeast: Double, maxGap: Double = .infinity) -> [S]? {
             var best: [S] = []
             var longest = 0.0
-            for run in runs(samples) {
+            for run in runs(samples, maxGap: maxGap) {
                 let s = seconds(run)
                 if s >= longest {
                     best = run
@@ -719,10 +1020,57 @@ extension CameraRecorder {
             return best
         }
 
+        /// The frame rates a clip may be written at (each a whole number of 600ths of a second a frame).
+        static let rates: [Double] = [10, 12, 15, 20, 24, 25, 30]
+
+        /// The frame rate frames at [times] are written at: the lowest of `rates` at or over their own (about) that
+        /// puts each at a slot of it near enough its own time (`slots`); nil when none does (each at its own time
+        /// then). The track's frame rate is read from its frames' times, so on a rate's slots players show that rate.
+        static func nominalRate(_ times: [Double], scale: Double) -> Double? {
+            guard times.count >= 3, let first = times.first, let last = times.last, last > first, scale > 0 else { return nil }
+            let measured = Double(times.count - 1) / (last - first)
+            guard measured.isFinite else { return nil }
+            for r in rates where r >= measured * 0.97 {
+                let slot = scale / r
+                guard slot == slot.rounded(), slots(times, fps: r) != nil else { continue }
+                return r
+            }
+            return nil
+        }
+
+        /// Frames at [times] on slots of [fps] from the first: each at the slot nearest its own time, a later slot
+        /// than the frame before; nil when any ends up further than 1.5 slots, or 60 ms, from its own time.
+        static func slots(_ times: [Double], fps: Double) -> [Int64]? {
+            guard let t0 = times.first, fps.isFinite, fps > 0 else { return nil }
+            let limit = min(1.5 / fps, 0.06)
+            var out: [Int64] = []
+            out.reserveCapacity(times.count)
+            for t in times {
+                let d = (t - t0) * fps
+                var k: Int64 = d.isFinite ? Int64(min(max(d, 0), 1e12).rounded()) : 0
+                if let p = out.last, k <= p { k = p + 1 }
+                let off = abs(Double(k) / fps - (t - t0))
+                guard off.isFinite, off <= limit else { return nil }
+                out.append(k)
+            }
+            return out
+        }
+
         /// Each of frames at [times] (in order) as a start and a length in ticks of [scale] a second, from zero:
-        /// starts always later than the one before, each lasting until the next, the last as `lastLength` says.
-        static func ticks(_ times: [Double], scale: Double) -> [(start: Int64, length: Int64)] {
+        /// starts always later than the one before, each lasting until the next, the last as `lastLength` says. On
+        /// [fps]'s slots when they fit (`slots`, and a slot is a whole number of ticks), else at their own times.
+        static func ticks(_ times: [Double], scale: Double, fps: Double? = nil) -> [(start: Int64, length: Int64)] {
             guard let t0 = times.first, scale.isFinite, scale > 0 else { return [] }
+            if let fps, fps > 0, (scale / fps).rounded() == scale / fps, let k = slots(times, fps: fps) {
+                let slot = Int64((scale / fps).rounded())
+                let tail = slot * Int64(max(1, min(lastLength(times) * fps, 1e6).rounded()))
+                var out: [(start: Int64, length: Int64)] = []
+                out.reserveCapacity(k.count)
+                for i in k.indices {
+                    out.append((start: k[i] * slot, length: i + 1 < k.count ? (k[i + 1] - k[i]) * slot : tail))
+                }
+                return out
+            }
             var starts: [Int64] = []
             starts.reserveCapacity(times.count)
             for t in times {

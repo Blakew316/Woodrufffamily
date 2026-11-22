@@ -979,7 +979,7 @@ final class NestAlerts {
         let early = CameraStreams.shared.moments(camera, since: start).filter { $0.at <= end }
         Task {
             let video = FileManager.default.temporaryDirectory.appendingPathComponent("eventvideo-\(short).mp4")
-            if let made = await CameraRecorder.clip(camera: camera, from: start, to: end, file: video) {
+            if let made = await CameraRecorder.clip(camera: camera, name: body, from: start, to: end, file: video) {
                 if !CameraHistory.hasClip(short) {
                     await CameraHistory.keep(key: short, camera: camera, title: title, at: when, picture: nil, clip: made.url)
                     let size = ((try? made.url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0) / 1024

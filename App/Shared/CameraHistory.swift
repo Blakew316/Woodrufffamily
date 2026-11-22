@@ -392,7 +392,9 @@ enum CameraHistoryStore {
     /// the event), kept here, so the camera's page has both without being opened first. Whether anything came.
     static func keepArriving(camera: String, key: String) async -> Bool {
         guard file(key, "jpg") != nil else { return false }
-        let until = Date().addingTimeInterval(18)
+        // (An event's clip is sixteen seconds from four before it, ready about fourteen after it: room for it to come
+        // within the half minute iOS gives a woken app.)
+        let until = Date().addingTimeInterval(26)
         var got = false
         var first = true
         var missed = 0
