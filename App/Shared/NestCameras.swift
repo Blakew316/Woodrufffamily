@@ -245,6 +245,10 @@ final class NestCameras {
         }
         let (d, resp) = try await URLSession.shared.data(for: r)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        // How far Google's clock is from this device's (its answer's Date): a stream's expiry is by Google's clock.
+        if let text = (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Date"), let server = Self.httpDate.date(from: text) {
+            clockAhead = server.timeIntervalSinceNow
+        }
         let json = (try? JSONSerialization.jsonObject(with: d) as? [String: Any]) ?? [:]
         if (200..<300).contains(code) { lastWorked = Date() }
         guard (200..<300).contains(code) else {
@@ -338,16 +342,34 @@ final class NestCameras {
     private var nextAny = Date.distantPast
     private var nextFor: [String: Date] = [:]
     private var backoff: [String: Double] = [:]
+    /// Google's own wait for a camera: after it refused a command (too many), or a hiccup of its own. It holds every
+    /// command for that camera, the open one's too (`nextFor` is only the gap that spaces the others out).
+    @ObservationIgnored private var holdFor: [String: Date] = [:]
+    /// Renewals of live streams waiting their turn: new starts for tiles wait behind them.
+    @ObservationIgnored private var urgent = 0
 
-    private func paced<T>(_ cam: String, _ op: () async throws -> T) async throws -> T {
+    /// [first]: a live stream's renewal, which goes ahead of new starts for tiles. [deadline]: the latest a refused one
+    /// may wait until (its stream ends soon after): from then it's tried every two seconds. [refused]: said after the
+    /// second refusal in a row, so the player can say why it's waiting.
+    private func paced<T>(_ cam: String, first: Bool = false, by deadline: Date? = nil, refused: (() -> Void)? = nil,
+                          _ op: () async throws -> T) async throws -> T {
         var busy = 0
+        var refusals = 0
+        if first { urgent += 1 }
+        defer { if first { urgent -= 1 } }
         while true {
             try Task.checkCancellation()
-            // The camera that's open goes first: it doesn't wait behind the tiles' starts and renewals (only its own
-            // turn, and Google's wait after a refusal).
+            // The camera that's open goes first, and so does a live stream's renewal: neither waits behind the tiles'
+            // starts, nor for the gap kept between two commands for the same camera (a camera closed and opened again
+            // straight away waited up to 8 s for it); only for Google's own wait after a refusal.
             let open = CameraStreams.shared.expanded == cam || CameraStreams.shared.full == cam || CameraStreams.shared.opening == cam
-            let wait = max(open ? .distantPast : nextAny, nextFor[cam] ?? .distantPast).timeIntervalSinceNow
-            if wait > 0 { try await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000)) ; continue }
+            let ahead = open || first
+            var gate = holdFor[cam] ?? .distantPast
+            if !ahead { gate = max(gate, nextAny, nextFor[cam] ?? .distantPast) }
+            let wait = gate.timeIntervalSinceNow
+            // A second at a time: a camera opened meanwhile stops waiting behind the others.
+            if wait > 0 { try await Task.sleep(nanoseconds: UInt64(min(wait, 1) * 1_000_000_000)); continue }
+            if !ahead, urgent > 0 { try await Task.sleep(nanoseconds: 250_000_000); continue }
             // Half a second between any two (a refusal is retried in seconds), longer for the same camera.
             nextAny = Date().addingTimeInterval(0.5)
             nextFor[cam] = Date().addingTimeInterval(8)
@@ -358,40 +380,73 @@ final class NestCameras {
             } catch is RateLimited {
                 // Google's refusals pass in seconds: try again soon (3, 6, 12… up to a minute), not after 40 s, and hold
                 // the other cameras back only briefly.
-                let b = min(60, (backoff[cam] ?? 1.5) * 2)
+                refusals += 1
+                var b = min(60, (backoff[cam] ?? 1.5) * 2)
                 backoff[cam] = b
+                // A renewal never waits past its stream's end: up to then, then every two seconds.
+                if let deadline {
+                    let left = deadline.timeIntervalSinceNow
+                    b = left > 2 ? min(b, left) : 2
+                }
                 let who = cameras.first(where: { $0.id == cam })?.name ?? cam
                 Logger(subsystem: "com.woodruff.family", category: "camera").notice("Google refused a camera command (too many): \(who, privacy: .public) waits \(Int(b), privacy: .public) s")
-                nextFor[cam] = Date().addingTimeInterval(b)
+                holdFor[cam] = Date().addingTimeInterval(b)
                 nextAny = Date().addingTimeInterval(3)
+                if refusals >= 2 { refused?() }
             } catch is Busy {
                 // A couple of quick retries; after that the player starts over with a fresh offer.
                 busy += 1
                 if busy >= 3 { throw Busy() }
-                nextFor[cam] = Date().addingTimeInterval(Double(busy) * 4)
+                holdFor[cam] = Date().addingTimeInterval(Double(busy) * 4)
             }
         }
     }
 
-    func startStream(_ cam: Camera, offer: String) async throws -> (answer: String, session: String) {
-        let r = try await paced(cam.id) {
+    /// How many seconds Google's clock is ahead of this device's (from its last answer's Date header).
+    @ObservationIgnored private var clockAhead: TimeInterval = 0
+    private static let httpDate: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "GMT")
+        f.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        return f
+    }()
+
+    /// When a stream Google started or renewed ends ([results]' expiresAt, RFC 3339), by this device's clock; nil when
+    /// it doesn't say, or says something no stream lasts (it's about five minutes).
+    private func expiry(_ results: [String: Any]) -> Date? {
+        guard let text = results["expiresAt"] as? String, !text.isEmpty else { return nil }
+        // Its fraction of a second (any number of digits) is left out: a second either way changes nothing here.
+        let plain = text.replacingOccurrences(of: #"\.\d+"#, with: "", options: .regularExpression)
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        guard let google = f.date(from: plain) else { return nil }
+        let here = google.addingTimeInterval(-clockAhead)
+        return (20...900).contains(here.timeIntervalSinceNow) ? here : nil
+    }
+
+    /// [refused]: Google refused it twice in a row (it's still being tried).
+    func startStream(_ cam: Camera, offer: String, refused: (() -> Void)? = nil) async throws -> (answer: String, session: String, expires: Date?) {
+        let r = try await paced(cam.id, refused: refused) {
             try await call("POST", "\(cam.id):executeCommand", [
                 "command": "sdm.devices.commands.CameraLiveStream.GenerateWebRtcStream", "params": ["offerSdp": offer],
             ])
         }
         let res = r["results"] as? [String: Any] ?? [:]
         guard let a = res["answerSdp"] as? String, let s = res["mediaSessionId"] as? String else { throw OAuthRelay.Failure.refused("The camera didn’t answer.") }
-        return (a, s)
+        return (a, s, expiry(res))
     }
 
-    func extend(_ cam: Camera, session: String) async -> String? {
-        let r = try? await paced(cam.id) {
+    /// [expires]: when the stream ends without it. [live]: the stream is playing (its renewal goes ahead of new starts).
+    func extend(_ cam: Camera, session: String, expires: Date? = nil, live: Bool = false) async -> (session: String, expires: Date?)? {
+        let r = try? await paced(cam.id, first: live, by: expires.map { $0.addingTimeInterval(-10) }) {
             try await call("POST", "\(cam.id):executeCommand", [
                 "command": "sdm.devices.commands.CameraLiveStream.ExtendWebRtcStream", "params": ["mediaSessionId": session],
             ])
         }
         guard let r else { return nil }
-        return ((r["results"] as? [String: Any])?["mediaSessionId"] as? String) ?? session
+        let res = r["results"] as? [String: Any] ?? [:]
+        return ((res["mediaSessionId"] as? String) ?? session, expiry(res))
     }
 }
 
@@ -484,6 +539,10 @@ final class CameraStreams {
     @ObservationIgnored private var heldBack: [String] = []
     /// How many tiles and big views show each camera now (only those are started again on coming back).
     @ObservationIgnored private var shownCount: [String: Int] = [:]
+    #if os(iOS)
+    /// iPhone: the tiles' Google streams that are live are paused only once a camera has stayed open this long.
+    @ObservationIgnored private var holdingBack: Task<Void, Never>?
+    #endif
 
     /// Lets every stream go and forgets them (signed out).
     func reset() {
@@ -587,6 +646,10 @@ final class CameraStreams {
         if LivePlayer.nativeEnabled { NativeRTC.prewarm() }
         #endif
         warm(id)
+        #if os(iOS)
+        // One already showing the Mac's picture on its tile starts Google's stream now; the tiles behind slow down.
+        rethink()
+        #endif
     }
 
     /// The camera's view is up (it starts and focuses its own stream).
@@ -605,11 +668,15 @@ final class CameraStreams {
         let cam = NestCameras.shared.cameras.first { $0.id == id }
             ?? NestCameras.Camera(id: id, name: "Camera", room: nil, doorbell: false, webRTC: true)
         guard cam.webRTC, cam.online else { return }
+        #if os(iOS)
+        // An alert arriving while the Mac Studio's pictures come: none of Google's commands is spent ahead of a tap that
+        // may never come, since the Mac's picture is there the moment the camera opens. (A tapped one still starts
+        // Google's stream at once, `openFromAlert`, and so does any alert while the Mac's pictures don't come.)
+        if opening != id, ShareFeed.answering { return }
+        #endif
         let p = player(cam)
-        if !p.isRunning {
-            if status[id] != "Live", askedAt[id] == nil { askedAt[id] = Date() }
-            p.start()
-        }
+        // (Marked as warming before it starts: the iPhone's player starts Google's stream for a camera nobody is
+        // looking at only when it's warming.)
         warmEnds[id]?.cancel()
         warmEnds[id] = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
@@ -619,6 +686,10 @@ final class CameraStreams {
                   !self.grabbing.contains(id), self.expanded != id, self.full != id, self.opening != id else { return }
             p.pause()
             if self.status[id] != "Offline" { self.status[id] = "Paused" }
+        }
+        if !p.isRunning {
+            if status[id] != "Live", askedAt[id] == nil { askedAt[id] = Date() }
+            p.start()
         }
     }
 
@@ -712,9 +783,11 @@ final class CameraStreams {
         if let p = players[cam.id] { return p }
         let p = LivePlayer(camera: cam)
         p.onStatus = { [weak self] s in
-            withAnimation(.smooth) { self?.status[cam.id] = s }
+            // Only a change: every tile reads the statuses, and each one set redraws them all.
+            guard let self, self.status[cam.id] != s else { return }
+            withAnimation(.smooth) { self.status[cam.id] = s }
             // How long the first camera took to go live (Settings → General → Speed).
-            if s == "Live", let t = self?.askedAt.removeValue(forKey: cam.id) { Timings.note("Camera", since: t) }
+            if s == "Live", let t = self.askedAt.removeValue(forKey: cam.id) { Timings.note("Camera", since: t) }
         }
         players[cam.id] = p
         return p
@@ -733,6 +806,11 @@ final class CameraStreams {
         // A tile coming on screen behind a camera that's open (or being opened from an alert) waits, as `focus` has
         // the others wait: the open camera has the phone's bandwidth and Google's commands to itself.
         if let f = expanded ?? opening, f != cam.id, cam.online {
+            #if os(iOS)
+            // The Mac Studio's picture costs none of Google's commands: the tile shows it (its player starts no Google
+            // stream while another camera is open).
+            if ShareFeed.configured, !ShareFeed.isDown { p.start(); return }
+            #endif
             if p.isRunning { p.pause() }
             if !heldBack.contains(cam.id) { heldBack.append(cam.id) }
             if status[cam.id] != "Offline" { status[cam.id] = "Paused" }
@@ -765,7 +843,20 @@ final class CameraStreams {
     /// iPhone: a camera opened over Home. The other streams pause meanwhile (their tiles are behind it), so this
     /// one has the phone's bandwidth and Google's camera commands to itself.
     func focus(_ id: String) {
-        #if os(iOS) || os(tvOS)
+        #if os(iOS)
+        // iPhone: a tile showing the Mac Studio's picture has nothing to pause (it only slows down). Of the tiles on
+        // Google's streams, those not live yet wait at once; the live ones only if the camera stays open half a minute
+        // (a quick look and back found every tile starting again, a command to Google each).
+        holdingBack?.cancel()
+        for (k, p) in players where k != id && p.isRunning && p.usesGoogle && !p.googleLive { holdBack(k, p) }
+        holdingBack = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 30_000_000_000)
+            guard let self, !Task.isCancelled, self.expanded == id || self.full == id else { return }
+            self.holdingBack = nil
+            for (k, p) in self.players where k != id && p.isRunning && p.usesGoogle { self.holdBack(k, p) }
+        }
+        rethink()
+        #elseif os(tvOS)
         for (k, p) in players where k != id && p.isRunning {
             p.pause()
             heldBack.append(k)
@@ -774,8 +865,45 @@ final class CameraStreams {
         #endif
     }
 
+    #if os(iOS)
+    /// A tile's Google stream waits while a camera is open over it.
+    private func holdBack(_ k: String, _ p: LivePlayer) {
+        p.pause()
+        if !heldBack.contains(k) { heldBack.append(k) }
+        if status[k] != "Offline" { status[k] = "Paused" }
+    }
+
+    /// iPhone: each camera's player looks again at what it should show (a camera opened or closed over it).
+    private func rethink() {
+        for p in players.values where p.isRunning { p.reconsiderNow() }
+    }
+
+    /// iPhone: whether [id]'s player may start a Google stream now (each start is one of the few camera commands Google
+    /// allows the family a minute): for the camera that's open, and for a tile on screen, or one warming for an alert,
+    /// that no open camera covers, while the app is in use.
+    func mayStartGoogle(_ id: String) -> Bool {
+        if isOpenLarge(id) { return true }
+        guard backgroundAt == nil, !behindOpenCamera(id) else { return false }
+        return isShown(id) || warmEnds[id] != nil
+    }
+
+    /// [id] is open in the big view, or being opened from a tapped alert.
+    func isOpenLarge(_ id: String) -> Bool { expanded == id || full == id || opening == id }
+
+    /// A tile or the big view shows [id] now.
+    func isShownNow(_ id: String) -> Bool { isShown(id) }
+
+    /// [id] is behind a camera that's open (or being opened from an alert).
+    func isBehind(_ id: String) -> Bool { behindOpenCamera(id) }
+    #endif
+
     /// It closed: the tiles' streams start again (if Home is still showing them).
     func unfocus() {
+        #if os(iOS)
+        holdingBack?.cancel(); holdingBack = nil
+        // The camera that closed goes back to the Mac's picture on its tile; the others speed up again.
+        defer { rethink() }
+        #endif
         let back = heldBack
         heldBack = []
         guard watching > 0 else { return }
@@ -791,6 +919,9 @@ final class CameraStreams {
             if seconds > 0 { try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)) }
             guard let self else { return }
             for (k, p) in self.players where p.isRetrying && !self.behindOpenCamera(k) { p.start() }
+            #if os(iOS)
+            for p in self.players.values { p.nudgeShare() }
+            #endif
         }
         #endif
     }
@@ -823,6 +954,10 @@ final class CameraStreams {
         guard let p = players[id], p.isLive else { return nil }
         return await p.frameJPEG(maxSide: maxSide)
     }
+
+    /// When the camera's live stream last sent a frame (its native player's), nil when it isn't live or that isn't
+    /// known (the web page's): how old the camera share's pictures of it are.
+    func frameTime(_ id: String) -> Date? { players[id]?.lastFrameTime }
 
     /// [maxSide]: how large a picture is wanted. A large one (an alert's, which is cut close on its subject) isn't
     /// taken in the stream's first second: a stream starts small and coarse and takes a few seconds to reach the
@@ -910,6 +1045,9 @@ final class CameraStreams {
         if let id {
             let n = (shownCount[id] ?? 0) - 1
             shownCount[id] = n > 0 ? n : nil
+            #if os(iOS)
+            if n <= 0 { players[id]?.reconsiderNow() }
+            #endif
         }
         watching = max(0, watching - 1)
         guard watching == 0 else { return }
@@ -1630,6 +1768,11 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
     private var renew: Task<Void, Never>?
     private var retry: Task<Void, Never>?
     private var watchdog: Task<Void, Never>?
+    /// From each start until its offer is made (`watchOffer`).
+    private var offerWatch: Task<Void, Never>?
+    /// When Google's stream ends unless it's renewed (its start's and each renewal's answer say), and the wait for it.
+    private var expiresAt: Date?
+    private var expiry: Task<Void, Never>?
     /// While it's live: whether the picture keeps coming (`watchFrames`).
     private var frameWatch: Task<Void, Never>?
     private var failures = 0
@@ -1641,11 +1784,34 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
     /// closed its connection) isn't taken for this one's.
     private var starts = 0
     private static let log = Logger(subsystem: "com.woodruff.family", category: "camera")
-    var isRunning: Bool { running }
+    var isRunning: Bool {
+        #if os(iOS)
+        return wanted || running
+        #else
+        return running
+        #endif
+    }
+    /// Google's stream runs, or waits to try again.
+    var usesGoogle: Bool { running || retry != nil }
+    /// Google's stream is live.
+    var googleLive: Bool { live }
     /// It failed and is waiting to try again (`reconnect`): whoever keeps it playing leaves it to that.
     var isRetrying: Bool { retry != nil }
     /// When the stream last started.
     var lastStart: Date? { startedAt }
+
+    /// What Google's stream says of itself. iPhone and iPad: put together with how the Mac Studio's picture stands, and
+    /// looked at again (`reconsider`) a moment later, never from inside the change that said it.
+    private func say(_ s: String) {
+        #if os(iOS)
+        googleSaid = s
+        guard wanted else { return }
+        publish(Date())
+        reconsiderSoon()
+        #else
+        onStatus?(s)
+        #endif
+    }
 
     /// When each step of the current start happened (for the breakdown of the first camera each launch).
     private var marks: [String: Date] = [:]
@@ -1687,8 +1853,27 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
         #endif
     }
 
-    /// Starts the stream unless it's already running.
+    /// Starts the stream unless it's already running. iPhone and iPad: the camera is wanted on screen, and what plays
+    /// (the Mac Studio's picture, Google's stream, or both) is worked out from there (`reconsider`).
     func start() {
+        #if os(iOS)
+        if !wanted {
+            wanted = true
+            said = nil
+            shareFreshSince = nil
+            ticking()
+        } else if retry != nil {
+            // Asked again while Google's stream waits to try again (the network came back): it tries now, if wanted.
+            retry?.cancel(); retry = nil
+        }
+        reconsider()
+        #else
+        beginGoogle()
+        #endif
+    }
+
+    /// Google's stream starts, unless it's already running.
+    private func beginGoogle() {
         guard !running else { return }
         retry?.cancel(); retry = nil
         running = true
@@ -1696,8 +1881,13 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
         starts += 1
         startedAt = Date()
         marks = [:]
+        expiresAt = nil
+        #if os(iOS)
+        rtcFirstSeen = nil
+        #endif
         stage("start")
-        onStatus?(offline ? "Offline" : "Starting…")
+        say(offline ? "Offline" : "Starting…")
+        watchOffer()
         // A connection of the other player's goes first: one that dropped is left open for the next start to close
         // (`reconnect`), and only the same player's start closes it. (Left open, the page's would also have spoken for
         // the native player: its "failed" taken for the native one's.)
@@ -1757,7 +1947,7 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
         show(native: false)
         work?.cancel(); renew?.cancel(); watchdog?.cancel()
         session = nil
-        if running { running = false; start() }
+        if running { running = false; beginGoogle() }
     }
 
     /// Which picture the stage shows.
@@ -1782,20 +1972,47 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
     /// Starts over with a fresh stream.
     func restart() { pause(); start() }
 
-    /// Lets the stream go without a command to Google (it ends by itself within five minutes).
+    /// Google's stream alone starts over (iPhone and iPad: if it's still wanted).
+    private func restartGoogle() {
+        stopGoogle()
+        #if os(iOS)
+        reconsider()
+        #else
+        beginGoogle()
+        #endif
+    }
+
+    /// Lets the stream go without a command to Google (it ends by itself within five minutes). iPhone and iPad: the
+    /// Mac's picture stops coming too (its last stays on the stage).
     func pause() {
+        #if os(iOS)
+        if wanted { openEnded(Date()) }
+        wanted = false
+        tick?.cancel(); tick = nil
+        madeShare?.stop()
+        shareFreshSince = nil
+        said = nil
+        #endif
+        stopGoogle()
+    }
+
+    /// Google's stream let go (without a command to Google).
+    private func stopGoogle() {
         // Dropped and waiting to try again: `reconnect` leaves its connection for the next start to close, and none comes
         // now. Closed here too, or it stayed open (still gathering, and one only "disconnected" could even come back and
         // play into a view nobody sees) until the camera next started.
         let waiting = !running && retry != nil
         retry?.cancel(); retry = nil
         watchdog?.cancel(); watchdog = nil
+        offerWatch?.cancel(); offerWatch = nil
+        expiry?.cancel(); expiry = nil
         if waiting { closeConnection() }
         guard running else { return }
         running = false
         live = false
         work?.cancel(); renew?.cancel(); nativeWatch?.cancel(); stills?.cancel(); frameWatch?.cancel()
         session = nil
+        expiresAt = nil
         closeConnection()
     }
 
@@ -1826,8 +2043,12 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
         guard running else { return }
         running = false
         live = false
-        work?.cancel(); renew?.cancel(); watchdog?.cancel(); frameWatch?.cancel()
+        work?.cancel(); renew?.cancel(); watchdog?.cancel(); frameWatch?.cancel(); offerWatch?.cancel(); expiry?.cancel()
         session = nil
+        expiresAt = nil
+        #if os(iOS)
+        rtcFirstSeen = nil
+        #endif
         failures += 1
         stage("reconnecting (failure \(failures))")
         // Quick at first (a passing hiccup), slower if it keeps failing: 1, 3, 6, 12, 24 seconds, then a minute.
@@ -1837,7 +2058,50 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
         retry = Task { [weak self] in
             try? await Task.sleep(nanoseconds: wait * 1_000_000_000)
             guard !Task.isCancelled else { return }
-            self?.start()
+            self?.retryGoogle()
+        }
+    }
+
+    /// The wait after a failure is over: Google's stream starts again (iPhone and iPad: if it's still wanted).
+    private func retryGoogle() {
+        #if os(iOS)
+        retry = nil
+        reconsider()
+        #else
+        start()
+        #endif
+    }
+
+    /// A start whose offer never comes (the page's script stuck, the native engine not answering) is tried again after
+    /// 12 s, the native player handing over to the web page if it has never played this camera: never "Starting…" for
+    /// good with nothing happening.
+    private func watchOffer() {
+        offerWatch?.cancel()
+        let mine = starts
+        offerWatch = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 12_000_000_000)
+            guard let self, !Task.isCancelled, self.running, self.starts == mine, self.marks["offer ready"] == nil else { return }
+            Self.log.notice("\(self.camera.name, privacy: .public): no offer 12 s after the start: started again")
+            if self.usingNative, !self.nativeWorked { self.fallBack("no offer in 12 s"); return }
+            self.say("Reconnecting…")
+            self.reconnect()
+        }
+    }
+
+    /// Google's stream ends at its expiry unless it's renewed first: one that gets there unrenewed (its renewals refused
+    /// again and again) starts over right then, rather than once 20 s without a picture have shown it stopped.
+    private func watchExpiry() {
+        expiry?.cancel(); expiry = nil
+        guard let end = expiresAt else { return }
+        let mine = starts
+        expiry = Task { [weak self] in
+            let wait = end.timeIntervalSinceNow
+            if wait > 0 { try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000)) }
+            guard let self, !Task.isCancelled, self.running, self.starts == mine,
+                  let e = self.expiresAt, e.timeIntervalSinceNow < 0.5 else { return }
+            Self.log.notice("\(self.camera.name, privacy: .public): Google's stream ran out before it was renewed: started again")
+            self.stage("ran out unrenewed")
+            self.restartGoogle()
         }
     }
 
@@ -1846,7 +2110,7 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
         Task { @MainActor in
             self.pageLoaded = false
             guard self.running else { return }
-            self.onStatus?("Reconnecting…")
+            self.say("Reconnecting…")
             self.reconnect()
         }
     }
@@ -1882,14 +2146,25 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
                 let quiet = Date().timeIntervalSince(max(self.native.lastFrameAt, liveAt))
                 guard quiet > 20 else { continue }
                 Self.log.notice("\(self.camera.name, privacy: .public): no picture for \(Int(quiet), privacy: .public) s while live: started again")
-                self.onStatus?("Reconnecting…")
+                self.say("Reconnecting…")
                 self.reconnect()
                 return
             }
         }
     }
 
-    var isLive: Bool { live }
+    var isLive: Bool {
+        #if os(iOS)
+        return live || CameraPlan.isFresh(shareShot, now: Date())
+        #else
+        return live
+        #endif
+    }
+
+    #if os(macOS)
+    /// When the native player's latest frame came, while it's live (nil from the web page: it doesn't say).
+    var lastFrameTime: Date? { usingNative && live ? native.lastFrameAt : nil }
+    #endif
 
     /// The video's current frame as a JPEG at most 480 pixels across, drawn into a canvas in the page (a snapshot of
     /// the web view can miss the video). Nil before the first frame.
@@ -1945,12 +2220,12 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
             // camera, a failure is the network's: it starts again, below, as any other does.)
             if body == "failed", usingNative, !live, !nativeWorked { fallBack("failed"); return }
             if body != "Live" && body != "Starting…" { stage("\(usingNative ? "native" : "web"): \(body)") }
-            if body == "failed" { onStatus?("Reconnecting…"); reconnect(); return }
+            if body == "failed" { say("Reconnecting…"); reconnect(); return }
             if body == "Live" {
                 stage(usingNative ? "live (native)" : "live")
                 reportBreakdown()
                 if usingNative { nativeWorked = true; webFor = 600 }
-                live = true; failures = 0; offline = false; watchdog?.cancel(); nativeWatch?.cancel(); keepStills(); watchFrames()
+                live = true; failures = 0; offline = false; watchdog?.cancel(); nativeWatch?.cancel(); offerWatch?.cancel(); keepStills(); watchFrames()
                 if !usingNative && soundOn { web.evaluateJavaScript("setMuted(false)") }
             }
             // While it's known offline, the page's "Starting…" doesn't replace "Offline".
@@ -1965,7 +2240,7 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
                     self.reconnect()
                 }
             }
-            onStatus?(body)
+            say(body)
             return
         }
         guard running else { return }
@@ -1973,17 +2248,25 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
         work = Task { [weak self] in
             guard let self else { return }
             do {
-                if !self.offline { self.onStatus?("Starting…") }
+                if !self.offline { self.say("Starting…") }
                 self.stage("offer ready")
-                let (answer, s) = try await NestCameras.shared.startStream(self.camera, offer: body)
+                #if os(iOS)
+                // Refused twice in a row (Google allows the family only so many camera commands a minute): said, while
+                // it's tried again.
+                let refused: (() -> Void)? = { [weak self] in self?.say(LivePlayer.googleBusy) }
+                #else
+                let refused: (() -> Void)? = nil
+                #endif
+                let (answer, s, expires) = try await NestCameras.shared.startStream(self.camera, offer: body, refused: refused)
                 self.stage("Google answered")
                 #if os(macOS)
                 NetworkExhaustion.worked()
                 #endif
                 guard self.running, !Task.isCancelled else { return }
                 self.offline = false
-                self.onStatus?("Starting…")
+                self.say("Starting…")
                 self.session = s
+                self.expiresAt = expires
                 let js = (try? String(data: JSONSerialization.data(withJSONObject: [answer]), encoding: .utf8)) ?? "[\"\"]"
                 if self.usingNative {
                     do { try await self.native.answer(answer) } catch {
@@ -2000,7 +2283,7 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
                         guard let self, !Task.isCancelled, self.running, self.usingNative, !self.live else { return }
                         if self.nativeWorked {
                             self.stage("native: not live 8 s after Google answered")
-                            self.onStatus?("Reconnecting…")
+                            self.say("Reconnecting…")
                             self.reconnect()
                             return
                         }
@@ -2015,14 +2298,14 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
                 self.watchdog = Task { [weak self] in
                     try? await Task.sleep(nanoseconds: 15_000_000_000)
                     guard let self, !Task.isCancelled, self.running, !self.live else { return }
-                    self.onStatus?("Reconnecting…")
+                    self.say("Reconnecting…")
                     self.reconnect()
                 }
             } catch is CancellationError {
             } catch is NestCameras.Offline {
                 // Off or off the Wi‑Fi: say so (no spinner) and look again in a minute.
                 self.offline = true
-                self.onStatus?("Offline")
+                self.say("Offline")
                 self.reconnect(after: 60)
             } catch {
                 // Let go by a pause or a restart (its request to Google is cancelled with it): nothing failed, and the
@@ -2035,7 +2318,7 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
                 #if os(macOS)
                 NetworkExhaustion.failed(error)
                 #endif
-                self.onStatus?(m.contains("Connect") || m.contains("refused access") ? m : "Reconnecting…")
+                self.say(m.contains("Connect") || m.contains("refused access") ? m : "Reconnecting…")
                 if m.contains("Connect") { self.pause(); return }   // signed out: wait for a new sign-in
                 self.reconnect()
             }
@@ -2044,6 +2327,7 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
 
     private func keepAlive() {
         renew?.cancel()
+        watchExpiry()
         renew = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 210_000_000_000)   // 3½ minutes, inside Google's five
@@ -2054,19 +2338,262 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
                 // looked at again next time.
                 if !self.usingNative, Self.nativeEnabled, let until = self.webUntil, Date() >= until, !self.openLarge {
                     Self.log.notice("\(self.camera.name, privacy: .public): the native player again, after the web player's while")
-                    self.restart()
+                    self.restartGoogle()
                     return
                 }
-                let next = await NestCameras.shared.extend(self.camera, session: s)
+                // (A live stream's renewal goes ahead of new starts, and its retries never wait past its end.)
+                let next = await NestCameras.shared.extend(self.camera, session: s, expires: self.expiresAt, live: self.live)
                 // Let go meanwhile (a pause, or a restart that has begun a new start): not a failure to start again for.
                 guard !Task.isCancelled else { return }
-                if let next { self.session = next } else { self.reconnect(); return }
+                if let next {
+                    self.session = next.session
+                    self.expiresAt = next.expires
+                    self.watchExpiry()
+                } else { self.reconnect(); return }
             }
         }
     }
 
     /// Open in the big view, or filling the Mac's window: someone is watching it.
     private var openLarge: Bool { CameraStreams.shared.expanded == camera.id || CameraStreams.shared.full == camera.id }
+
+    #if os(iOS)
+    // MARK: The Mac Studio's picture (iPhone and iPad)
+
+    /// Said while Google refuses this camera's start (too many commands): it's still being tried.
+    static let googleBusy = "Google is busy · trying again"
+
+    /// The Mac Studio's pictures of this camera (its camera share), made when first wanted.
+    private var madeShare: ShareFeed?
+    private var share: ShareFeed {
+        if let s = madeShare { return s }
+        let s = ShareFeed(camera: camera.id)
+        s.rate = { [weak self] tail in
+            guard let self else { return ShareFeed.Rate(fps: 2, side: 640) }
+            let streams = CameraStreams.shared
+            let r = CameraPlan.rate(open: self.isOpen, shown: streams.isShownNow(self.camera.id),
+                                    behind: streams.isBehind(self.camera.id), tailscale: tail)
+            return ShareFeed.Rate(fps: r.fps, side: r.side)
+        }
+        s.onPicture = { [weak self] p in self?.sharePicture(p) }
+        s.onDown = { [weak self] _ in self?.reconsider() }
+        madeShare = s
+        return s
+    }
+    /// Someone shows this camera (from `start` until `pause`): what plays is worked out from there.
+    private var wanted = false
+    /// When the Mac's picture on the stage was taken (by this device's clock).
+    private var shareShot: Date?
+    /// Since when the Mac's pictures have been fresh without a break, and when a fresh one last came.
+    private var shareFreshSince: Date?
+    private var lastFreshArrival: Date?
+    /// When the Mac's picture stream was last started.
+    private var shareTryingSince: Date?
+    /// When a picture of the Mac's was last kept as the camera's still.
+    private var shareKeptAt: Date?
+    /// What Google's stream last said of itself, and what was last said for the camera.
+    private var googleSaid = "Starting…"
+    private var said: String?
+    /// Twice a second while wanted (four times while open): what's fresh changes with time alone.
+    private var tick: Task<Void, Never>?
+    private var lookSoon = false
+    private var reconsidering = false
+    /// Google's picture: when this connection's first frame was seen, and when its latest came.
+    private var rtcFirstSeen: Date?
+    private var rtcLastShot: Date?
+    /// Open in the big view: since when, and how soon each picture came (this device's diagnostics, which the Macs' log
+    /// gathers).
+    private var openedAt: Date?
+    private var firstPicture: (seconds: Double, from: String)?
+    private var googleUpAfter: Double?
+    private var lastStats: (fps: Double, freezes: Int, frozen: Double, dropped: Int)?
+    private var statsAt = Date.distantPast
+
+    /// Open in the big view, or being opened from a tapped alert.
+    private var isOpen: Bool { CameraStreams.shared.isOpenLarge(camera.id) }
+
+    /// A camera was opened or closed (over this one, or this one): it looks again now.
+    func reconsiderNow() { reconsider() }
+
+    /// The network came back: the Mac's pictures are asked for again now, if they were waiting to.
+    func nudgeShare() { madeShare?.nudge() }
+
+    private func ticking() {
+        tick?.cancel()
+        tick = Task { [weak self] in
+            while !Task.isCancelled {
+                let quick = self?.isOpen ?? false
+                try? await Task.sleep(nanoseconds: quick ? 250_000_000 : 500_000_000)
+                guard let self, !Task.isCancelled, self.wanted else { return }
+                self.reconsider()
+                self.sampleStats()
+            }
+        }
+    }
+
+    private func reconsiderSoon() {
+        guard !lookSoon else { return }
+        lookSoon = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.lookSoon = false
+            self.reconsider()
+        }
+    }
+
+    /// The Mac's newest picture (decoded off the main thread): onto the stage, and what plays is looked at again.
+    private func sharePicture(_ p: ShareFeed.Picture) {
+        guard wanted else { return }
+        let now = Date()
+        surface.setShare(p.image)
+        shareShot = p.shot
+        if CameraPlan.isFresh(p.shot, now: now) {
+            lastFreshArrival = now
+            if shareFreshSince == nil { shareFreshSince = now }
+            keepShareStill(p, now: now)
+        } else {
+            shareFreshSince = nil
+        }
+        reconsider()
+    }
+
+    /// What plays and what shows, worked out afresh from what's true now (`CameraPlan`): the Mac's picture alone on a
+    /// tile while it's fresh, Google's stream when it isn't; in the big view Google's at once, the Mac's until it's up.
+    private func reconsider() {
+        guard wanted, !reconsidering else { return }
+        reconsidering = true
+        defer { reconsidering = false }
+        let now = Date()
+        let streams = CameraStreams.shared
+        let open = isOpen
+        noteOpen(open, now)
+        if !CameraPlan.isFresh(shareShot, now: now) { shareFreshSince = nil }
+        let rtc = rtcPicture(now)
+        var f = CameraPlan.Facts()
+        f.open = open
+        f.mayStartGoogle = camera.online && streams.mayStartGoogle(camera.id)
+        f.shareConfigured = ShareFeed.configured
+        f.shareDown = (madeShare?.down ?? false) || ShareFeed.isDown
+        f.shareShot = shareShot
+        f.shareFreshSince = shareFreshSince
+        f.lastFreshArrival = lastFreshArrival
+        f.shareTryingSince = shareTryingSince
+        f.googleActive = usesGoogle
+        f.rtcUp = rtc.up
+        f.rtcShot = rtc.shot
+        let plan = CameraPlan.decide(f, now: now)
+        if plan.share {
+            if madeShare?.isRunning == true { share.checkRate() } else { shareTryingSince = now; share.start() }
+        } else if madeShare?.isRunning == true {
+            share.stop()
+        }
+        if plan.google, !usesGoogle { beginGoogle() } else if !plan.google, usesGoogle { stopGoogle() }
+        surface.shareShown = plan.showShare
+        noteFirstPicture(plan, rtc.up, now)
+        publish(now)
+    }
+
+    /// Whether Google's picture is on screen and still coming (the native player's frames; the web page says only
+    /// whether it's connected), and when its latest came.
+    private func rtcPicture(_ now: Date) -> (up: Bool, shot: Date?) {
+        guard running else { return (false, rtcLastShot) }
+        if usingNative {
+            let at = native.lastFrameAt
+            guard let started = startedAt, at > started else { return (false, rtcLastShot) }
+            rtcLastShot = at
+            if rtcFirstSeen == nil { rtcFirstSeen = now }
+            // (Its first frame is drawn a moment after it comes.)
+            let drawn = rtcFirstSeen.map { now.timeIntervalSince($0) >= 0.2 } ?? false
+            return (live && drawn && now.timeIntervalSince(at) < 2, at)
+        }
+        guard live else { return (false, rtcLastShot) }
+        if rtcFirstSeen == nil { rtcFirstSeen = now }
+        rtcLastShot = now
+        return (rtcFirstSeen.map { now.timeIntervalSince($0) >= 0.8 } ?? false, now)
+    }
+
+    /// What the tile and the big view say (only a change is passed on).
+    private func publish(_ now: Date) {
+        let s = CameraPlan.status(shareFresh: CameraPlan.isFresh(shareShot, now: now), google: usesGoogle ? googleSaid : nil,
+                                  shareRunning: madeShare?.isRunning == true, hadFresh: lastFreshArrival != nil)
+        guard s != said else { return }
+        said = s
+        onStatus?(s)
+    }
+
+    /// The Mac's picture kept as the camera's still (its tile next time, and the TVs & Cameras widget), a few seconds in
+    /// and then every two minutes, as Google's is (`keepStills`, which keeps it instead while Google's is live).
+    private func keepShareStill(_ p: ShareFeed.Picture, now: Date) {
+        guard !live, let since = shareTryingSince, now.timeIntervalSince(since) >= 4 else { return }
+        if let k = shareKeptAt, now.timeIntervalSince(k) < 120 { return }
+        shareKeptAt = now
+        let cam = camera, jpeg = p.jpeg
+        CameraStreams.shared.keepStill(cam, jpeg, image: UIImage(cgImage: p.image))
+        // The widgets' copy is written off the main thread (`saveStill`).
+        Task.detached(priority: .utility) {
+            let now = PhoneWidgetShare.saveCamera(id: cam.id, name: cam.name, doorbell: cam.doorbell, jpeg: jpeg)
+            await MainActor.run { if now { PhoneWidgetSync.reloadCameras() } else { PhoneWidgetSync.camerasChanged() } }
+        }
+    }
+
+    // The big view's lines in the diagnostics.
+
+    private func noteOpen(_ open: Bool, _ now: Date) {
+        if open {
+            guard openedAt == nil else { return }
+            openedAt = now
+            firstPicture = nil
+            googleUpAfter = nil
+            lastStats = nil
+            statsAt = now
+            return
+        }
+        openEnded(now)
+    }
+
+    /// The first picture the big view showed (the Mac's or Google's), and when Google's came up.
+    private func noteFirstPicture(_ plan: CameraPlan, _ rtcUp: Bool, _ now: Date) {
+        guard let at = openedAt else { return }
+        if rtcUp, googleUpAfter == nil { googleUpAfter = now.timeIntervalSince(at) }
+        guard firstPicture == nil else { return }
+        let from: String
+        if plan.showShare, CameraPlan.isFresh(shareShot, now: now) { from = "Mac" }
+        else if rtcUp, !plan.showShare { from = "Google" }
+        else { return }
+        let seconds = max(0, now.timeIntervalSince(at))
+        firstPicture = (seconds, from)
+        Diagnostics.shared.noteTiming("\(camera.name): opened, first picture " + String(format: "%.1f", seconds) + " s (\(from))")
+    }
+
+    /// Closed: how it played, for one open ten seconds or more.
+    private func openEnded(_ now: Date) {
+        guard let at = openedAt else { return }
+        openedAt = nil
+        let seconds = now.timeIntervalSince(at)
+        if firstPicture == nil {
+            Diagnostics.shared.noteTiming("\(camera.name): opened, no picture in " + String(format: "%.1f", seconds) + " s")
+        }
+        guard seconds >= 10 else { return }
+        var line = "\(camera.name): open \(Int(seconds)) s"
+        if let f = firstPicture { line += ", first picture " + String(format: "%.1f", f.seconds) + " s (\(f.from))" }
+        line += googleUpAfter.map { ", live " + String(format: "%.1f", $0) + " s (Google)" } ?? ", not live (Google)"
+        if let st = lastStats {
+            line += ", freezes \(st.freezes) (" + String(format: "%.1f", st.frozen) + " s), fps " + String(format: "%.1f", st.fps)
+        }
+        Diagnostics.shared.noteTiming(line)
+    }
+
+    /// While open: WebRTC's own figures for the video every five seconds (the last are in the line when it closes).
+    private func sampleStats() {
+        guard openedAt != nil, running, usingNative, Date().timeIntervalSince(statsAt) >= 5 else { return }
+        statsAt = Date()
+        let n = native
+        Task { [weak self] in
+            guard let st = await n.videoStats() else { return }
+            self?.lastStats = st
+        }
+    }
+    #endif
 
     static let page = """
     <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -2091,11 +2618,14 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
     }
     async function start() {
       stop();
-      connect();
-      const me = pc;
-      const offer = await me.createOffer();
-      await me.setLocalDescription(offer);
-      if (pc === me) window.webkit.messageHandlers.offer.postMessage(offer.sdp);
+      let me = null;
+      try {
+        connect();
+        me = pc;
+        const offer = await me.createOffer();
+        await me.setLocalDescription(offer);
+        if (pc === me) window.webkit.messageHandlers.offer.postMessage(offer.sdp);
+      } catch (e) { if (pc === me) say('failed'); }
     }
     function answer(sdp) { if (pc) pc.setRemoteDescription({ type: 'answer', sdp }).catch(() => say('failed')); }
     function setMuted(m) { v.muted = m; }

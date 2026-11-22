@@ -90,8 +90,23 @@ struct CameraShareFeed: Codable {
 final class CameraShare {
     static let shared = CameraShare()
     private var listener: NWListener?
-    /// Each camera's latest picture and when it was taken (taken again at most once a second, only while asked for).
-    private var latest: [String: (jpeg: Data, at: Date)] = [:]
+    /// A camera's picture at one size (its longest side in pixels): the Apple TVs' are 1280, an iPhone's tiles 640.
+    struct FrameKey: Hashable {
+        let id: String
+        let side: Int
+    }
+    /// A picture made for the share: [at] when it was made, [shot] when the camera's stream sent the frame it's made
+    /// from (the same as [at] when the stream doesn't say): how old it is, in X-Frame-Age.
+    struct Shot {
+        let jpeg: Data
+        let at: Date
+        let shot: Date
+    }
+    /// Each camera's latest picture at each size asked for (taken again only while asked for, at the rate its
+    /// quickest stream wants).
+    private var latest: [FrameKey: Shot] = [:]
+    /// When each size of each camera was last asked for (its picture is kept fresh for a while after).
+    private var sideAskedAt: [FrameKey: Date] = [:]
     private var token: String?
     /// When an Apple TV last asked for each camera: its stream is kept live, and its picture fresh, for a while after.
     private var askedAt: [String: Date] = [:]
@@ -99,10 +114,11 @@ final class CameraShare {
     private var keptForTV: Set<String> = []
     /// Takes the asked-for cameras' pictures again as they go stale (while any is asked for).
     private var refresher: Task<Void, Never>?
-    /// The picture streams open now (GET /mjpeg): which camera, and how many pictures a second.
-    private var streamFPS: [ObjectIdentifier: (id: String, fps: Double)] = [:]
-    /// A picture being taken of each camera now: every Apple TV asking meanwhile gets the same one.
-    private var taking: [String: Task<Data?, Never>] = [:]
+    /// The picture streams open now (GET /mjpeg): which camera, how many pictures a second, and how large.
+    private var streamFPS: [ObjectIdentifier: (id: String, fps: Double, side: Int)] = [:]
+    /// A picture being taken of each camera at each size now: every device asking meanwhile gets the same one (never
+    /// two of the same at once).
+    private var taking: [FrameKey: Task<Data?, Never>] = [:]
     /// The last alerts this Mac sent, newest last, for the Apple TVs' own alerts (GET /events).
     private var recent: [CameraShareEvent] = []
     /// Puts this Mac's addresses in the family's settings every ten minutes (one for good, however often it listens again).
@@ -309,12 +325,20 @@ final class CameraShare {
             if let clip { return reply(c, "200 OK", clip, type: "video/mp4") }
             return reply(c, "404 Not Found", nil)
         }
-        watched(id)
-        if let kept = latest[id], Date().timeIntervalSince(kept.at) < 0.9 { return reply(c, "200 OK", kept.jpeg) }
-        if let jpeg = await frame(id) { return reply(c, "200 OK", jpeg) }
+        // [side]: how large (an iPhone's tile asks for a small one); the Apple TVs don't say, and get 1280 as before.
+        let key = FrameKey(id: id, side: Self.side(q["side"]))
+        watched(key)
+        if let kept = latest[key], Date().timeIntervalSince(kept.at) < 0.9 { return replyFrame(c, kept) }
+        if await frame(key) != nil, let made = latest[key] { return replyFrame(c, made) }
         // Not live yet (its stream is starting now): the latest picture kept, at once, with its age.
-        if let kept = latest[id] { return replyFrame(c, kept.jpeg, age: Date().timeIntervalSince(kept.at)) }
+        if let kept = latest[key] { return replyFrame(c, kept) }
         reply(c, "503 Service Unavailable", nil)
+    }
+
+    /// The size asked for (side=, 320 to 1920 pixels, in steps of 160), or 1280 when it isn't said.
+    static func side(_ text: String?) -> Int {
+        guard let text, let n = Int(text) else { return 1280 }
+        return min(1920, max(320, n)) / 160 * 160
     }
 
     /// Who asked, for the log: the app or the step of it named in the request ("NotificationService" is an iPhone's
@@ -328,19 +352,30 @@ final class CameraShare {
         return "a device"
     }
 
-    /// The camera's picture now, taken once however many ask at the same moment.
-    private func frame(_ id: String) async -> Data? {
-        if let t = taking[id] { return await t.value }
-        let t = Task { await CameraStreams.shared.liveFrame(id, maxSide: 1280) }
-        taking[id] = t
+    /// The camera's picture now at that size, taken once however many ask at the same moment. Nil when the stream has
+    /// no current picture (what's kept stays, with its age).
+    private func frame(_ key: FrameKey) async -> Data? {
+        if let t = taking[key] { return await t.value }
+        let began = Date()
+        // When the stream's latest frame came (its native player says): nothing new since the picture kept at this
+        // size means nothing to make again, and a stream that stopped sending has no picture now.
+        let sent = CameraStreams.shared.frameTime(key.id)
+        if let sent, let kept = latest[key], kept.shot >= sent { return kept.jpeg }
+        if let sent, began.timeIntervalSince(sent) > 5 { keepDiskStill(key); return nil }
+        let t = Task { await CameraStreams.shared.liveFrame(key.id, maxSide: key.side) }
+        taking[key] = t
         let jpeg = await t.value
-        taking[id] = nil
-        if let jpeg { latest[id] = (jpeg, Date()) }
-        // Not live: the last live picture this Mac kept of it (on disk), dated when it was taken, until a new one.
-        if jpeg == nil, latest[id] == nil, let kept = CameraStreams.shared.latestStill(id) {
-            latest[id] = (kept, CameraStreams.shared.stillAt[id] ?? .distantPast)
-        }
+        taking[key] = nil
+        if let jpeg { latest[key] = Shot(jpeg: jpeg, at: began, shot: sent ?? began) }
+        if jpeg == nil { keepDiskStill(key) }
         return jpeg
+    }
+
+    /// Not live: the last live picture this Mac kept of the camera (on disk), dated when it was taken, until a new one.
+    private func keepDiskStill(_ key: FrameKey) {
+        guard latest[key] == nil, let kept = CameraStreams.shared.latestStill(key.id) else { return }
+        let at = CameraStreams.shared.stillAt[key.id] ?? .distantPast
+        latest[key] = Shot(jpeg: kept, at: at, shot: at)
     }
 
     /// [taken]: when the picture was taken, when it isn't the moment, in X-Picture-Taken (seconds since 1970). An iPhone
@@ -359,11 +394,14 @@ extension CameraShare {
     /// How long a camera an Apple TV asked for stays live after its last ask.
     static let warmFor: TimeInterval = 300
 
-    /// An Apple TV asked for [id]: its stream is kept live (started now if it isn't), and its picture taken again as
-    /// it goes stale, so the next ask is answered at once from what's kept.
-    func watched(_ id: String) {
-        askedAt[id] = Date()
-        keepLive(id)
+    /// An Apple TV (or an iPhone) asked for [key]'s camera at that size: its stream is kept live (started now if it
+    /// isn't), and its picture at that size taken again as it goes stale, so the next ask is answered at once from what's
+    /// kept.
+    func watched(_ key: FrameKey) {
+        let now = Date()
+        askedAt[key.id] = now
+        sideAskedAt[key] = now
+        keepLive(key.id)
         if refresher == nil { refresher = Task { [weak self] in await self?.refresh() } }
     }
 
@@ -376,30 +414,50 @@ extension CameraShare {
         keptForTV.insert(id)
     }
 
-    /// Ten times a second while any camera is asked for: each one's picture is taken again when it's older than its
-    /// fastest stream wants (once a second for one asked for in the last few seconds, every five otherwise). One no
-    /// Apple TV has asked for in five minutes is let go.
+    /// Ten times a second while any camera is asked for (forty while a stream wants more than five pictures a second):
+    /// each size of each one's picture is taken again when it's older than its quickest stream wants (once a second for
+    /// one asked for in the last few seconds, every five otherwise). A size nobody has asked for in five minutes is no
+    /// longer kept, and a camera no device has asked for in that long is let go.
     private func refresh() async {
-        var tick = 0
+        var kept = Date()
         while !Task.isCancelled {
             let now = Date()
+            var quick = false
             for (id, at) in askedAt {
-                let fps = streamFPS.values.filter { $0.id == id }.map { $0.fps }.max()
-                if fps == nil, now.timeIntervalSince(at) > Self.warmFor {
+                let streams = streamFPS.values.filter { $0.id == id }
+                if streams.isEmpty, now.timeIntervalSince(at) > Self.warmFor {
                     askedAt[id] = nil
+                    for k in sideAskedAt.keys where k.id == id { sideAskedAt[k] = nil }
+                    for k in latest.keys where k.id == id && k.side != 1280 { latest[k] = nil }
                     letGo(id)
                     continue
                 }
-                let every = fps.map { 1 / $0 } ?? (now.timeIntervalSince(at) < 10 ? 1 : 5)
-                let age = latest[id].map { now.timeIntervalSince($0.at) } ?? .infinity
-                if age >= every * 0.9, taking[id] == nil { Task { _ = await self.frame(id) } }
+                // Each size wanted: as quick as its quickest stream, else as a picture asked for lately.
+                var every: [Int: Double] = [:]
+                for st in streams { every[st.side] = min(every[st.side] ?? .infinity, 1 / st.fps) }
+                for (k, t) in sideAskedAt where k.id == id && every[k.side] == nil && now.timeIntervalSince(t) <= Self.warmFor {
+                    every[k.side] = now.timeIntervalSince(t) < 10 ? 1 : 5
+                }
+                for (side, interval) in every {
+                    if interval < 0.2 { quick = true }
+                    let key = FrameKey(id: id, side: side)
+                    let age = latest[key].map { now.timeIntervalSince($0.at) } ?? .infinity
+                    if age >= interval * 0.9, taking[key] == nil { Task { _ = await self.frame(key) } }
+                }
             }
             // Every two seconds: a stream that stopped starts again, and its picture goes back off screen after the
             // camera was open on this Mac.
-            tick += 1
-            if tick % 20 == 0 { for id in keptForTV { keepLive(id) } }
+            if now.timeIntervalSince(kept) >= 2 {
+                kept = now
+                for id in keptForTV { keepLive(id) }
+                // A size nobody has asked for in five minutes (an iPhone's tiles, gone home) isn't kept any more.
+                for (k, t) in sideAskedAt where now.timeIntervalSince(t) > Self.warmFor && !streamFPS.values.contains(where: { $0.id == k.id && $0.side == k.side }) {
+                    sideAskedAt[k] = nil
+                    if k.side != 1280 { latest[k] = nil }
+                }
+            }
             if askedAt.isEmpty { refresher = nil; return }
-            try? await Task.sleep(nanoseconds: 100_000_000)
+            try? await Task.sleep(nanoseconds: quick ? 25_000_000 : 100_000_000)
         }
     }
 
@@ -423,9 +481,11 @@ extension CameraShare {
         if token == nil { token = CameraShareKey.token() }
         guard let token, q["k"] == token, let id = q["id"], !id.isEmpty else { return reply(c, "403 Forbidden", nil) }
         let fps = min(10, max(0.5, Double(q["fps"] ?? "") ?? 1))
+        // [side]: how large (an iPhone's tiles ask for small ones); the Apple TVs don't say, and get 1280 as before.
+        let frameKey = FrameKey(id: id, side: Self.side(q["side"]))
         let key = ObjectIdentifier(c)
-        streamFPS[key] = (id, fps)
-        watched(id)
+        streamFPS[key] = (id, fps, frameKey.side)
+        watched(frameKey)
         c.stateUpdateHandler = { state in
             switch state {
             case .failed, .cancelled: Task { @MainActor in CameraShare.shared.streamFPS[key] = nil }
@@ -437,20 +497,21 @@ extension CameraShare {
         // Never longer than its ten minutes, even to an Apple TV that went away without a word (a send waiting on it
         // ends with the connection).
         DispatchQueue.main.asyncAfter(deadline: .now() + 610) { c.cancel() }
-        Task { await self.pump(c, key, id, fps) }
+        Task { await self.pump(c, key, frameKey, fps) }
     }
 
-    private func pump(_ c: NWConnection, _ key: ObjectIdentifier, _ id: String, _ fps: Double) async {
+    private func pump(_ c: NWConnection, _ key: ObjectIdentifier, _ frameKey: FrameKey, _ fps: Double) async {
         let began = Date()
         var sentAt: Date?
         var lastSend = Date.distantPast
         var lastAsk = Date()
         while streamFPS[key] != nil, Date().timeIntervalSince(began) < 600 {
             let now = Date()
-            if now.timeIntervalSince(lastAsk) >= 1 { lastAsk = now; watched(id) }
-            if let f = latest[id], now.timeIntervalSince(lastSend) >= 0.9 / fps,
+            if now.timeIntervalSince(lastAsk) >= 1 { lastAsk = now; watched(frameKey) }
+            if let f = latest[frameKey], now.timeIntervalSince(lastSend) >= 0.9 / fps,
                f.at != sentAt || now.timeIntervalSince(lastSend) >= 3 {
-                let age = min(999_999, max(0, now.timeIntervalSince(f.at)))
+                // How old the camera's frame is (not only the picture made of it): a stream that stopped sending shows.
+                let age = min(999_999, max(0, now.timeIntervalSince(f.shot)))
                 var part = Data("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: \(f.jpeg.count)\r\nX-Frame-Age: \(String(format: "%.1f", age))\r\n\r\n".utf8)
                 part.append(f.jpeg)
                 part.append(Data("\r\n".utf8))
@@ -471,7 +532,13 @@ extension CameraShare {
         }
     }
 
-    /// A picture that isn't current (the camera's stream is starting), with how many seconds old it is.
+    /// A camera's picture, with how many seconds old it is (X-Frame-Age: the Apple TVs and iPhones don't call one
+    /// older than a few seconds live).
+    private func replyFrame(_ c: NWConnection, _ shot: Shot) {
+        replyFrame(c, shot.jpeg, age: Date().timeIntervalSince(shot.shot))
+    }
+
+    /// A picture with how many seconds old it is.
     private func replyFrame(_ c: NWConnection, _ jpeg: Data, age: Double) {
         let a = String(format: "%.1f", min(999_999, max(0, age)))
         var out = Data("HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: \(jpeg.count)\r\nX-Frame-Age: \(a)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".utf8)

@@ -151,6 +151,25 @@ final class NativeRTC: NSObject, RTCPeerConnectionDelegate, RTCVideoViewDelegate
     /// When the stream's latest frame came (a stream can stay connected and stop sending).
     var lastFrameAt: Date { grabber.lastFrameAt }
 
+    /// How the video is playing, from WebRTC's own statistics (its inbound-rtp video report): frames a second now,
+    /// how many times the picture froze and for how long in all, and the frames it dropped. Nil without a connection
+    /// or such a report.
+    @MainActor
+    func videoStats() async -> (fps: Double, freezes: Int, frozen: Double, dropped: Int)? {
+        guard let pc else { return nil }
+        let report: RTCStatisticsReport = await withCheckedContinuation { c in
+            pc.statistics(completionHandler: { r in c.resume(returning: r) })
+        }
+        for s in report.statistics.values where s.type == "inbound-rtp" {
+            let v = s.values
+            let kind = (v["kind"] as? String) ?? (v["mediaType"] as? String)
+            guard kind == "video" else { continue }
+            func number(_ key: String) -> Double { (v[key] as? NSNumber)?.doubleValue ?? 0 }
+            return (number("framesPerSecond"), Int(number("freezeCount")), number("totalFreezesDuration"), Int(number("framesDropped")))
+        }
+        return nil
+    }
+
     #if os(macOS)
     /// The picture's last few seconds, as the Mac that sends the family's alerts keeps them (`FrameGrabber.keepsMoments`).
     func moments(since: Date) -> [FrameGrabber.Moment] { grabber.moments(since: since) }
@@ -221,7 +240,41 @@ final class PictureStage: StageView {
     var videoSize: CGSize = .zero { didSet { if videoSize != oldValue { place() } } }
 
     #if os(iOS)
-    override func layoutSubviews() { super.layoutSubviews(); place() }
+    /// iPhone and iPad: the Mac Studio's picture of the camera (`ShareFeed`), filling the stage as the video does. It
+    /// lies over the native and web pictures while it's the one shown (they're never hidden for it, so Google's stream
+    /// plays on underneath), and is hidden once Google's picture is up. Nothing fades: one picture simply replaces the
+    /// other.
+    private let share: CALayer = {
+        let l = CALayer()
+        l.contentsGravity = .resizeAspectFill
+        l.masksToBounds = true
+        l.isHidden = true
+        l.zPosition = 1
+        l.backgroundColor = UIColor.black.cgColor
+        l.actions = ["contents": NSNull(), "hidden": NSNull(), "bounds": NSNull(), "position": NSNull(), "frame": NSNull()]
+        return l
+    }()
+
+    /// The Mac's newest picture (already decoded, off the main thread).
+    func setShare(_ image: CGImage) {
+        if share.superlayer == nil {
+            share.frame = bounds
+            layer.addSublayer(share)
+        }
+        share.contents = image
+    }
+
+    /// Whether the Mac's picture is the one on screen.
+    var shareShown: Bool {
+        get { !share.isHidden }
+        set { if share.isHidden == newValue { share.isHidden = !newValue } }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        place()
+        if share.superlayer != nil, share.frame != bounds { share.frame = bounds }
+    }
     #else
     override func layout() { super.layout(); place() }
     override func resizeSubviews(withOldSize oldSize: NSSize) { super.resizeSubviews(withOldSize: oldSize); place() }
@@ -266,6 +319,10 @@ final class FrameGrabber: NSObject, RTCVideoRenderer, @unchecked Sendable {
         lock.lock(); latest = frame; latestAt = Date(); lock.unlock()
         #if os(macOS)
         keepMoment(frame)
+        // And as video, for each event's clip (`CameraRecorder`): the hardware decoder's frames only.
+        if Self.keepsMoments, let camera = cameraID, let cv = frame.buffer as? RTCCVPixelBuffer {
+            CameraRecorder.feed(cv.pixelBuffer, rotation: frame.rotation.rawValue, camera: camera, source: self)
+        }
         #endif
     }
 

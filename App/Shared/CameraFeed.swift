@@ -401,9 +401,15 @@ final class ShareFeed {
                     sink.take(won.1)
                 }
                 if let host, !Task.isCancelled {
+                    let began = Date()
                     let got = await stream(host, token: token)
                     guard !Task.isCancelled else { return }
-                    if got > 0 { misses = 0; continue }
+                    if got > 0 {
+                        misses = 0
+                        // (A stream that keeps ending at once isn't asked for again in a tight loop.)
+                        if Date().timeIntervalSince(began) < 1 { try? await Task.sleep(nanoseconds: 500_000_000) }
+                        continue
+                    }
                     // Nothing came from there (this device has left that network, say): whichever answers first, next.
                     if Self.good == host { Self.good = nil }
                     if misses == 0 { misses = 1; continue }
