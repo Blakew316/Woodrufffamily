@@ -2796,12 +2796,12 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
     private func keepAlive() {
         renew?.cancel()
         watchExpiry()
+        // 3½ minutes, inside Google's five, less up to 45 s by camera: the Mac Studio starts its six cameras together,
+        // and their renewals, all in the same few seconds, were more commands than Google allows the family in a minute.
+        let every = UInt64((210 - Self.spread(camera.id)) * 1_000_000_000)
         renew = Task { [weak self] in
             while !Task.isCancelled {
-                // 3½ minutes, inside Google's five, less up to 45 s by camera: the Mac Studio starts its six cameras
-                // together, and their renewals, all in the same few seconds, were more commands than Google allows
-                // the family in a minute.
-                try? await Task.sleep(nanoseconds: UInt64((210 - Self.spread(self.camera.id)) * 1_000_000_000))
+                try? await Task.sleep(nanoseconds: every)
                 guard let self, self.running, let s = self.session, !Task.isCancelled else { return }
                 // On the web page past its while (`fallBack`): started over on the native player, in place of this
                 // renewal. (A stream that keeps playing never starts over by itself: a camera kept live, as the Mac
