@@ -365,7 +365,9 @@ final class FrameGrabber: NSObject, RTCVideoRenderer, @unchecked Sendable {
         // And as video, for each event's clip (`CameraRecorder`): the hardware decoder's frames only.
         if Self.keepsMoments, let camera = cameraID {
             // Every frame, so the recorder counts the ones it can't take (from the software decoder) too.
-            CameraRecorder.feed((frame.buffer as? RTCCVPixelBuffer)?.pixelBuffer, rotation: frame.rotation.rawValue, camera: camera, source: self)
+            // With its RTP time stamp: the time the camera took it, so the clip's frames are as even as they were taken.
+            CameraRecorder.feed((frame.buffer as? RTCCVPixelBuffer)?.pixelBuffer, rotation: frame.rotation.rawValue,
+                                stamp: frame.timeStamp, camera: camera, source: self)
         }
         #endif
     }

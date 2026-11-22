@@ -89,9 +89,10 @@ enum CameraRecorder {
     /// One frame of [camera]'s stream, from [source] (its `FrameGrabber`), on WebRTC's thread: [pixels] is the
     /// hardware decoder's picture, nil for one it didn't make (only counted). Never waits: a frame the encoder has no
     /// room for is dropped.
-    static func feed(_ pixels: CVPixelBuffer?, rotation: Int, camera: String, source: AnyObject) {
+    static func feed(_ pixels: CVPixelBuffer?, rotation: Int, stamp: Int32? = nil, camera: String, source: AnyObject) {
         guard FrameGrabber.keepsMoments, !camera.isEmpty, let recorder = recorder(for: camera, create: true) else { return }
-        recorder.take(pixels, rotation: rotation, at: Clock.now(), wall: Date(), from: ObjectIdentifier(source))
+        recorder.take(pixels, rotation: rotation, at: Clock.now(), stamp: stamp.map { UInt32(bitPattern: $0) }, wall: Date(),
+                      from: ObjectIdentifier(source))
     }
 
     // MARK: An event's clip
@@ -287,6 +288,8 @@ fileprivate final class Recorder: @unchecked Sendable {
     private var ring = CameraRecorder.Ring<RecordedFrame>(span: CameraRecorder.span, maxBytes: CameraRecorder.maxBytes,
                                                           maxCount: CameraRecorder.maxFrames)
     private var gate = CameraRecorder.Gate(fps: CameraRecorder.fps)
+    /// Each frame's time by the camera's clock (`Pace`).
+    private var pace = CameraRecorder.Pace()
     /// Where the frames went, per second of the last forty.
     private var book = CameraRecorder.TallyBook(seconds: 40)
     /// Frames dispatched to [queue] and not yet handed to the encoder, and handed to it and not yet back.
@@ -363,8 +366,9 @@ fileprivate final class Recorder: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// On WebRTC's thread: the frame goes to the encoder if it's due (at most 30 a second) and there's room.
-    func take(_ pixels: CVPixelBuffer?, rotation: Int, at now: Double, wall: Date, from source: ObjectIdentifier) {
+    /// On WebRTC's thread: the frame goes to the encoder if it's due (at most 30 a second) and there's room. [now]: when
+    /// it came; [stamp]: its RTP time stamp (`Pace`).
+    func take(_ pixels: CVPixelBuffer?, rotation: Int, at now: Double, stamp: UInt32?, wall: Date, from source: ObjectIdentifier) {
         lock.lock()
         guard !retired else { lock.unlock(); return }
         book.count(\.offered, at: now)
@@ -374,14 +378,17 @@ fileprivate final class Recorder: @unchecked Sendable {
             lock.unlock()
             return
         }
+        if owner != source { pace.restart() }
         owner = source
         lastFrameAt = now
+        // Its time as the camera took it (every frame's, so the camera's clock is followed through those not taken).
+        let taken = pace.time(stamp: stamp, came: now)
         guard let pixels else {
             book.count(\.notHardware, at: now)
             lock.unlock()
             return
         }
-        if !gate.wouldAdmit(now) {
+        if !gate.wouldAdmit(taken) {
             book.count(\.gate, at: now)
             lock.unlock()
             return
@@ -391,10 +398,10 @@ fileprivate final class Recorder: @unchecked Sendable {
             lock.unlock()
             return
         }
-        _ = gate.admit(now)
+        _ = gate.admit(taken)
         queued += 1
         lock.unlock()
-        queue.async { [weak self] in self?.encode(pixels, rotation: rotation, at: now, wall: wall) }
+        queue.async { [weak self] in self?.encode(pixels, rotation: rotation, at: taken, wall: wall) }
     }
 
     /// On [queue].
@@ -789,12 +796,89 @@ extension CameraRecorder {
         }
     }
 
+    /// A frame's time by the camera's own clock (its RTP time stamp, 90,000 a second, from when the picture was
+    /// taken), on this Mac's monotonic clock. Frames come over the network unevenly (late, then several at once):
+    /// timed as they came, the gate let only some of a burst through (a fifth of a 30 fps stream's frames went) and a
+    /// clip's frames didn't fit its frame rate's slots, so it played in jerks. Timed as they were taken, every frame of
+    /// a stream at 30 a second or under is kept, as evenly as it was taken.
+    ///
+    /// The camera's clock is set against this Mac's at the first frame, and again after a jump (the stream started
+    /// again) or another player's frames (`restart`). A frame without a time stamp (0) is timed as it came. Frames are
+    /// then timed by the camera's clock alone, as evenly as they were taken, while that's within `ahead` before they
+    /// came and `behind` after (the first frame may have come late: a stream's first frames often come all at once;
+    /// a camera's clock may run a little slower or faster than this Mac's). Beyond those it's moved towards them a
+    /// little each frame (`catchUp`), at once only when a frame would be timed far ahead. A frame is never timed at or
+    /// before the one before. (Nothing compares these times with when frames came but this: a clip is chosen by the
+    /// wall clock of when they came.)
+    struct Pace {
+        /// A step between two frames' time stamps longer than this (or back) is a new stream's clock.
+        static let jump: Double = 2
+        /// How far a frame may be timed before it came...
+        static let ahead: Double = 1
+        /// ...and after it, with nothing wrong.
+        static let behind: Double = 1
+        /// How far the clock moves each frame, past those: unseen in a clip (the gate and a clip's slots allow more).
+        static let catchUp: Double = 0.002
+
+        private var lastStamp: UInt32?
+        /// The camera's seconds since its clock was set, and this Mac's time then.
+        private var taken: Double = 0
+        private var offset: Double = 0
+        private var last = -Double.infinity
+
+        /// The next frame's clock is set afresh (another player's frames: another stream's clock).
+        mutating func restart() { lastStamp = nil }
+
+        /// The time of a frame stamped [stamp] that came at [now].
+        mutating func time(stamp: UInt32?, came now: Double) -> Double {
+            guard now.isFinite else { return now }
+            var t = now
+            if let stamp, stamp != 0 {
+                var step = -1.0
+                if let previous = lastStamp { step = Double(Int32(bitPattern: stamp &- previous)) / 90_000 }
+                if step >= 0, step < Self.jump {
+                    taken += step
+                } else {
+                    taken = 0
+                    offset = now
+                }
+                lastStamp = stamp
+                t = offset + taken
+                let early = t - now
+                if early > 2 * Self.ahead {
+                    // Far ahead (the first frame came seconds late): to `ahead`, at once.
+                    offset -= early - Self.ahead
+                    t -= early - Self.ahead
+                } else if early > Self.ahead {
+                    let back = min(early - Self.ahead, Self.catchUp)
+                    offset -= back
+                    t -= back
+                } else if -early > Self.behind {
+                    let up = min(-early - Self.behind, Self.catchUp)
+                    offset += up
+                    t += up
+                }
+            } else {
+                lastStamp = nil
+            }
+            if t <= last { t = last + 0.001 }
+            last = t
+            return t
+        }
+    }
+
     /// At most [fps] frames a second of a stream's, evenly: frames on a grid one interval apart, each let through
     /// up to 0.4 of an interval early, the grid starting again (at the frame, less that) when it has fallen more than
     /// an interval behind, after a pause or a slower stretch, so there's no burst to catch up. A stream at or under
     /// [fps] keeps every frame, even with its frames 0.4 of an interval early or late; a faster one keeps [fps] a
     /// second on average.
+    ///
+    /// The grid moves towards a frame a little early by up to a thousandth of an interval each time, so a stream of
+    /// [fps] by a camera's clock a little fast of this Mac's (`Pace`) keeps every frame rather than one every few
+    /// minutes going.
     struct Gate {
+        /// How far the grid moves towards an early frame, at most, in intervals.
+        static let creep: Double = 0.001
         let interval: Double
         let slack: Double
         private var due: Double?
@@ -815,7 +899,11 @@ extension CameraRecorder {
         mutating func admit(_ t: Double) -> Bool {
             guard wouldAdmit(t) else { return false }
             var base = due ?? t
-            if base < t - interval { base = t - slack }
+            if base < t - interval {
+                base = t - slack
+            } else if t < base {
+                base -= min(base - t, interval * Self.creep)
+            }
             due = base + interval
             return true
         }
