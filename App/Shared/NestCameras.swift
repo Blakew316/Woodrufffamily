@@ -226,6 +226,10 @@ final class NestCameras {
         #if os(iOS) || os(tvOS)
         CameraEventMedia.forgetCredentials()
         #endif
+        #if os(iOS)
+        // The widgets' pictures of the cameras, off the main thread (it touches only the shared folder).
+        DispatchQueue.global(qos: .utility).async { PhoneWidgetShare.forgetCameras() }
+        #endif
         connected = false
         error = nil
         poll?.cancel(); poll = nil

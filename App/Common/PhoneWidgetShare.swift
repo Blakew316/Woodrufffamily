@@ -183,6 +183,20 @@ enum PhoneWidgetShare {
 
     nonisolated(unsafe) private static var lastStillReload = Date.distantPast
 
+    /// The cameras were disconnected: the widgets' pictures of them go too (they stayed on the widgets and in the
+    /// shared folder after a sign-out), and the camera widgets show the cameras gone.
+    static func forgetCameras() {
+        guard let dir = container else { return }
+        let list = dir.appendingPathComponent("cameras.json")
+        NSFileCoordinator().coordinate(writingItemAt: list, options: [], error: nil) { _ in
+            for line in loadCameras() {
+                if let file = line.file { try? FileManager.default.removeItem(at: dir.appendingPathComponent(file)) }
+            }
+            try? FileManager.default.removeItem(at: list)
+        }
+        for kind in [tvsCamerasKind, doorbellKind] { WidgetCenter.shared.reloadTimelines(ofKind: kind) }
+    }
+
     static var container: URL? {
         FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupID)
     }
