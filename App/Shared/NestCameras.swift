@@ -2602,7 +2602,7 @@ struct EventReplayView: View {
             }
         }
         #endif
-        .task(id: "\(replay.key)#\(attempt)") { await load() }
+        .task(id: "\(replay.key)#\(attempt)#\(replay.media?.path ?? "")") { await load() }
     }
 
     private func load() async {
