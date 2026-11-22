@@ -760,13 +760,25 @@ final class NestAlerts {
                 let here = CameraEventMedia.cached(short).flatMap { $0.pathExtension == "mp4" ? $0 : nil }
                 await CameraHistory.keep(key: short, camera: camera, title: title, at: when, picture: shown, clip: here)
                 guard !again, here == nil else { return result }
-                // Its own short film, made here from the pictures of the stream this Mac keeps (Google sends no
-                // clip for most of the family's cameras): something to play when the event is opened. The
-                // pictures from before it are taken now (only the last twelve seconds are kept), the rest once
-                // the seconds after it have come. Google's clip, if one comes, takes its place.
+                // Its own short film, made here from the stream this Mac keeps (Google sends no clip for most of the
+                // family's cameras): something to play when the event is opened. The camera's own video
+                // (`CameraRecorder`: its last twenty seconds kept as video, at up to 15 frames a second) when it has
+                // it; else the pictures of the stream, from before it taken now (only the last twelve seconds are
+                // kept), the rest once the seconds after it have come. Google's clip, if one comes, takes its place.
                 let start = when.addingTimeInterval(-EventClip.before), end = when.addingTimeInterval(EventClip.after)
                 let early = CameraStreams.shared.moments(camera, since: start).filter { $0.at <= end }
                 Task {
+                    let video = FileManager.default.temporaryDirectory.appendingPathComponent("eventvideo-\(short).mp4")
+                    if let made = await CameraRecorder.clip(camera: camera, from: start, to: end, file: video) {
+                        if !CameraHistory.hasClip(short) {
+                            await CameraHistory.keep(key: short, camera: camera, title: title, at: when, picture: nil, clip: made.url)
+                            let size = ((try? made.url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0) / 1024
+                            let length = String(format: "%.1f", made.seconds)
+                            PushRelay.log.notice("clip for \(body, privacy: .public): video made here, \(length, privacy: .public) s, \(size, privacy: .public) KB")
+                        }
+                        try? FileManager.default.removeItem(at: made.url)
+                        return
+                    }
                     let wait = end.timeIntervalSinceNow + 0.6
                     if wait > 0 { try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000)) }
                     let from = early.last?.at ?? start
