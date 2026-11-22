@@ -1596,6 +1596,7 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
     /// The native player, tried first for each stream; the web page takes over by itself if it doesn't go live.
     private lazy var native: NativeRTC = {
         let n = NativeRTC()
+        n.cameraID = camera.id
         n.onState = { [weak self] s in self?.received("state", s) }
         n.onSize = { [weak self] size in self?.surface.videoSize = size }
         return n

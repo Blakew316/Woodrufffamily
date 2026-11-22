@@ -45,6 +45,11 @@ final class NativeRTC: NSObject, RTCPeerConnectionDelegate, RTCVideoViewDelegate
     /// The picture's size when it changes (the Mac crops it to fill the tile itself), on the main thread.
     var onSize: ((CGSize) -> Void)?
     private let grabber = FrameGrabber()
+    /// The camera this connection plays (its Google id), set by its player: what its frames are kept as.
+    var cameraID: String? {
+        get { grabber.cameraID }
+        set { grabber.cameraID = newValue }
+    }
     private var pc: RTCPeerConnection?
     private var videoTrack: RTCVideoTrack?
     private var audioTracks: [RTCAudioTrack] = []
@@ -248,6 +253,12 @@ final class FrameGrabber: NSObject, RTCVideoRenderer, @unchecked Sendable {
     /// driveway and the doorbell showed the afternoon at a quarter to ten at night, in the widget, on the Apple TVs and
     /// in alerts.
     static let freshFor: TimeInterval = 5
+    /// The camera whose frames these are (its Google id), nil until its player says.
+    private var camera: String?
+    var cameraID: String? {
+        get { lock.lock(); defer { lock.unlock() }; return camera }
+        set { lock.lock(); camera = newValue; lock.unlock() }
+    }
 
     func setSize(_ size: CGSize) {}
     func renderFrame(_ frame: RTCVideoFrame?) {
