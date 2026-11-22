@@ -57,6 +57,10 @@ final class NestAlerts {
     /// When each doorbell's ring last said happened (by camera id; Google's time of the press, not when its message came),
     /// with that alert's key, and how far apart two presses are to be two alerts. (By when the messages came, two presses
     /// half a minute apart that came in one listen were taken for one pressed twice.)
+    #if os(macOS)
+    /// Alerts that reached no iPhone (`unsent`): the copy Google sends again goes out quietly here.
+    private var resent: Set<String> = []
+    #endif
     private var lastRing: [String: (at: Date, key: String)] = [:]
     private static let ringsApart: TimeInterval = 8
     /// Whether a press at [at] is the doorbell pressed again within a few seconds of the ring said at [last] (one alert).
@@ -536,7 +540,14 @@ final class NestAlerts {
                 // The visit's clip, from this message or one that came before it.
                 let visitClip = clip ?? clipFor[session]?.url
                 posted[session] = Posted(title: title, body: name, camera: device, key: key, event: eventID, hasClip: visitClip != nil, at: Date())
-                if let alert = post(title: title, body: name, camera: device, key: key, event: eventID, clip: visitClip, quiet: catchingUp,
+                // Google's copy of a message whose alert reached no iPhone the first time: quiet on this Mac (it was
+                // counted, shown here and given to the TVs then); only its push goes again, quiet if it's late by now.
+                #if os(macOS)
+                let again = resent.remove(key) != nil
+                #else
+                let again = false
+                #endif
+                if let alert = post(title: title, body: name, camera: device, key: key, event: eventID, clip: visitClip, quiet: catchingUp || again,
                                     session: session, eventSession: (value as? [String: Any])?["eventSessionId"] as? String) {
                     alerts.append(alert)
                 }
@@ -566,6 +577,9 @@ final class NestAlerts {
     /// Nothing of the alert [key] reached any iPhone (this Mac's internet was down): it isn't counted as made, so the
     /// message Google sends again (it isn't acknowledged) is alerted for then, as a ring and not a second press.
     private func unsent(_ key: String, session: String?, camera: String) {
+        #if os(macOS)
+        resent.insert(key)
+        #endif
         seen[key] = nil
         if let session, posted[session]?.key == key { posted[session] = nil }
         if lastRing[camera]?.key == key { lastRing[camera] = nil }

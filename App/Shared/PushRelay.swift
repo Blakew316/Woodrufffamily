@@ -290,8 +290,15 @@ final class PushRelay {
             latestSend = latestSend.filter { $0.value > oldest }
         }
         let n = sends
-        return Task { await send(id: id, title: title, body: body, category: category, userInfo: userInfo, sound: sound, passive: passive, n: n) }
+        let task = Task { await send(id: id, title: title, body: body, category: category, userInfo: userInfo, sound: sound, passive: passive, n: n) }
+        latestTask[id] = (n, task)
+        if latestTask.count > 200 { latestTask = latestTask.filter { $0.value.n > n - 200 } }
+        return task
     }
+
+    /// The latest send of each alert (by its id), with its number: a send whose posts were all left to a newer one
+    /// reached the iPhones only if that newer one did.
+    @ObservationIgnored private var latestTask: [String: (n: Int, task: Task<Bool, Never>)] = [:]
 
     /// How many alerts this Mac has sent, and the number of the latest send of each alert (by its id): a newer one, the
     /// alert's update with a better picture, stops an older one's posts and retries (`superseded`).
@@ -483,13 +490,21 @@ final class PushRelay {
         // A camera alert: the camera widgets of the iPhones that show that camera are reloaded by a push once it has
         // been kept for them.
         if anySent, let camera = userInfo["camera"] { widgetsChanged(camera: camera) }
-        // The doorbell rang: its Live Activity on each iPhone that can show one, dated when it rang. (With the key as it
-        // is now: the alert's posts may have signed it afresh.)
-        if userInfo["ring"] == "1", let camera = userInfo["camera"] {
+        // The doorbell rang: its Live Activity on each iPhone that can show one, dated when it rang, once the alert
+        // reached one. On its own, not waited for here: whether the alert got there is known now (its message isn't
+        // acknowledged to Google until then), and the Live Activity's posts, one iPhone after another, could take it
+        // past Google's wait. (With the key as it is now: the alert's posts may have signed it afresh.)
+        if anySent, userInfo["ring"] == "1", let camera = userInfo["camera"] {
             let rang = userInfo["h"].flatMap { Double($0) }.map { Date(timeIntervalSince1970: $0) }
-            await startDoorbell(camera: camera, name: body, key: userInfo["key"], rang: rang, thumb: userInfo["thumb"], auth: token() ?? auth)
+            Task { await self.startDoorbell(camera: camera, name: body, key: userInfo["key"], rang: rang, thumb: userInfo["thumb"], auth: self.token() ?? auth) }
         }
-        return Self.reached(sent.map { (code: $0.code, reason: $0.reason) })
+        let results = sent.map { (code: $0.code, reason: $0.reason) }
+        // Every post left to a newer send of this alert (its update with a better picture): it got there if that did.
+        if !results.isEmpty, results.allSatisfy({ $0.code == Self.dropped }), let n,
+           let newer = latestTask[id], newer.n > n {
+            return await newer.task.value
+        }
+        return Self.reached(results)
     }
 
     /// Whether a send whose posts came to [results] got as far as it can: one reached an iPhone, there was none to send
