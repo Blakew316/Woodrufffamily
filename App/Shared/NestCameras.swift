@@ -3544,6 +3544,11 @@ enum CameraRequest {
     /// open on the page has closed for it (`CameraPresenter`).
     private static func show(_ c: UIHostingController<CameraLiveView>, tries: Int) {
         guard cover === c, c.presentingViewController == nil else { return }
+        // An event's clip open in the system player over another camera: it goes, so the camera asked for (a tapped
+        // alert) can come up (SwiftUI closing that camera left the player UIKit had put over it).
+        if let clip = NativePlayer.top() as? ReplayClipController, !clip.isBeingDismissed {
+            clip.dismiss(animated: false)
+        }
         let top = NativePlayer.top()
         let busy = top.map { $0.transitionCoordinator != nil || $0.presentedViewController != nil || $0.isBeingPresented || $0.isBeingDismissed || $0.viewIfLoaded?.window == nil } ?? true
         if (busy || CameraStreams.shared.expanded != nil) && tries < 40 {
@@ -3911,11 +3916,13 @@ final class ReplayClip {
     /// Reads what the clip is (whether it plays, how long it is, its picture) without holding up the main thread, then
     /// plays it on a loop from the start.
     private func load() async {
-        let read = try? await asset.load(.isPlayable, .duration)
+        // (One property at a time: the two-at-once form needs a newer compiler than some, for nothing.)
+        let playable = (try? await asset.load(.isPlayable)) ?? false
+        let duration = try? await asset.load(.duration)
         let video = (try? await asset.loadTracks(withMediaType: .video)) ?? []
         guard !stopped, !Task.isCancelled else { return }
-        guard let read, read.0, !video.isEmpty else { fail(); return }
-        let seconds = read.1.seconds
+        guard playable, let duration, !video.isEmpty else { fail(); return }
+        let seconds = duration.seconds
         length = seconds.isFinite && seconds > 0 ? seconds : 0
         let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = 1
@@ -4194,13 +4201,14 @@ private struct ReplayClipView: View {
         DragGesture(minimumDistance: 10, coordinateSpace: .global)
             .updating($dragging) { _, on, _ in on = true }
             .onChanged { v in
-                guard up, let clip else { return }
+                // Decided once, as the drag begins: a drag begun before the clip's first frame is the card's for good
+                // (decided later, with the card already moving, it could be both).
                 if drag?.start != v.startLocation {
-                    let across = abs(v.translation.width) > abs(v.translation.height)
+                    let across = up && clip != nil && abs(v.translation.width) > abs(v.translation.height)
                     drag = (start: v.startLocation, across: across)
-                    if across { clip.beginScrub() }
+                    if across { clip?.beginScrub() }
                 }
-                guard drag?.across == true else { return }
+                guard drag?.across == true, let clip else { return }
                 clip.scrub(by: Double(v.translation.width / width))
             }
             .onEnded { _ in endDrag() }
