@@ -52,6 +52,9 @@ final class NestAlerts {
     /// Whether Google has answered in the last [seconds].
     func answered(within seconds: TimeInterval) -> Bool { lastAnswer.map { Date().timeIntervalSince($0) < seconds } ?? false }
     private var seen: [String: Date] = [:]
+    /// When each doorbell's ring was last said (by camera id), and how far apart two presses are to be two alerts.
+    private var lastRing: [String: Date] = [:]
+    private static let ringsApart: TimeInterval = 8
     /// The alert that went out for each event session: the newer cameras send the event's clip a few seconds later,
     /// in a second message for the same session, and it's added to that alert then.
     private var posted: [String: Posted] = [:]
@@ -385,7 +388,11 @@ final class NestAlerts {
             let session = (value as? [String: Any])?["eventSessionId"] as? String ?? ev["eventId"] as? String ?? messageID ?? UUID().uuidString
             // Its snapshot, for the cameras without clips (Google makes it only within 30 seconds of the event).
             let eventID = (value as? [String: Any])?["eventId"] as? String
-            let key = "\(type)|\(session)"
+            // A press of the doorbell is its own event: a second press in the same visit has its own id, and is its
+            // own alert. (One visit was one key, so a second ring a minute after the first went unsaid everywhere.)
+            // Google's later messages about the same press carry the same id, and stay one alert.
+            let ring = type.hasSuffix(".Chime")
+            let key = ring && !(eventID ?? "").isEmpty ? "\(type)|\(session)|\(eventID ?? "")" : "\(type)|\(session)"
             guard seen[key] == nil else { continue }
             seen[key] = Date()
             // Alerted for already, before this app started again: not a second alert. (Google sends a second
@@ -426,7 +433,10 @@ final class NestAlerts {
             // second alert. A ring after a person or motion alert still goes (it means someone's at the door), and so
             // does a person after a motion alert (with Motion on, the visit's person was never said).
             if title != nil, let was = posted[session]?.title ?? Self.alertedVisit(session) {
-                let tells = type.hasSuffix(".Chime") ? !was.localizedCaseInsensitiveContains("door")
+                // A ring always tells (someone's at the door now), unless the doorbell was pressed again within a few
+                // seconds of the ring just said (pressed twice at once: one alert).
+                let pressedAgain = ring && (lastRing[device].map { Date().timeIntervalSince($0) < Self.ringsApart } ?? false)
+                let tells = ring ? !pressedAgain
                     : type.hasSuffix(".Person") && was.localizedCaseInsensitiveContains("motion")
                 if !tells {
                     PushRelay.log.notice("camera event not alerted: \(type.components(separatedBy: ".").last ?? type, privacy: .public) is part of a visit already alerted for")
@@ -434,6 +444,7 @@ final class NestAlerts {
                 }
             }
             if let title {
+                if ring { lastRing[device] = Date() }
                 posted[session] = Posted(title: title, body: name, camera: device, key: key, event: eventID, hasClip: clip != nil, at: Date())
                 if let alert = post(title: title, body: name, camera: device, key: key, event: eventID, clip: clip, quiet: catchingUp,
                                     session: session, eventSession: (value as? [String: Any])?["eventSessionId"] as? String) {
@@ -936,12 +947,13 @@ final class NestAlerts {
 @MainActor
 private final class EventPicture {
     enum Source: Int {
-        case given = 0, google, moment, live, grabbed, kept
+        case given = 0, google, moment, hub, live, grabbed, kept
         var text: String {
             switch self {
             case .given: return "the Mac’s own frame"
             case .google: return "Google’s picture of the event"
             case .moment: return "the moment it happened, from the stream"
+            case .hub: return "the Mac Studio’s picture"
             case .live: return "the live stream, at once"
             case .grabbed: return "the live stream, started for it"
             case .kept: return "the camera’s latest picture"
@@ -982,12 +994,48 @@ private final class EventPicture {
                 self.take(u, .live)
                 return
             }
+            // Another of the family's Macs: the Mac that sends the alerts keeps every camera live and has its picture
+            // of this moment a second or two after it (the close-up the iPhones show). Asked for that, rather than a
+            // stream started for one picture: each start is one of the ten camera commands Google allows the whole
+            // family a minute, and two Macs starting one for every alert spent them (in the minute after an alert
+            // Google refused the Mac that sends, and the iPhones, theirs). Only when that Mac can't be reached at all
+            // is a stream started here.
+            if !PushRelay.shared.isSender {
+                let got = await Self.hubPicture(self.key, within: 10)
+                if let jpeg = got.jpeg, let u = self.write(jpeg, "hub") { self.take(u, .hub); return }
+                if got.reached { return }
+            }
             // Not live: its stream started for this one picture.
             guard let cam = NestCameras.shared.cameras.first(where: { $0.id == self.camera }), cam.webRTC, cam.online else { return }
             if let jpeg = await CameraStreams.shared.grabFrame(cam, timeout: 15, maxSide: CameraEventMedia.fullSide), let u = self.write(jpeg, "grab") {
                 self.take(u, .grabbed)
             }
         }
+    }
+
+    /// The Mac that sends the alerts' picture of the event [key] (its camera share's GET /event), asked again every
+    /// moment until it has made it or [within] seconds are up. [reached]: one of its addresses answered at all.
+    nonisolated static func hubPicture(_ key: String, within: Double) async -> (jpeg: Data?, reached: Bool) {
+        guard let token = CameraShareKey.token(), key.allSatisfy(\.isHexDigit) else { return (nil, false) }
+        let hosts = (UserDefaults.standard.string(forKey: CameraShareKey.hostsKey) ?? "").split(separator: ",")
+            .map(String.init).filter { !$0.isEmpty }
+        guard !hosts.isEmpty else { return (nil, false) }
+        let deadline = Date().addingTimeInterval(within)
+        var reached = false
+        while Date() < deadline, !Task.isCancelled {
+            for host in hosts {
+                var c = URLComponents()
+                c.scheme = "http"; c.host = host; c.port = Int(CameraShareKey.port); c.path = "/event"
+                c.queryItems = [URLQueryItem(name: "id", value: key), URLQueryItem(name: "k", value: token)]
+                guard let url = c.url else { continue }
+                let r = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 1.5)
+                guard let (d, resp) = try? await URLSession.shared.data(for: r), let h = resp as? HTTPURLResponse else { continue }
+                reached = true
+                if h.statusCode == 200, d.count > 500 { return (d, true) }
+            }
+            try? await Task.sleep(nanoseconds: 400_000_000)
+        }
+        return (nil, reached)
     }
 
     /// The moment it happened, from the last few seconds of the camera's stream this Mac keeps: better than a frame of

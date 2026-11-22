@@ -272,8 +272,10 @@ enum CameraHistoryStore {
         guard let folder, let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else { return [] }
         var out: [CameraHistoryEvent] = []
         for f in files where f.pathExtension == "json" && !f.lastPathComponent.hasPrefix("list-") {
+            // Only one with something to show here (its picture, what its alert showed, or its clip): the others were
+            // listed with nothing behind them, and a tap on one did nothing.
             guard let d = try? Data(contentsOf: f), var e = try? JSONDecoder().decode(CameraHistoryEvent.self, from: d),
-                  file(e.key, "jpg") != nil else { continue }
+                  has(e.key, "jpg") != nil || has(e.key, "alert.jpg") != nil || has(e.key, "mp4") != nil else { continue }
             e.clip = has(e.key, "mp4") != nil
             out.append(e)
         }
@@ -505,14 +507,41 @@ struct CameraEventsList: View {
         }
     }
 
+    /// A tapped event plays at once: its clip when it's on this device; else its picture straight away (at the least
+    /// the row's own), with the clip put in its place the moment it comes from the Mac Studio. A tap used to wait for
+    /// the clip's whole download first (up to a quarter of a minute), and with nothing fetched it did nothing at all.
     private func open(_ event: CameraHistoryEvent) {
         guard opening == nil else { return }
+        if let clip = CameraHistoryStore.has(event.key, "mp4") { play(event, clip); return }
         opening = event.key
         Task {
-            let file = await CameraHistoryClient.media(event)
+            let fetching = Task { await CameraHistoryClient.media(event) }
+            // A moment for the clip, which comes in a second or so over the home network.
+            var file: URL?
+            let until = Date().addingTimeInterval(event.clip && CameraHistoryClient.reached ? 2.5 : 0)
+            while file == nil, Date() < until {
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                file = CameraHistoryStore.has(event.key, "mp4")
+            }
+            if file == nil { file = CameraHistoryStore.has(event.key, "jpg") ?? CameraHistoryStore.has(event.key, "alert.jpg") }
+            if file == nil { file = await fetching.value }
+            if file == nil, let image = pictures[event.key] { file = Self.write(image, key: event.key) }
             opening = nil
-            if let file { play(event, file) }
+            guard let file else { return }
+            play(event, file)
+            // Its clip, once it's here, takes the picture's place (while the event is still the one shown).
+            guard file.pathExtension != "mp4", event.clip, let got = await fetching.value, got.pathExtension == "mp4",
+                  var shown = CameraStreams.shared.replay, shown.key == event.key, shown.camera == camera else { return }
+            shown.media = got
+            CameraStreams.shared.replay = shown
         }
+    }
+
+    /// The row's own small picture as a file, for an event with nothing else on this device or to be had.
+    private static func write(_ image: UIImage, key: String) -> URL? {
+        guard let d = image.jpegData(compressionQuality: 0.85) else { return nil }
+        let f = FileManager.default.temporaryDirectory.appendingPathComponent("event-\(key).jpg")
+        return (try? d.write(to: f, options: .atomic)) != nil ? f : nil
     }
 }
 
