@@ -119,6 +119,14 @@ struct WatchView: View {
         .modifier(WatchPageShape(metrics: $metrics))
         #endif
         .scrollIndicators(.hidden)
+        // Pulled down: the rows read again too (otherwise at most every ten minutes), the Drive library's folders first,
+        // so a film just added is in Recently Added. On the page's own scrolling only: put on the page as a whole, it
+        // reached the title pages and See All opened from it too, and pulling a title's page down read all of Watch
+        // again instead.
+        .refreshable {
+            if let drive = client as? DriveLibrary { await drive.refresh(force: true) }
+            await load(rows: true)
+        }
         #if os(macOS)
         // Scrolling down fades the bar's row with Movies | TV Shows away; scrolling up brings it back. (How far down,
         // kept within the page's ends, so the bounce at either end doesn't count.)
@@ -187,12 +195,6 @@ struct WatchView: View {
                 await loadSection(force: true)
             }
         })
-        // Pulled down: the rows read again too (otherwise at most every ten minutes), the Drive library's folders first,
-        // so a film just added is in Recently Added.
-        .refreshable {
-            if let drive = client as? DriveLibrary { await drive.refresh(force: true) }
-            await load(rows: true)
-        }
         // A film or episode played on this device stopped: Continue Watching (and each Resume) shows where it was left
         // off at once, not a minute later. The same when the family's other devices' places come in to the Drive
         // library (the share as the app comes back on screen runs behind the page). Heard by a view of its own: heard
@@ -2928,7 +2930,12 @@ struct LibraryGrid: View {
     }
 
     private func load(more: Bool) async {
-        guard let c = WatchSources.current(fleet) else { failed = TVError.notPaired.localizedDescription; return }
+        guard let c = WatchSources.current(fleet) else {
+            // Said on the page (with Try Again), not behind a list read for other choices.
+            if !more { items = []; count = 0; loaded = true }
+            failed = TVError.notPaired.localizedDescription
+            return
+        }
         if more {
             guard !loading, items.count < count else { return }
         } else {
@@ -2950,7 +2957,16 @@ struct LibraryGrid: View {
             if more { warm(p.items, c) }
         } catch {
             guard gen == generation, !Task.isCancelled else { return }
-            if items.isEmpty { failed = error.localizedDescription } else { fleet.show(error) }
+            if more {
+                fleet.show(error)
+            } else {
+                // A new sort, filter or search that couldn't be read: said on the page, with Try Again. (The last
+                // list stayed under it as if it matched, and scrolling asked for the next page from that list's end.)
+                items = []
+                count = 0
+                loaded = true
+                failed = error.localizedDescription
+            }
         }
     }
 
@@ -3111,39 +3127,53 @@ struct WatchSearchResults: View {
     @Environment(Fleet.self) private var fleet
     var query: String
     var again = 0
+    /// The results shown, and what was typed for them (while the next are asked for, these stay up; "No Results" is
+    /// said only of what's typed now).
     @State private var r: SearchResults?
+    @State private var rFor = ""
     @State private var failed: String?
+    /// Try Again pressed.
+    @State private var retry = 0
+
+    /// What's typed, with nothing to look for (spaces only) as nothing typed.
+    private var typed: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
         // Worked out once: the tiles are handed their posters' addresses.
         let client = WatchSources.current(fleet)
         VStack(alignment: .leading, spacing: 26) {
-            if !query.isEmpty, let failed {
-                EmptyState(symbol: "wifi.exclamationmark", title: "Can’t Search", message: failed).padding(.top, 60)
-            } else if let r, !query.isEmpty {
+            if !typed.isEmpty, let failed {
+                VStack(spacing: 14) {
+                    EmptyState(symbol: "wifi.exclamationmark", title: "Can’t Search", message: failed)
+                    Button("Try Again") { retry += 1 }.buttonStyle(.glass)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 60)
+            } else if let r, !typed.isEmpty, !(r.movies.isEmpty && r.shows.isEmpty) {
                 let sections = r.first == "shows" ? [("TV Shows", r.shows), ("Movies", r.movies)] : [("Movies", r.movies), ("TV Shows", r.shows)]
                 ForEach(sections, id: \.0) { name, list in
                     if !list.isEmpty { ShelfRow(name) { ForEach(list) { PosterTile(title: $0, poster: client?.artURL($0.poster)) } } }
                 }
-                if r.movies.isEmpty && r.shows.isEmpty {
-                    EmptyState(symbol: "magnifyingglass", title: "No Results", message: "Nothing in Movies or TV Shows matches “\(query)”.")
-                        .padding(.top, 60)
-                }
-            } else if query.isEmpty {
+            } else if r != nil, !typed.isEmpty, rFor == typed {
+                EmptyState(symbol: "magnifyingglass", title: "No Results", message: "Nothing in Movies or TV Shows matches “\(typed)”.")
+                    .padding(.top, 60)
+            } else if typed.isEmpty {
                 EmptyState(symbol: "magnifyingglass", title: "Search the Library", message: "Find a film or show in Movies and TV Shows.").padding(.top, 60)
             } else {
                 ProgressView().frame(maxWidth: .infinity).padding(.top, 60)
             }
         }
-        .task(id: "\(query)|\(again)") {
-            guard !query.isEmpty else { r = nil; failed = nil; return }
+        .task(id: "\(typed)|\(again)|\(retry)") {
+            let q = typed
+            guard !q.isEmpty else { r = nil; rFor = ""; failed = nil; return }
             try? await Task.sleep(nanoseconds: 200_000_000)
             guard !Task.isCancelled else { return }
             guard let c = WatchSources.current(fleet) else { failed = TVError.notPaired.localizedDescription; return }
             do {
-                let found = try await c.search(query)
+                let found = try await c.search(q)
                 guard !Task.isCancelled else { return }
                 r = found
+                rFor = q
                 failed = nil
             } catch {
                 // Never an empty page that looks like "no results" when the TV didn't answer.

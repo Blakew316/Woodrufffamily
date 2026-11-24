@@ -682,8 +682,10 @@ extension View {
         #if os(tvOS)
         self.searchable(text: text, prompt: prompt)
         #elseif os(iOS)
-        // Under the page's title, not at the bottom (iOS 26's default), where the app's tab bar covers it.
+        // Under the page's title, not at the bottom (iOS 26's default), where the app's tab bar covers it. Names of
+        // films, shows and networks: not "corrected" as they're typed.
         self.searchable(text: text, placement: .navigationBarDrawer, prompt: prompt)
+            .autocorrectionDisabled()
         #else
         self.safeAreaInset(edge: .top, spacing: 0) {
             HStack(spacing: 10) {

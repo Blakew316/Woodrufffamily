@@ -847,6 +847,11 @@ final class DriveLibrary: WatchSource {
         await nameAll(saved.shows)
         let words = TitleNames.normalize(String(q.prefix(60)))
         let each = TitleNames.normalize(q).split(separator: " ")
+        // Nothing to look for (a space, a dash): nothing found, as the TVs answer. (Every title matched none of no
+        // words, and the whole library came back as the results.)
+        if each.isEmpty {
+            return try await decode(["state": "ready", "q": q, "first": "movies", "movies": [Any](), "shows": [Any]()] as [String: Any])
+        }
         func rank(_ e: Entry) -> Int {
             let n = names(e)
             if n.norm.hasPrefix(words) || n.sort.hasPrefix(words) { return 1 }
@@ -947,7 +952,12 @@ final class DriveLibrary: WatchSource {
             let n = TitleNames.episodeNumber(f.name, season: season.number)
             return Ep(file: f, season: n?.season ?? season.number, number: n?.number)
         }
+        // By season, then episode: a show whose files are all in its own folder (or a "Complete Series" folder) holds
+        // more than one season, and sorted by episode alone it read S1E1, S2E1, S3E1, S1E2…, and finishing S1E1 put
+        // S2E1 in Continue Watching on every device.
         eps.sort { a, b in
+            let sa = a.season ?? Int.max, sb = b.season ?? Int.max
+            if sa != sb { return sa < sb }
             switch (a.number, b.number) {
             case let (x?, y?): return x != y ? x < y : a.file.name.localizedStandardCompare(b.file.name) == .orderedAscending
             case (_?, nil): return true
@@ -955,16 +965,20 @@ final class DriveLibrary: WatchSource {
             default: return a.file.name.localizedStandardCompare(b.file.name) == .orderedAscending
             }
         }
-        var meta: [Int: TMDB.EpisodeMeta] = [:]
-        if let tm = show.tmdb, let n = eps.first(where: { $0.season != nil })?.season ?? season.number {
-            meta = await TMDB.shared.season(tm, n)
+        // Each season's names and pictures from TMDB, looked up by season and number (one season's were given to every
+        // season's episode of the same number).
+        var meta: [Int: [Int: TMDB.EpisodeMeta]] = [:]
+        if let tm = show.tmdb {
+            var wanted = Set(eps.compactMap(\.season))
+            if wanted.isEmpty, let n = season.number { wanted.insert(n) }
+            for n in wanted.sorted().prefix(30) { meta[n] = await TMDB.shared.season(tm, n) }
         }
         let listKey = season.id == "inside" ? show.id : season.id
         seasonLists[listKey] = eps.map { "drive:\($0.file.id)" }
         let now = nowMS
         return eps.map { ep in
             let key = "drive:\(ep.file.id)"
-            let m = ep.number.flatMap { meta[$0] }
+            let m = ep.number.flatMap { n in (ep.season ?? season.number).flatMap { meta[$0]?[n] } }
             let code = ep.number.map { n in ep.season.map { "S\($0) E\(n)" } ?? "E\(n)" }
             let name = m?.name ?? TitleNames.nameAfterCode(ep.file.name) ?? ep.number.map { "Episode \($0)" } ?? (ep.file.name as NSString).deletingPathExtension
             let playTitle: String = {

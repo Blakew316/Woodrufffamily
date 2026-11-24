@@ -19,9 +19,14 @@ struct PhoneTabStack: View {
 
     var body: some View {
         #if os(iOS)
+        let pad = UIDevice.current.userInterfaceIdiom == .pad
         // An iPad only: a large iPhone on its side is regular width too, and keeps its single list.
-        if section == .settings && UIDevice.current.userInterfaceIdiom == .pad {
+        if section == .settings && pad {
             PadSettingsTab()
+        } else if pad && section != .search {
+            // iPad: the tab view's search field is the Search tab's alone (it's the tab view that's searchable, for
+            // that tab's sake). Shown at the top of Watch's page too, what was typed there was read by nothing.
+            NavigationStack { section.view.toolbar(removing: .search) }
         } else {
             NavigationStack { section.view }
         }

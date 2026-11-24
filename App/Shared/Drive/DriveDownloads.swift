@@ -69,6 +69,16 @@ final class DriveDownloads: NSObject {
         get { UserDefaults.standard.bool(forKey: "watch.cellularDownloads") }
         set { UserDefaults.standard.set(newValue, forKey: "watch.cellularDownloads") }
     }
+    /// Whether a download may use a network the system calls expensive: on a Mac always (it has no cellular data, and a
+    /// Mac on an iPhone's hotspot, which counts as one, waited for a network it was never allowed, with nothing to turn
+    /// on there); elsewhere as Use Cellular Data says.
+    static var expensive: Bool {
+        #if os(macOS)
+        return true
+        #else
+        return cellular
+        #endif
+    }
     /// The setting as last applied to the downloads under way.
     @ObservationIgnored private var cellularInUse = false
     @ObservationIgnored private var defaultsWatch: NSObjectProtocol?
@@ -285,7 +295,7 @@ final class DriveDownloads: NSObject {
         var r = URLRequest(url: GoogleDrive.mediaURL(file))
         r.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         r.allowsCellularAccess = Self.cellular
-        r.allowsExpensiveNetworkAccess = Self.cellular
+        r.allowsExpensiveNetworkAccess = Self.expensive
         return (session.downloadTask(with: r), false, until)
     }
 
@@ -379,7 +389,11 @@ final class DriveDownloads: NSObject {
         guard let m = r.mutableCopy() as? NSMutableURLRequest else { return nil }
         m.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         m.allowsCellularAccess = cellular
+        #if os(macOS)
+        m.allowsExpensiveNetworkAccess = true
+        #else
         m.allowsExpensiveNetworkAccess = cellular
+        #endif
         return m.copy() as? NSURLRequest
     }
 

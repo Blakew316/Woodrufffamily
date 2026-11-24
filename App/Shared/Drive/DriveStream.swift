@@ -61,6 +61,15 @@ final class DriveStream: NSObject {
         return asset
     }
 
+    /// What the player is waiting for, in words (`Loader.waitingNow`), handed to [then] on the main thread.
+    func waiting(_ then: @escaping @MainActor (String) -> Void) {
+        let l = loader
+        streamQueue.async {
+            let words = l.waitingNow()
+            DispatchQueue.main.async { MainActor.assumeIsolated { then(words) } }
+        }
+    }
+
     /// What it has asked Google for so far, been sent and handed to the player ("3.2 GB in 61 requests, 3.2 GB sent,
     /// 3.1 GB to the player, 130 MB kept at most"), for the Macs' log.
     func askedNow() -> String { loader.notes.tally }
@@ -73,6 +82,12 @@ final class DriveStream: NSObject {
     func shrink() {
         let l = loader
         streamQueue.async { l.shrink() }
+    }
+
+    /// The memory has been fine for a while since: as much is kept as at the start again.
+    func grow() {
+        let l = loader
+        streamQueue.async { l.grow() }
     }
 
     /// The app's own player has read the file's index and keeps it (`FilmIndexFile`): Apple's reader, which read it,
@@ -513,11 +528,16 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
     /// From this far along a straight read, the next piece is asked for as soon as this one starts being read, so
     /// the film never waits for Google to start sending between pieces.
     private static let aheadFrom = 1
-    /// How many pieces after the one being read are asked for ahead (`ahead`): two of the biggest are 128 MB, half a
-    /// minute or more of the heaviest film, and the one after the next is on its way before the next is reached.
+    /// How many pieces after the one being read are asked for ahead (`ahead`): on a Mac two (it keeps 3 GB); on an
+    /// iPhone, iPad or Apple TV one, as what's kept there was sized for (`onDisk`, `room`): with two, the one furthest
+    /// ahead was let go to make room as soon as it came, and asked of Google again, over and over.
+    #if os(macOS)
     private static let aheadPieces = 2
-    /// Pieces being fetched at once, at most, for looking ahead (the player's own waits come first: `fetchingAtMost`).
     private static let fetchingAhead = 3
+    #else
+    private static let aheadPieces = 1
+    private static let fetchingAhead = 2
+    #endif
     /// Pieces being fetched at once, at most, before the one used longest ago that nobody is waiting for is let go.
     private static let fetchingAtMost = 4
     /// The same while the app's own player reads: its picture and its sound each have the piece they're in and the
@@ -543,6 +563,8 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         /// Still being fetched: waiting for Google, for a sign-in or for another try.
         var fetching = true
         var task: URLSessionDataTask?
+        /// When it was last asked of Google (for the Macs' log, when the film stops to wait for it).
+        var sentAt: Date?
         var used = Date()
         /// Times it has been asked for again after a slow or dropped connection, and after Google was busy.
         var attempts = 0
@@ -630,10 +652,17 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
     private var filing = true
     /// Where the player's requests had got to when it let go of them, lately.
     private var lately: [(at: Int64, seen: Date)] = []
+    /// Nothing is asked ahead until then: Google refused a piece (`ahead`).
+    private var quietUntil = Date.distantPast
 
     /// Failures worth asking again for (the connection, not the file).
     private static let transient: Set<URLError.Code> = [.timedOut, .networkConnectionLost, .cannotConnectToHost,
-                                                         .dnsLookupFailed, .cannotFindHost, .secureConnectionFailed]
+                                                         .dnsLookupFailed, .cannotFindHost, .secureConnectionFailed,
+                                                         .notConnectedToInternet]
+    /// Times a piece is asked for again after the connection failed, with nothing of it arriving in between: about half
+    /// a minute in all (`again` waits 0.5, 1, 2, 4 s and then 5 s each time). Three, half a second apart, were over
+    /// before an iPad waking with a film paused had its Wi‑Fi back, and the film stopped with "No connection".
+    private static let connectionTries = 9
 
     init(fileID: String, name: String) {
         self.fileID = fileID
@@ -661,6 +690,11 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
     func shrink() {
         keepNow = min(keepNow, 2 * (Loader.sizes.last ?? 0))
         trim()
+    }
+
+    /// As much as the memory left allows again (`room`), after a while with no warning.
+    func grow() {
+        keepNow = max(keepNow, Loader.room())
     }
 
     // MARK: The player's requests
@@ -803,6 +837,31 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         }
     }
 
+    /// What the player is waiting for, in words, for the Macs' log when the film stops to wait: where each of its
+    /// requests has got to, and whether that part is held, on its way from Google (for how long, how much has come) or
+    /// not asked for; how many pieces are on their way, and how much is kept.
+    func waitingNow() -> String {
+        let now = Date()
+        var parts: [String] = []
+        for want in wants.prefix(4) {
+            let at = "\(want.at >> 20) MB in"
+            if piece(holding: want.at) != nil {
+                parts.append("\(at): held")
+            } else if let p = piece(bringing: want.at) {
+                let waited = p.sentAt.map { String(format: "%.1f", now.timeIntervalSince($0)) } ?? "?"
+                parts.append("\(at): on its way from Google for \(waited) s, \(p.data.count >> 20) of \(p.asked >> 20) MB come"
+                             + (p.attempts > 0 ? ", asked \(p.attempts + 1) times" : ""))
+            } else {
+                parts.append("\(at): not asked for")
+            }
+        }
+        let coming = pieces.filter { $0.fetching }.count
+        let kept = pieces.reduce(Int64(0)) { $0 + Int64($1.data.count) }
+        let waiting = parts.isEmpty ? "no request of the player's open" : parts.joined(separator: "; ")
+        return waiting + ", \(coming) pieces on their way, \(kept >> 20) MB kept"
+            + (Date() < quietUntil ? ", not asking ahead (Google refused a piece)" : "")
+    }
+
     /// The file's size (0 until Google has said) and every part of it held now.
     func held() -> (total: Int64, parts: [(offset: Int64, data: Data)]) {
         (total ?? 0, pieces.filter { !$0.data.isEmpty }.map { (offset: $0.offset, data: $0.data) })
@@ -927,8 +986,10 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
             piece.used = Date()
             notes.gave(Int64(bytes.count))
             d.respond(with: bytes)
-            if want.at >= end { finish(want); return }
+            // Before a request answered in full is finished: most of the iPhone's are a few hundred kilobytes, answered
+            // at once, and looked ahead for only after they were finished, never.
             ahead(of: want, reading: piece)
+            if want.at >= end { finish(want); return }
             // The rest at the queue's next turn, so the player dropping the request is heard in between.
             streamQueue.async { [weak self] in self?.pump(want) }
             return
@@ -943,14 +1004,13 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
     }
 
     /// A film being read straight through: the pieces after [piece] are asked for while this one is still being
-    /// read, as far as `aheadPieces` of them (the biggest kind), so the film never waits for Google to start sending
-    /// between pieces. Whether or not the player's request goes that far: on an iPhone and an iPad it reads a film in
-    /// requests of a set length, a few hundred kilobytes each, and a look ahead that stopped at the request's end
-    /// never looked ahead at all; each piece was asked of Google only once the film had reached it, and a film that
-    /// needs 3 megabits a second, sent at 250, stopped to wait eleven times. A place only looked at (the first piece
-    /// there, read less than halfway) fetches nothing ahead.
+    /// read, as far as `aheadPieces` of them, so the film never waits for Google to start sending between pieces.
+    /// Whether or not the player's request goes that far: the iPhone and iPad's player reads much of a film in
+    /// requests of a set length, and a look ahead that stopped at the request's end didn't look ahead for them. (A
+    /// place only looked at, its first small piece, fetches nothing ahead.) Not for a minute after Google refused a
+    /// piece: each refusal was asked again at once, every round trip, while the film played what it had.
     private func ahead(of want: Want, reading piece: Piece) {
-        guard piece.step >= Loader.aheadFrom || want.at - piece.offset >= piece.asked / 2 else { return }
+        guard piece.step >= Loader.aheadFrom, Date() >= quietUntil else { return }
         let size = total ?? .max
         var next = piece.limit
         var count = 0
@@ -960,11 +1020,25 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
                 count += 1
                 continue
             }
+            // Pieces on their way for places the film has left (moved elsewhere) give way to this place's.
+            if pieces.filter({ $0.fetching }).count >= Loader.fetchingAhead { dropLeftBehind() }
             guard pieces.filter({ $0.fetching }).count < Loader.fetchingAhead else { return }
             guard ask(from: next, upTo: nil, sizeOnly: false, most: Loader.sizes.count - 1),
                   let asked = self.piece(bringing: next) else { return }
             next = asked.limit
             count += 1
+        }
+    }
+
+    /// Stops fetching the pieces on their way that nothing reads in and that aren't just ahead of a place the film is
+    /// read from (the film was moved elsewhere): what has come of them is kept. After a move, the look ahead of the
+    /// old place went on arriving and the new place had none until it had.
+    private func dropLeftBehind() {
+        let places = readingAt()
+        let reach = Int64(Loader.aheadPieces + 1) * (Loader.sizes.last ?? (64 << 20))
+        for p in pieces where p.fetching && !wanted(p) {
+            let near = places.contains { p.offset >= $0 - Loader.behind && p.offset - $0 <= reach }
+            if !near { drop(p) }
         }
     }
 
@@ -1069,6 +1143,7 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         r.timeoutInterval = 45
         let t = streamSession.dataTask(with: r)
         piece.task = t
+        piece.sentAt = Date()
         piece.status = 0
         piece.body = Data()
         byTask[t.taskIdentifier] = piece
@@ -1155,6 +1230,9 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         }
         piece.data.append(data)
         notes.got(Int64(data.count))
+        // Coming again: a later drop gets its full number of tries (a big piece over a shaky Wi‑Fi gave up on its
+        // fourth drop, whatever had come in between).
+        piece.attempts = 0
         feed()
     }
 
@@ -1167,9 +1245,9 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         }
         // A slow or dropped connection (Google slow to start deep inside a big film, the Wi‑Fi hiccuping): what's
         // left of it is asked for again, instead of the film stopping with a timeout.
-        if let e = error as? URLError, Loader.transient.contains(e.code), piece.attempts < 3 {
+        if let e = error as? URLError, Loader.transient.contains(e.code), piece.attempts < Loader.connectionTries {
             piece.attempts += 1
-            again(piece, after: 0.5 * Double(piece.attempts))
+            again(piece, after: min(5, 0.5 * pow(2, Double(piece.attempts - 1))))
             return
         }
         if let error { gaveUp(piece, error); return }
@@ -1308,6 +1386,7 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         }
         let f = GoogleDrive.failure(code, piece.body)
         notes.refuse(f.message, limit: reason == "downloadQuotaExceeded")
+        quietUntil = Date().addingTimeInterval(60)
         gaveUp(piece, f)
     }
 
