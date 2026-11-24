@@ -686,6 +686,8 @@ struct RootView: View {
         // iPad: the Search tab's field is the tab view's own (`searchable` on the tab view: the tab with the search
         // role gets it). Picking the tab starts a search; closing the search goes back to the tab before.
         .modifier(TabViewSearch(onSearch: selection.wrappedValue == .search))
+        // iPad: what's typed in that field on another tab's page goes to Search, where it finds its titles.
+        .modifier(TypedGoesToSearch(selection: selection))
         // iPhone: the tab bar tucks away while a page scrolls down, and comes back on the way up.
         .modifier(TabBarTucksAway())
         // What's playing, as the tab bar's own accessory: above it, and in line with it once it has tucked away.
@@ -712,6 +714,25 @@ struct RootView: View {
                     // this reaches every field in the tabs.)
                     .autocorrectionDisabled(onSearch)
                     .tabViewSearchActivation(.searchTabSelection)
+            } else {
+                content
+            }
+        }
+    }
+
+    /// iPad: the tab view's search field is at the top of every tab's page (Watch's, its Movies and TV Shows too), and
+    /// only the Search tab reads what's typed in it. Typed on another tab, it was read by nothing: the search did
+    /// nothing at all. Now the first letter typed there opens Search, with the results of what's typed.
+    private struct TypedGoesToSearch: ViewModifier {
+        var selection: Binding<AppSection>
+        @Bindable private var search = PhoneSearch.shared
+
+        func body(content: Content) -> some View {
+            if UIDevice.current.userInterfaceIdiom == .pad {
+                content.onChange(of: search.query) { _, typed in
+                    guard !typed.trimmingCharacters(in: .whitespaces).isEmpty, selection.wrappedValue != .search else { return }
+                    selection.wrappedValue = .search
+                }
             } else {
                 content
             }

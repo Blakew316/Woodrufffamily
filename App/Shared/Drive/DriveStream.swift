@@ -513,6 +513,11 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
     /// From this far along a straight read, the next piece is asked for as soon as this one starts being read, so
     /// the film never waits for Google to start sending between pieces.
     private static let aheadFrom = 1
+    /// How many pieces after the one being read are asked for ahead (`ahead`): two of the biggest are 128 MB, half a
+    /// minute or more of the heaviest film, and the one after the next is on its way before the next is reached.
+    private static let aheadPieces = 2
+    /// Pieces being fetched at once, at most, for looking ahead (the player's own waits come first: `fetchingAtMost`).
+    private static let fetchingAhead = 3
     /// Pieces being fetched at once, at most, before the one used longest ago that nobody is waiting for is let go.
     private static let fetchingAtMost = 4
     /// The same while the app's own player reads: its picture and its sound each have the piece they're in and the
@@ -937,21 +942,40 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         if !ask(from: want.at, for: want) { fail(want, URLError(.resourceUnavailable)) }
     }
 
-    /// A film being read straight through: the piece after [piece] is asked for while this one is still being
-    /// read, so the film never waits for Google to start sending between pieces.
+    /// A film being read straight through: the pieces after [piece] are asked for while this one is still being
+    /// read, as far as `aheadPieces` of them (the biggest kind), so the film never waits for Google to start sending
+    /// between pieces. Whether or not the player's request goes that far: on an iPhone and an iPad it reads a film in
+    /// requests of a set length, a few hundred kilobytes each, and a look ahead that stopped at the request's end
+    /// never looked ahead at all; each piece was asked of Google only once the film had reached it, and a film that
+    /// needs 3 megabits a second, sent at 250, stopped to wait eleven times. A place only looked at (the first piece
+    /// there, read less than halfway) fetches nothing ahead.
     private func ahead(of want: Want, reading piece: Piece) {
-        guard piece.step >= Loader.aheadFrom else { return }
-        let next = piece.limit
-        guard next < min(want.end ?? .max, total ?? .max) else { return }
-        guard self.piece(holding: next) == nil, self.piece(bringing: next) == nil else { return }
-        guard pieces.filter({ $0.fetching }).count < 2 else { return }
-        ask(from: next, for: want)
+        guard piece.step >= Loader.aheadFrom || want.at - piece.offset >= piece.asked / 2 else { return }
+        let size = total ?? .max
+        var next = piece.limit
+        var count = 0
+        while next < size, count < Loader.aheadPieces {
+            if let held = self.piece(holding: next) ?? self.piece(bringing: next) {
+                next = max(held.limit, held.end)
+                count += 1
+                continue
+            }
+            guard pieces.filter({ $0.fetching }).count < Loader.fetchingAhead else { return }
+            guard ask(from: next, upTo: nil, sizeOnly: false, most: Loader.sizes.count - 1),
+                  let asked = self.piece(bringing: next) else { return }
+            next = asked.limit
+            count += 1
+        }
     }
 
-    /// Asks Google for the piece that starts at [at], for one of the player's requests.
+    /// Asks Google for the piece that starts at [at], for one of the player's requests: no further than it asked for
+    /// at a new place (the player looks at many places as it opens a film), a whole piece where it carries straight on
+    /// from the last one (a request of a set length there is the film being read, and the next request carries on
+    /// from where it ends).
     @discardableResult
     private func ask(from at: Int64, for want: Want) -> Bool {
-        ask(from: at, upTo: want.end, sizeOnly: want.request.dataRequest == nil, most: Loader.sizes.count - 1)
+        let straight = pieces.contains { $0.limit == at }
+        return ask(from: at, upTo: straight ? nil : want.end, sizeOnly: want.request.dataRequest == nil, most: Loader.sizes.count - 1)
     }
 
     /// Asks Google for the piece that starts at [at]: small at a new place in the film, twice the last one when it
