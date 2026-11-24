@@ -187,6 +187,10 @@ struct WatchView: View {
         }
         #endif
         .environment(\.zoomNamespace, zoom)
+        // Marked watched or taken off Continue Watching on a page outside Watch (the Search tab, the Mac's See All):
+        // the same, as it happens or when Watch is back on screen.
+        .onChange(of: WatchMarks.shared.count) { _, _ in marksChanged() }
+        .onAppear { marksChanged() }
         // Marked watched or taken off Continue Watching anywhere in Watch: gone at once, then asked again.
         .environment(\.watchChanged, WatchChanged(page: "watch") { key in
             if let key { withAnimation(.smooth) { _ = removed.insert(key) } }
@@ -429,6 +433,22 @@ struct WatchView: View {
     /// The library the page shows, as `body` works it out.
     private var showing: WatchHome? { shownHome(client) }
 
+    /// The marks made outside Watch (`WatchMarks`) that its rows were last read again for.
+    private static var marksRead = 0
+
+    /// Titles marked outside Watch since its rows were last read for them: the one taken off Continue Watching goes at
+    /// once, and Continue Watching and the rows are read again.
+    private func marksChanged() {
+        let now = WatchMarks.shared.count
+        guard now != Self.marksRead else { return }
+        Self.marksRead = now
+        if let key = WatchMarks.shared.removed { withAnimation(.smooth) { _ = removed.insert(key) } }
+        Task {
+            await load()
+            await loadSection(force: true)
+        }
+    }
+
     /// `lastAnswer`'s key for [source]'s library: on Apple TV with the page's own (Movies and TV Shows are two pages,
     /// each reading on its own: TV Shows opened just after Movies was read waited, showing its own older answer).
     private func answerKey(_ source: String) -> String {
@@ -556,6 +576,9 @@ struct WatchView: View {
             if !forced && (newer || (h.state == "ready" && sectionRead[place] == nil)) { await loadSection(force: true) }
         } catch {
             if Task.isCancelled { return }
+            // The rows still come: left unawaited, their read was cancelled with this one (the TV's Continue Watching
+            // timing out while its library still answered), and pulling the page down couldn't read them either.
+            await rows
             // What's shown stays (a blink in the Wi‑Fi isn't worth an empty page): this page's answer, the library the
             // app keeps from this TV, or the rows kept from last time. Only with nothing to show is it said why. (A
             // slow hub turned the kept library into "Can't Load the Library", though the page went on showing it.)
@@ -710,7 +733,28 @@ struct WatchChanged: Equatable {
     func callAsFunction(removed: String? = nil) { changed(removed) }
     static func == (a: Self, b: Self) -> Bool { a.page == b.page }
 }
-private struct WatchChangedKey: EnvironmentKey { static let defaultValue = WatchChanged(page: "") { _ in } }
+/// Outside Watch's own page (the Search tab on iPhone and iPad, See All on the Mac), a title marked watched or taken off
+/// Continue Watching is told here (`WatchMarks`), and Watch reads its rows again. (It did nothing: Watch's rows kept the
+/// old checkmark and the old Play for up to ten minutes.)
+private struct WatchChangedKey: EnvironmentKey {
+    static let defaultValue = WatchChanged(page: "") { key in Task { @MainActor in WatchMarks.shared.changed(key) } }
+}
+
+/// Titles marked watched (or taken off Continue Watching) on a page outside Watch's own: Watch hears each, whether
+/// it's showing at the time or comes back to the screen after (`WatchView.marksChanged`).
+@Observable @MainActor
+final class WatchMarks {
+    static let shared = WatchMarks()
+    /// One more with each mark.
+    private(set) var count = 0
+    /// The last one taken off Continue Watching, if it was.
+    private(set) var removed: String?
+
+    func changed(_ key: String?) {
+        removed = key
+        count += 1
+    }
+}
 
 /// How wide Watch's posters are: the Mac fits them to the window; elsewhere the usual 112 (Apple TV: its one size).
 private struct PosterWidthKey: EnvironmentKey {
