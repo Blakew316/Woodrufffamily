@@ -144,6 +144,11 @@ final class PhonePlayback {
     /// Whether [play]'s place is being caught up with the family's: nothing is kept of it until that's done.
     static func holdsPlace(_ play: PhonePlay) -> Bool { catchingUp.contains(play.id) }
 
+    /// What a player did with a newer place for the film just started in it (`catchUp`): moved there; not yet (the
+    /// film still opening, or not yet at the place it starts from: asked again in a moment); or nothing (another
+    /// film, or one someone has already moved along).
+    enum CaughtUp { case moved, opening, no }
+
     /// A film from Drive was started here from the place this device had for it. The family's devices share their
     /// places every few minutes, so another may have moved on since (the film watched on a TV to 1:10 and stopped a
     /// minute ago, this device still at 0:40): it started from the old place, and ten seconds later that was kept as
@@ -159,29 +164,42 @@ final class PhonePlayback {
         #endif
         catchingUp.insert(play.id)
         Task { @MainActor in
+            defer { catchingUp.remove(play.id) }
             let shared = Task { @MainActor in await DriveLibrary.shared.sync() }
             await wait(for: shared, atMost: 15)
-            catchingUp.remove(play.id)
             guard let ms = DriveLibrary.shared.resumePosition(play.key) else { return }
             let latest = ms / 1000
             guard abs(latest - play.start) > 10 else { return }
-            #if os(iOS)
-            let moved = PhoneOwnPlayer.shared.catchUp(play, to: latest) || NativePlayer.shared.catchUp(play, to: latest)
-            #elseif os(tvOS)
-            let moved = OwnPlayer.shared.catchUp(play, to: latest) || NativePlayer.shared.catchUp(play, to: latest)
-            #else
-            let moved = MacOwnPlayer.shared.catchUp(play, to: latest) || MacPlayer.shared.catchUp(play, to: latest)
-            #endif
-            if moved {
-                Diagnostics.shared.notePlayback("\(play.title): started at \(clock(play.start)), but another device had got to \(clock(latest)) since; moved there")
+            // The places can be here before the film has begun (its index still being read, Apple's player still
+            // loading or on its way to the place it starts from): asked again until it has, half a minute at most,
+            // with nothing kept of it meanwhile.
+            for _ in 0..<60 {
+                #if os(iOS)
+                let own = PhoneOwnPlayer.shared.catchUp(play, to: latest)
+                let apple = own == .moved ? CaughtUp.no : NativePlayer.shared.catchUp(play, to: latest)
+                #elseif os(tvOS)
+                let own = OwnPlayer.shared.catchUp(play, to: latest)
+                let apple = own == .moved ? CaughtUp.no : NativePlayer.shared.catchUp(play, to: latest)
+                #else
+                let own = MacOwnPlayer.shared.catchUp(play, to: latest)
+                let apple = own == .moved ? CaughtUp.no : MacPlayer.shared.catchUp(play, to: latest)
+                #endif
+                if own == .moved || apple == .moved {
+                    Diagnostics.shared.notePlayback("\(play.title): started at \(clock(play.start)), but another device had got to \(clock(latest)) since; moved there")
+                    return
+                }
+                guard own == .opening || apple == .opening else { return }
+                try? await Task.sleep(nanoseconds: 500_000_000)
             }
         }
     }
 
-    /// Whether a film at [now] is still where it was started ([play]'s place, give or take what it has played since):
-    /// one someone has already moved along is left where they put it.
-    static func stillAtStart(_ play: PhonePlay, now: Double) -> Bool {
-        now.isFinite && now >= play.start - 3 && now <= play.start + 25
+    /// How a film just started, now at [now], stands to the place it was started from ([play]'s): not there yet
+    /// (`.opening`: its first seek still on its way), moved on from it (`.no`: one someone has already moved along
+    /// is left where they put it), or still there, give or take what it has played since (nil: it can be moved).
+    static func awayFromStart(_ play: PhonePlay, now: Double) -> CaughtUp? {
+        guard now.isFinite, now >= play.start - 3 else { return .opening }
+        return now <= play.start + 25 ? nil : .no
     }
 
     /// Waits for [task], [seconds] at most: it goes on by itself after that, and whoever asked goes on without it.
@@ -1809,13 +1827,15 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
     }
 
     /// Another device had got to [seconds] in the film just started here (`PhonePlayback.catchUp`): moved there, if
-    /// it's this film and still where it was started. True when it was.
-    func catchUp(_ play: PhonePlay, to seconds: Double) -> Bool {
-        guard let p = player, current?.id == play.id, reopenPlace == nil,
-              PhonePlayback.stillAtStart(play, now: p.currentTime().seconds) else { return false }
+    /// it's this film and still where it was started.
+    func catchUp(_ play: PhonePlay, to seconds: Double) -> PhonePlayback.CaughtUp {
+        guard let p = player, current?.id == play.id else { return .no }
+        // (Not begun, or an item just opened again still finding its place: asked again in a moment.)
+        guard begun, reopenPlace == nil else { return .opening }
+        if let not = PhonePlayback.awayFromStart(play, now: p.currentTime().seconds) { return not }
         p.seek(to: CMTime(seconds: seconds, preferredTimescale: 600), toleranceBefore: PhonePlayback.nearEnough, toleranceAfter: PhonePlayback.nearEnough)
         lastPlace = seconds
-        return true
+        return .moved
     }
 
     #if os(tvOS)
@@ -2463,13 +2483,15 @@ final class MacPlayer: NSObject, NSWindowDelegate {
     }
 
     /// Another device had got to [seconds] in the film just started here (`PhonePlayback.catchUp`): moved there, if
-    /// it's this film and still where it was started. True when it was.
-    func catchUp(_ play: PhonePlay, to seconds: Double) -> Bool {
-        guard let p = player, current?.id == play.id, !placing,
-              PhonePlayback.stillAtStart(play, now: p.currentTime().seconds) else { return false }
+    /// it's this film and still where it was started.
+    func catchUp(_ play: PhonePlay, to seconds: Double) -> PhonePlayback.CaughtUp {
+        guard let p = player, current?.id == play.id else { return .no }
+        // (Not begun, or an item just opened still being taken to its place: asked again in a moment.)
+        guard begun, !placing else { return .opening }
+        if let not = PhonePlayback.awayFromStart(play, now: p.currentTime().seconds) { return not }
         p.seek(to: CMTime(seconds: seconds, preferredTimescale: 600), toleranceBefore: PhonePlayback.nearEnough, toleranceAfter: PhonePlayback.nearEnough)
         lastPlace = seconds
-        return true
+        return .moved
     }
 
     // MARK: The film check

@@ -340,11 +340,14 @@ final class MacOwnPlayer: NSObject, NSWindowDelegate {
     }
 
     /// Another device had got to [seconds] in the film just started here (`PhonePlayback.catchUp`): moved there, if
-    /// it's this film and still where it was started. True when it was.
-    func catchUp(_ play: PhonePlay, to seconds: Double) -> Bool {
-        guard let player, current?.id == play.id, PhonePlayback.stillAtStart(play, now: player.time) else { return false }
+    /// it's this film and still where it was started.
+    func catchUp(_ play: PhonePlay, to seconds: Double) -> PhonePlayback.CaughtUp {
+        guard current?.id == play.id else { return .no }
+        // (Still being opened, or not playing yet: asked again in a moment.)
+        guard let player, started else { return .opening }
+        if let not = PhonePlayback.awayFromStart(play, now: player.time) { return not }
         player.seek(to: seconds)
-        return true
+        return .moved
     }
 
     /// Where it got to, once it has played (one that never started would only stamp its old place as the newest).
