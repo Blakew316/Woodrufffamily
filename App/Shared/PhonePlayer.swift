@@ -721,6 +721,16 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         }
     }
 
+    /// Requests Apple's player has made from two places far apart while the film played. Not those an item makes as
+    /// it opens: the file's index and the place the film starts from are far apart for any film resumed part-way,
+    /// and an Apple TV made 22 such requests opening one item. Counted with those, a film opened again after the
+    /// connection had dropped was taken for one read from two places, and kept for the app's own player from then
+    /// on. So each item's requests count from when it first moves.
+    private func farNow() -> Int {
+        guard let base = farBase else { return farBefore }
+        return farBefore + max(0, (stream?.farAsksNow() ?? 0) - base)
+    }
+
     /// The film goes on in the app's own player (`PhoneOwnPlayer`; on Apple TV, `OwnPlayer`), from [seconds] in, when
     /// Apple's player can't be
     /// trusted with it, and starts there from now on:
@@ -739,7 +749,7 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
     private func toOwnPlayer(_ play: PhonePlay, at seconds: Double, asks: Int?, why: String) -> Bool {
         guard case .drive = play.source, play.key.hasPrefix("drive:") else { return false }
         guard !handingOver else { return true }
-        let far = farBefore + (stream?.farAsksNow() ?? 0)
+        let far = farNow()
         let twoPlaces = far >= max(1, asks ?? 20)
         let sound = stream?.soundNow() == true
         guard twoPlaces || (asks == nil && sound) else { return false }
@@ -872,6 +882,10 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
     /// the player read two places far apart (each new one counts from nothing).
     private var broughtBefore: Int64 = 0
     private var farBefore = 0
+    /// The stream's count of those requests when the item now playing first moved (nil until it has), and where the
+    /// film was at the look before this one (`farNow`).
+    private var farBase: Int?
+    private var farLookedAt: Double?
     /// Where the film last was while it was open and had found its place: where it's opened again, or handed on from,
     /// when its player can't say.
     private var lastPlace: Double = 0
@@ -1030,6 +1044,8 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         reopenPlace = nil
         broughtBefore = 0
         farBefore = 0
+        farBase = nil
+        farLookedAt = nil
         idleStalls = 0
         failedWords = nil
         owedToOwnPlayer = false
@@ -1497,6 +1513,8 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         reopenPlace = nil
         broughtBefore = 0
         farBefore = 0
+        farBase = nil
+        farLookedAt = nil
         lastPlace = play.start > 5 ? play.start : 0
         failedWords = nil
         owedToOwnPlayer = false
@@ -1546,6 +1564,9 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         let position = found ? at : (reopenPlace ?? lastPlace)
         if found, at > 0 { lastPlace = at }
         if open { lastOpened = item }
+        // (Requests from two places far apart count from when this item first moves: `farNow`.)
+        if farBase == nil, found, let before = farLookedAt, at > before, at - before < 5 { farBase = stream?.farAsksNow() ?? 0 }
+        farLookedAt = found ? at : nil
         let length = item.duration.seconds
         let over = open && length.isFinite && length > 0 && position >= length - 1
         let onScreen = (UIApplication.shared.applicationState == .active || inPictureInPicture)
@@ -1621,7 +1642,9 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
             next = AVPlayerItem(url: u)
         case .drive(let id):
             broughtBefore += stream?.broughtNow() ?? 0
-            farBefore += stream?.farAsksNow() ?? 0
+            farBefore = farNow()
+            farBase = nil
+            farLookedAt = nil
             let s = DriveStream(fileID: id, name: play.title)
             stream = s
             next = AVPlayerItem(asset: s.asset())
@@ -2080,6 +2103,10 @@ final class MacPlayer: NSObject, NSWindowDelegate {
     /// the player read two places far apart (each new one counts from nothing).
     private var broughtBefore: Int64 = 0
     private var farBefore = 0
+    /// The stream's count of those requests when the item now playing first moved (nil until it has), and where the
+    /// film was at the look before this one (`farNow`).
+    private var farBase: Int?
+    private var farLookedAt: Double?
     /// Where the film last was while it was open: where it's opened again from when its player can't say.
     private var lastPlace: Double = 0
     /// The item that has just opened is being taken to its place (it says 0:00 until it's there).
@@ -2191,6 +2218,16 @@ final class MacPlayer: NSObject, NSWindowDelegate {
         }
     }
 
+    /// Requests Apple's player has made from two places far apart while the film played. Not those an item makes as
+    /// it opens: the file's index and the place the film starts from are far apart for any film resumed part-way,
+    /// and an Apple TV made 22 such requests opening one item. Counted with those, a film opened again after the
+    /// connection had dropped was taken for one read from two places, and kept for the app's own player from then
+    /// on. So each item's requests count from when it first moves.
+    private func farNow() -> Int {
+        guard let base = farBase else { return farBefore }
+        return farBefore + max(0, (stream?.farAsksNow() ?? 0) - base)
+    }
+
     /// The film goes on in the app's own player (`MacOwnPlayer`), from [seconds] in, when Apple's player can't be
     /// trusted with it, and starts there from now on: it's reading the film from two places far apart at once
     /// ([asks] requests or more made while it did, over every stream this viewing has had), or ([asks] nil) it has
@@ -2199,7 +2236,7 @@ final class MacPlayer: NSObject, NSWindowDelegate {
     /// failing (opened again here instead).
     private func toOwnPlayer(_ play: PhonePlay, at seconds: Double, asks: Int?, why: String) -> Bool {
         guard case .drive = play.source, play.key.hasPrefix("drive:") else { return false }
-        let far = farBefore + (stream?.farAsksNow() ?? 0)
+        let far = farNow()
         let twoPlaces = far >= max(1, asks ?? 20)
         let sound = stream?.soundNow() == true
         guard twoPlaces || (asks == nil && sound), !MacOwnPlayer.hasGivenUp(on: play.key) else { return false }
@@ -2230,6 +2267,9 @@ final class MacPlayer: NSObject, NSWindowDelegate {
         let found = opened && !broken && !placing && at.isFinite
         let position = found ? at : lastPlace
         if found, at > 0 { lastPlace = at }
+        // (Requests from two places far apart count from when this item first moves: `farNow`.)
+        if farBase == nil, found, let before = farLookedAt, at > before, at - before < 5 { farBase = stream?.farAsksNow() ?? 0 }
+        farLookedAt = found ? at : nil
         let length = item.duration.seconds
         let over = found && length.isFinite && length > 0 && position >= length - 1
         let moving = broken || (opened ? p.timeControlStatus != .paused || stoppedItself : !pausedBySomeone)
@@ -2256,7 +2296,9 @@ final class MacPlayer: NSObject, NSWindowDelegate {
             next = AVPlayerItem(url: u)
         case .drive(let id):
             broughtBefore += stream?.broughtNow() ?? 0
-            farBefore += stream?.farAsksNow() ?? 0
+            farBefore = farNow()
+            farBase = nil
+            farLookedAt = nil
             let s = DriveStream(fileID: id, name: play.title)
             stream = s
             next = AVPlayerItem(asset: s.asset())
@@ -2304,6 +2346,8 @@ final class MacPlayer: NSObject, NSWindowDelegate {
         pausedBySomeone = false
         broughtBefore = 0
         farBefore = 0
+        farBase = nil
+        farLookedAt = nil
         idleStalls = 0
         lastPlace = play.start > 5 ? play.start : 0
         placing = false
