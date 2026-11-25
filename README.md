@@ -273,13 +273,17 @@ summary of what was installed where, and names the temporary folder its logs are
     its own (`App/macOS/MacFilmPlayer.swift`: `MacOwnPlayer`, `MacFilmView`), film by film; the Apple TV, which plays
     every Drive film in its own player already, does it for the films that player had handed to Apple's.
     A film the app's own player can't go on with is opened again there once, then handed back to Apple's player.
+    The sound track, the subtitles and the speed chosen go with a film from one player to the other, and on the Mac
+    the film stays in the window it was in (`MacPlayer.giveWindow`, `MacOwnPlayer.giveWindow`: in full screen it
+    stays in full screen), unless Apple's picture has left that window (picture in picture).
   - A film started on an iPhone, iPad, Mac or Apple TV asks the family's other devices where they had got to in it
     as it starts (`PhonePlayback.catchUp`), and moves there if one had got further; where it is isn't kept until
     that's known, nor before it has moved from where it was started.
   - `App/Shared/PhoneFilmCheck.swift`: plays a film in the iPhone, iPad or Apple TV app with nobody watching, in the
     simulator (launch arguments only), and prints how its players and stream get on. `App/macOS/MacFilmCheck.swift`
     does the same in the Mac's film window, in a second copy of the app that keeps nothing
-    (`-demo YES -macFilmCheck …`).
+    (`-demo YES -macFilmCheck …`); its steps can put the window in full screen, hand the film to the app's own
+    player, open it again and hand it back, and each line says whether the window is still the same one.
   - `FilmRuns.swift`, `FilmTrack.swift`, `FilmPlayer.swift`, `FilmIndexFile.swift`: the app's own film player (Apple TV).
     Apple's player can't play a film whose sound and picture are stored far apart: it hops between the two hundreds of
     times a second and stops every twenty seconds or so. This one has Apple's reader say where each sample is, reads each
