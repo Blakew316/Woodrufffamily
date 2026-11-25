@@ -15,7 +15,8 @@ import AVFoundation
 /// - `-phoneFilmCheckPlayer`: "apple" (Apple's player, which hands the film to the app's own when it must) or "own".
 /// - `-phoneFilmCheckScript "30:seek=1200;60:pause;65:play;90:speed=2"`: things done at those seconds, as someone
 ///   watching would: seek, pause, play, and for the app's own player's screen controls, hide, speed, fill, pip, back,
-///   forward, playpause, words, close.
+///   forward, playpause, words, close. For Apple's player also handover (to the app's own player, now) and stick
+///   (held still from then on, as a player that has stopped by itself stands, to see what is done about it).
 ///
 /// Every "Playback" line the players write for the Macs' log is printed ("PLAYBACK …") instead of kept, and every
 /// five seconds a line says where the film is and how the player and its stream stand ("CHECK …").

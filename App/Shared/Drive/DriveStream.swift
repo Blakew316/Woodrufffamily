@@ -74,19 +74,20 @@ final class DriveStream: NSObject {
     /// 3.1 GB to the player, 130 MB kept at most"), for the Macs' log.
     func askedNow() -> String { loader.notes.tally }
 
-    /// Whether Apple's player has been reading this film from two places at once: at least [asks] of its requests made
-    /// while it had requests open more than 16 MB apart. A film read the usual way makes none (The Hunger Games on a
+    /// How many of Apple's player's requests were made while it read this film from two places far apart: requests
+    /// open 64 MB or more from each other at that moment. A film read the usual way makes none (The Hunger Games on a
     /// Mac: 56 requests in six minutes, none of them; the same on an iPad simulator); on one iPad the same film made
-    /// 410 in a few minutes, was handed 822 MB for 286 MB of film, and stopped for good.
-    func twoPlacesNow(asks: Int) -> Bool { loader.notes.twoPlaces(asks: asks) }
+    /// 410 in a few minutes, two places 542 MB apart, was handed 822 MB for 286 MB of film, and stopped for good.
+    func farAsksNow() -> Int { loader.notes.farAsks }
 
     /// Whether the player has been waiting on Google for [seconds] or more: something it asked for isn't held and
     /// nothing has been handed to it since. A film that stands still while this is false has everything it asked for:
     /// it's the player that stopped, not the connection.
     func waitingOnGoogleNow(for seconds: Double = 5) -> Bool { loader.notes.owedFor >= seconds }
 
-    /// How much of the film has been sent by Google and handed to the player so far (bytes; only ever more): while a
-    /// film stands still, this going up says it's waiting for a slow connection, not frozen (`FilmFreeze`).
+    /// How much of the film Google has sent so far (bytes; only ever more): while a film stands still, this going up
+    /// says it's waiting for a slow connection, not frozen (`FilmFreeze`). Not what the player was handed: a player
+    /// that has stopped can go on asking and be handed the same kept parts again, which brings the film no further.
     func broughtNow() -> Int64 { loader.notes.brought }
 
     /// Whether the player is hopping between two places in the film all the time (its sound and its picture, stored
@@ -344,9 +345,11 @@ private final class StreamNotes: @unchecked Sendable {
     private var dropped = 0
     private var mostPlaces = 0
     private var widest: Int64 = 0
-    /// The player's requests for a set length (not "to the end"), and those made while it read from two places.
+    /// The player's requests for a set length (not "to the end"), those made while it read from two places, and
+    /// those of them made while the two were 64 MB or more apart.
     private var fixed = 0
     private var apart = 0
+    private var far = 0
     /// Pieces put into files, and whether one couldn't be.
     private var files = 0
     private var filesFailed = false
@@ -382,6 +385,7 @@ private final class StreamNotes: @unchecked Sendable {
         wanted += 1
         if bounded { fixed += 1 }
         if p.count > 1 { apart += 1 }
+        if p.count > 1, p.spread >= (64 << 20) { far += 1 }
         mostPlaces = max(mostPlaces, p.count)
         widest = max(widest, p.spread)
     }
@@ -424,11 +428,11 @@ private final class StreamNotes: @unchecked Sendable {
     func keeping(_ bytes: Int64) { lock.lock(); most = max(most, bytes); lock.unlock() }
     func refuse(_ why: String, limit isLimit: Bool) { lock.lock(); refused = why; limit = isLimit; lock.unlock() }
 
-    /// The player has asked [asks] times or more while reading two places.
-    func twoPlaces(asks: Int) -> Bool { lock.lock(); defer { lock.unlock() }; return apart >= max(1, asks) }
+    /// How many times the player has asked while reading two places 64 MB or more apart.
+    var farAsks: Int { lock.lock(); defer { lock.unlock() }; return far }
 
-    /// Everything Google has sent and everything handed to the player, together: only ever more.
-    var brought: Int64 { lock.lock(); defer { lock.unlock() }; return sent + handed }
+    /// Everything Google has sent: only ever more.
+    var brought: Int64 { lock.lock(); defer { lock.unlock() }; return sent }
 
     var refusal: String? { lock.lock(); defer { lock.unlock() }; return refused }
     /// Google refused the file with its daily limit.
@@ -445,7 +449,8 @@ private final class StreamNotes: @unchecked Sendable {
         if bestThree > 0 { text += String(format: ", up to %.0f Mb/s", Double(bestThree) * 8 / 3 / 1_000_000) }
         text += ", \(Self.size(most)) kept at most"
         text += ", \(Self.size(twice)) of it asked twice, \(starts) fresh starts"
-        text += ", the player asked \(wanted) times (\(fixed) for a set length, \(apart) while reading two places)"
+        text += ", the player asked \(wanted) times (\(fixed) for a set length, \(apart) while reading two places"
+        text += far > 0 ? ", \(far) of those far apart)" : ")"
         text += " and dropped \(dropped)"
         text += mostPlaces == 1 ? ", 1 place at once at most" : ", \(mostPlaces) places at once at most"
         if widest > 0 { text += " (\(Self.size(widest)) apart)" }

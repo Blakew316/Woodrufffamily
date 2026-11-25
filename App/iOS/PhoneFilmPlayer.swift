@@ -28,12 +28,10 @@ final class PhoneOwnPlayer {
     /// as the app ran, one bad moment left a film with Apple's player for days on an iPad that's never closed.)
     private static var gaveUp: [String: Date] = [:]
     private static let gaveUpFor: TimeInterval = 600
+    /// How many times running it has given each film up without playing it in between (`start`).
+    private static var gaveUpTimes: [String: Int] = [:]
     /// When each film was last opened again here by itself after its player gave up (`tick`).
     private static var openedAgain: [String: Date] = [:]
-    /// Films that are its for now (until the app is closed): Apple's player stopped on them while the connection or
-    /// Google was failing, which says nothing lasting about the film.
-    private static var forNow: Set<String> = []
-
     static func hasGivenUp(on key: String) -> Bool {
         guard let at = gaveUp[key] else { return false }
         if Date().timeIntervalSince(at) < gaveUpFor { return true }
@@ -46,9 +44,8 @@ final class PhoneOwnPlayer {
         (UserDefaults.standard.stringArray(forKey: filmsKey) ?? []).contains(key)
     }
 
-    /// [key] is one of its films: from now on ([lasting]), or until the app is closed.
-    static func remember(_ key: String, lasting: Bool = true) {
-        guard lasting else { forNow.insert(key); return }
+    /// [key] is one of its films from now on.
+    static func remember(_ key: String) {
         var all = UserDefaults.standard.stringArray(forKey: filmsKey) ?? []
         guard !all.contains(key) else { return }
         all.append(key)
@@ -63,8 +60,8 @@ final class PhoneOwnPlayer {
         all.removeAll { $0 == key }
         UserDefaults.standard.set(all, forKey: filmsKey)
         gaveUp[key] = nil
+        gaveUpTimes[key] = nil
         openedAgain[key] = nil
-        forNow.remove(key)
     }
 
     /// The film check's line (`PhoneFilmCheck`): where the film is and how the player, its screen and its stream stand.
@@ -93,12 +90,17 @@ final class PhoneOwnPlayer {
     /// Whether [play] is one for the app's own player.
     static func plays(_ play: PhonePlay) -> Bool {
         guard case .drive = play.source, !hasGivenUp(on: play.key) else { return false }
-        return knows(play.key) || forNow.contains(play.key)
+        return knows(play.key)
     }
 
-    /// Plays [play] on this device: in the app's own player when it's one of its films, else in Apple's. Whichever
-    /// was showing a film closes first.
+    /// Play pressed: plays [play] on this device, in the app's own player when it's one of its films, else in
+    /// Apple's. Whichever was showing a film closes first.
+    ///
+    /// A film the app's own player gave up on a moment ago gets a fresh try with each Play: these are the films
+    /// Apple's player stops on, and one slow start here left such a film with Apple's player, to freeze again. Not one
+    /// it has given up twice running without playing it in between: that one waits out its ten minutes.
     static func start(_ play: PhonePlay) {
+        if (gaveUpTimes[play.key] ?? 0) < 2 { gaveUp[play.key] = nil }
         if plays(play) {
             NativePlayer.shared.closeForAnother()
             shared.present(play)
@@ -106,6 +108,13 @@ final class PhoneOwnPlayer {
             shared.closeForAnother()
             NativePlayer.shared.present(play)
         }
+    }
+
+    /// A film handed over by Apple's player part-way (`NativePlayer.toOwnPlayer`, which has made sure this player
+    /// hasn't just given it up): goes on here.
+    static func handOver(_ play: PhonePlay) {
+        NativePlayer.shared.closeForAnother()
+        shared.present(play)
     }
 
     private var screen: PhoneFilmScreen?
@@ -269,6 +278,7 @@ final class PhoneOwnPlayer {
     /// minutes (`gaveUp`), from [seconds] in, and says why if it can't play it either.
     private func giveToApple(_ play: PhonePlay, at seconds: Double, _ what: String, _ error: Error?) {
         Self.gaveUp[play.key] = Date()
+        Self.gaveUpTimes[play.key, default: 0] += 1
         Diagnostics.shared.notePlayback("\(play.title): the app’s own player \(what) (\(PlayCrumb.trail(error))); Apple’s player has it for now")
         let on = PhonePlay(source: play.source, key: play.key, title: play.title, start: seconds.isFinite ? max(0, seconds) : play.start,
                            art: play.art, copyOf: play.copyOf)
@@ -329,7 +339,10 @@ final class PhoneOwnPlayer {
         guard let player, let play = current, let screen else { return }
         ticks += 1
         let state = player.state
-        if state == .playing, !started { started = true }
+        if state == .playing, !started {
+            started = true
+            Self.gaveUpTimes[play.key] = nil
+        }
         // The app put away with no picture in picture: the film stops, and its picture's decoder is left alone until
         // it's back (`FilmPlayer.pictureAway`). Looked at here every second, whichever way it came to be so: the app
         // left, picture in picture closed or never started, Play pressed from outside the app.

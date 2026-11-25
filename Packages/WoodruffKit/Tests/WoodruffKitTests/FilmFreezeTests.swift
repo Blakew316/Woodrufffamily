@@ -13,8 +13,9 @@ final class FilmFreezeTests: XCTestCase {
         return steps
     }
 
-    private func look(_ at: Double, position: Double, loaded: Double? = nil, bytes: Int64 = 0, wants: Bool = true) -> FilmFreeze.Look {
-        FilmFreeze.Look(at: at, position: position, loaded: loaded ?? position, bytes: bytes, wantsToPlay: wants)
+    private func look(_ at: Double, position: Double, loaded: Double? = nil, bytes: Int64 = 0, wants: Bool = true,
+                      failed: Bool = false) -> FilmFreeze.Look {
+        FilmFreeze.Look(at: at, position: position, loaded: loaded ?? position, bytes: bytes, wantsToPlay: wants, failed: failed)
     }
 
     func testAFilmThatPlaysIsLeftAlone() {
@@ -51,13 +52,50 @@ final class FilmFreezeTests: XCTestCase {
         XCTAssertEqual(steps.map { $0.0 }, [188, 200])
     }
 
-    /// A slow connection: the film stands still but more of it keeps coming. That is waiting, however long it takes.
+    /// A slow connection: the film stands still but more of it keeps coming, and the player takes a little more of it
+    /// in each minute. That is waiting, however long it takes.
     func testAFilmStillArrivingIsNotFrozen() {
         var watch = FilmFreeze()
-        let steps = run(&watch, from: 0, to: 400) { at in
-            self.look(at, position: min(at, 180), bytes: Int64(at) * 50_000)
+        let steps = run(&watch, from: 0, to: 500) { at in
+            self.look(at, position: min(at, 180), loaded: at < 180 ? at : 180 + 0.3 * ((at - 180) / 60).rounded(.down),
+                      bytes: Int64(at) * 50_000)
         }
         XCTAssertTrue(steps.isEmpty)
+    }
+
+    /// The player has stopped but goes on asking, and parts of the film keep arriving that it takes none of in (the
+    /// iPad's films: 822 MB handed to the player for 286 MB of film). Two minutes of that is frozen, not waiting.
+    func testAFilmThePlayerTakesNothingMoreOfIsOpenedAgain() {
+        var watch = FilmFreeze()
+        let steps = run(&watch, from: 0, to: 310) { at in
+            self.look(at, position: min(at, 180), bytes: Int64(at) * 50_000)
+        }
+        XCTAssertEqual(steps.map { $0.1 }, [.reopen])
+        XCTAssertEqual(steps.first?.0, 300)
+    }
+
+    /// The player says it can't go on with the film (its item failed): opened again after a few seconds, with nothing
+    /// to wait for, and said why once that hasn't helped three times.
+    func testAFilmThePlayerCantGoOnWithIsOpenedAgainSooner() {
+        var watch = FilmFreeze()
+        let steps = run(&watch, from: 0, to: 230) { at in
+            self.look(at, position: min(at, 180), loaded: 240, bytes: Int64(at) * 50_000, failed: at > 180)
+        }
+        XCTAssertEqual(steps.map { $0.1 }, [.reopen, .reopen, .reopen, .giveUp])
+        XCTAssertEqual(steps.map { $0.0 }, [188, 196, 204, 212])
+    }
+
+    /// How long it has stood still is told, and is nothing again once it moves or someone pauses it.
+    func testHowLongItHasStoodStillIsTold() {
+        var watch = FilmFreeze()
+        _ = run(&watch, from: 0, to: 190) { at in self.look(at, position: min(at, 180), bytes: Int64(at) * 50_000) }
+        XCTAssertEqual(watch.still, 10)
+        _ = watch.look(look(191, position: 181))
+        XCTAssertEqual(watch.still, 0)
+        _ = run(&watch, from: 192, to: 200) { at in self.look(at, position: 181) }
+        XCTAssertEqual(watch.still, 9)
+        _ = watch.look(look(201, position: 181, wants: false))
+        XCTAssertEqual(watch.still, 0)
     }
 
     /// Opened again three times, twenty seconds apart, and frozen still: said why, once.
@@ -68,14 +106,36 @@ final class FilmFreezeTests: XCTestCase {
         XCTAssertEqual(steps.map { $0.0 }, [200, 220, 240, 260])
     }
 
-    /// A film that played calmly for five minutes after being opened again gets its three tries back.
+    /// A film that played on for a minute after being opened again gets its three tries back.
     func testTheTriesComeBackAfterItPlaysCalmly() {
         var watch = FilmFreeze()
         // Frozen at 180 until it's opened again at 200, then it plays on from there.
         _ = run(&watch, from: 0, to: 200) { at in self.look(at, position: min(at, 180)) }
         XCTAssertEqual(watch.reopens, 1)
-        _ = run(&watch, from: 201, to: 520) { at in self.look(at, position: 180 + (at - 200)) }
+        _ = run(&watch, from: 201, to: 255) { at in self.look(at, position: 180 + (at - 200)) }
+        XCTAssertEqual(watch.reopens, 1)
+        _ = run(&watch, from: 256, to: 265) { at in self.look(at, position: 180 + (at - 200)) }
         XCTAssertEqual(watch.reopens, 0)
+    }
+
+    /// A film that freezes every four minutes, and plays on each time it's opened again, is never given up on.
+    func testAFilmEachReopeningRevivesIsNeverGivenUpOn() {
+        var watch = FilmFreeze()
+        var position = 0.0
+        var frozenSince: Double?
+        var steps: [FilmFreeze.Step] = []
+        for second in 0...3600 {
+            let at = Double(second)
+            // Plays for four minutes, then stands still until it's opened again.
+            if frozenSince == nil, second > 0, second % 240 == 0 { frozenSince = at }
+            if frozenSince == nil { position += 1 }
+            let step = watch.look(look(at, position: position))
+            if step == .reopen { frozenSince = nil }
+            if step != .none { steps.append(step) }
+        }
+        XCTAssertFalse(steps.contains(.giveUp))
+        XCTAssertGreaterThanOrEqual(steps.filter { $0 == .reopen }.count, 10)
+        XCTAssertLessThanOrEqual(watch.reopens, 1)
     }
 
     /// A pause by someone in the middle of a freeze starts the count afresh when they press play.
