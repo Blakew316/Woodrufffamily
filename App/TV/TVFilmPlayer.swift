@@ -582,6 +582,20 @@ final class OwnPlayer {
             screen.close()
             return
         }
+        // The film Google sends must be the one the kept index was read from. (Looked at before a failure is acted
+        // on: a film saved over in Drive with a smaller one failed at its first read, before this was reached, and
+        // was opened again from the same old index at every Play.)
+        if !checkedIndex, let index, let stream, stream.sizeNow() != nil {
+            checkedIndex = true
+            if !FilmIndex.stillRight(index, stream), case .drive(let id) = play.source {
+                Diagnostics.shared.notePlayback("\(play.title): the film has changed since its index was kept; read again")
+                FilmIndex.forget(id)
+                var again = play
+                again.start = player.time
+                present(again)
+                return
+            }
+        }
         if state == .failed, !said {
             failed(why(player.failure))
             return
@@ -606,18 +620,6 @@ final class OwnPlayer {
             Diagnostics.shared.notePlayback("\(play.title), the app’s own player: \(what) at \(PhonePlayback.clock(time)) [\(PlayCrumb.resources)]")
             if !openAgain(play, why: what, emptying: false) { failed(PhonePlayback.frozen) }
             return
-        }
-        // The film Google sends must be the one the kept index was read from.
-        if !checkedIndex, let index, let stream, stream.sizeNow() != nil {
-            checkedIndex = true
-            if !FilmIndex.stillRight(index, stream), case .drive(let id) = play.source {
-                Diagnostics.shared.notePlayback("\(play.title): the film has changed since its index was kept; read again")
-                FilmIndex.forget(id)
-                var again = play
-                again.start = player.time
-                present(again)
-                return
-            }
         }
         offerNext()
         if ticks % 10 == 0 {
@@ -745,6 +747,10 @@ final class OwnPlayer {
     private func openAgain(_ play: PhonePlay, why: String, emptying: Bool) -> Bool {
         guard Self.openedAgain[play.key].map({ Date().timeIntervalSince($0) > 300 }) ?? true else { return false }
         Self.openedAgain[play.key] = Date()
+        // Opened from the index kept on this Apple TV, and the trouble wasn't want of room: read from Google again
+        // this time (a film saved over in Drive with one of the same size played from the old index, and failed the
+        // same way every time).
+        if !emptying, let index, index.file != nil, !index.fresh, case .drive(let id) = play.source { FilmIndex.forget(id) }
         var again = play
         again.start = max(0, (player?.time ?? play.start) - 3)
         Diagnostics.shared.notePlayback("\(play.title), the app’s own player: \(why), so it’s let go of and opened again from \(Int(again.start)) s in")

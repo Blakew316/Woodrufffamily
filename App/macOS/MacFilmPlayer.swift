@@ -272,6 +272,19 @@ final class MacOwnPlayer: NSObject, NSWindowDelegate {
             window?.close()
             return
         }
+        // The film Google sends must be the one the kept index was read from: a file saved over in Drive under the
+        // same name plays as noise from the old index. It's forgotten, and the film opened again from where it is.
+        if !checkedIndex, let index, let stream, stream.sizeNow() != nil {
+            checkedIndex = true
+            if !FilmIndex.stillRight(index, stream), case .drive(let id) = play.source {
+                Diagnostics.shared.notePlayback("\(play.title): the film has changed since its index was kept; read again")
+                FilmIndex.forget(id)
+                var again = play
+                again.start = player.time
+                present(again)
+                return
+            }
+        }
         if state == .failed, !said {
             let error = player.failure
             // The connection or Google: said. Anything else is this player's trouble with the film: opened again
@@ -298,18 +311,6 @@ final class MacOwnPlayer: NSObject, NSWindowDelegate {
             openAgainOrGive(play, player, state == .playing ? "stood still while playing" : "waited with nothing to wait for", nil)
             return
         }
-        // The film Google sends must be the one the kept index was read from: a file saved over in Drive under the
-        // same name plays as noise from the old index. It's forgotten, and the film opened again from where it is.
-        if !checkedIndex, let index, let stream, stream.sizeNow() != nil {
-            checkedIndex = true
-            if !FilmIndex.stillRight(index, stream), case .drive(let id) = play.source {
-                Diagnostics.shared.notePlayback("\(play.title): the film has changed since its index was kept; read again")
-                FilmIndex.forget(id)
-                var again = play
-                again.start = player.time
-                present(again)
-            }
-        }
     }
 
     /// The film can't go on here as it stands ([what]), and it isn't the connection: let go of and opened again here,
@@ -322,6 +323,8 @@ final class MacOwnPlayer: NSObject, NSWindowDelegate {
             return
         }
         Self.openedAgain[play.key] = Date()
+        // Opened from the index kept on this Mac: read from Google again this time.
+        if let index, index.file != nil, !index.fresh, case .drive(let id) = play.source { FilmIndex.forget(id) }
         let from = max(0, at - 3)
         Diagnostics.shared.notePlayback("\(play.title), the app’s own player: \(what) at \(PhonePlayback.clock(at)) (\(PlayCrumb.trail(error))); let go of and opened again from \(PhonePlayback.clock(from))")
         report()
