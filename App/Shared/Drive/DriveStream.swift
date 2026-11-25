@@ -85,6 +85,10 @@ final class DriveStream: NSObject {
     /// it's the player that stopped, not the connection.
     func waitingOnGoogleNow(for seconds: Double = 5) -> Bool { loader.notes.owedFor >= seconds }
 
+    /// Whether the player is owed anything at this moment: something it asked for that isn't held yet. A film that
+    /// stops to wait while this is false wasn't waiting for the connection.
+    func owingNow() -> Bool { loader.notes.owedFor > 0 }
+
     /// How much of the film Google has sent so far (bytes; only ever more): while a film stands still, this going up
     /// says it's waiting for a slow connection, not frozen (`FilmFreeze`). Not what the player was handed: a player
     /// that has stopped can go on asking and be handed the same kept parts again, which brings the film no further.
@@ -603,6 +607,8 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         var attempts = 0
         var busy = 0
         var signedInAgain = false
+        /// Times running a sign-in couldn't be had for it for want of the connection (`fetch`).
+        var tokenTries = 0
         /// Google's refusal (its status and the reason it sent), read whole before anything is decided.
         var status = 0
         var body = Data()
@@ -1154,15 +1160,21 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
                 let ns = error as NSError
                 streamQueue.async {
                     // The connection, not the sign-in (the Wi‑Fi hiccuping as the hour's sign-in runs out): asked again
-                    // in a moment, as a piece is, instead of the film stopping with "No connection".
+                    // in a moment, as a piece is, instead of the film stopping with "No connection". With a count of
+                    // its own and a dropped transfer's patience (half a minute): counted with the piece's tries and
+                    // three at most, a MacBook opened after an hour with a film paused had about six seconds for its
+                    // Wi‑Fi to be back, and none if the transfer under way had already failed three times.
                     let passing = (error as? URLError).map { Loader.transient.contains($0.code) || $0.code == .notConnectedToInternet } ?? false
-                    let again = passing && piece.attempts < 3
-                    Task { @MainActor in
-                        Diagnostics.shared.notePlayback("Drive sign-in couldn’t be renewed (\(ns.domain) \(ns.code))" + (again ? ", asked again" : ""))
+                    let again = passing && piece.tokenTries < Loader.connectionTries
+                    // (Written down the first time and the last, not nine times over.)
+                    if !again || piece.tokenTries == 0 {
+                        Task { @MainActor in
+                            Diagnostics.shared.notePlayback("Drive sign-in couldn’t be renewed (\(ns.domain) \(ns.code))" + (again ? ", asked again" : ""))
+                        }
                     }
                     guard again else { self.gaveUp(piece, error); return }
-                    piece.attempts += 1
-                    self.again(piece, after: Double(piece.attempts))
+                    piece.tokenTries += 1
+                    self.again(piece, after: min(5, 0.5 * pow(2, Double(piece.tokenTries - 1))))
                 }
             }
         }
@@ -1171,6 +1183,7 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
     /// Asks Google for what's left of [piece]: from the last byte of it that has arrived to the last one asked for.
     private func send(_ piece: Piece, token: String) {
         guard pieces.contains(where: { $0 === piece }), piece.fetching else { return }   // let go meanwhile
+        piece.tokenTries = 0
         let start = piece.end, last = piece.limit - 1
         guard start <= last else { arrived(piece); return }
         var r = URLRequest(url: acknowledge ? GoogleDrive.mediaURL(fileID, acknowledgeAbuse: true) : GoogleDrive.mediaURL(fileID))
