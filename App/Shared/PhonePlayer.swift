@@ -734,7 +734,16 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
     /// with nothing moving and nothing more of it arriving. On an iPad films stopped a few minutes in and stayed
     /// stopped, the player still up, until they were closed.
     private var freezeWatch: Task<Void, Never>?
-    private var freeze = FilmFreeze(reopensAtMost: NativePlayer.reopensAtMost)
+    private var freeze = NativePlayer.freshFreeze()
+    /// A film standing still with nothing arriving is acted on after fifteen seconds on an iPhone or iPad (where
+    /// films froze), twenty on an Apple TV.
+    private static func freshFreeze() -> FilmFreeze {
+        #if os(iOS)
+        return FilmFreeze(reopenAfter: 15, reopensAtMost: reopensAtMost)
+        #else
+        return FilmFreeze(reopensAtMost: reopensAtMost)
+        #endif
+    }
     /// How many times a film is opened again before it's said why it can't go on: with the connection gone that is
     /// about two minutes of trying (each new stream tries for half a minute).
     private static let reopensAtMost = 5
@@ -1355,7 +1364,7 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
     /// From the film's start to its close, a look every second (`lookForFreeze`).
     private func watchForFreeze(_ p: AVPlayer, _ play: PhonePlay) {
         freezeWatch?.cancel()
-        freeze = FilmFreeze(reopensAtMost: Self.reopensAtMost)
+        freeze = Self.freshFreeze()
         checkStuck = false
         stoppedItself = false
         pausedBySomeone = false
