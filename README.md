@@ -257,13 +257,20 @@ summary of what was installed where, and names the temporary folder its logs are
   - `FilmStartWatch.swift`: how long each film takes to start on a TV's own player, worked out from the TV's answers
     (when its player opened, when it knew the film's length, when it began to play). Each start is a "Playback" line
     in `~/Library/Logs/Woodruff Family/diagnostics.log` on the Macs: the TV app times its starts only in Android's log.
-  - `FilmFreeze.swift`: tells a film that has frozen on an iPhone or iPad from one waiting on a slow connection. Still
-    with its next part in hand, it's told to play; with nothing moving or arriving for 20 seconds it's opened again at
-    the same place, three times at most, then it's said why (`NativePlayer.lookForFreeze` in `App/Shared/PhonePlayer.swift`).
-    Each step is a "Playback" line in `diagnostics.log`, as are memory warnings during a film.
-    A film Apple's player reads from two places far apart (its sound stored far from its picture) is what froze: on an
-    iPhone or iPad it's handed to the app's own player as soon as that's seen, and starts there from then on
-    (`App/iOS/PhoneFilmPlayer.swift`: `PhoneOwnPlayer` and its touch screen, `PhoneFilmScreen`).
+  - `FilmFreeze.swift`: tells a film that has frozen in Apple's player (iPhone, iPad, Mac) from one waiting on a slow
+    connection. Still with its next part in hand, it's told to play; with nothing moving and nothing more arriving
+    from Google for 20 seconds, with the player taking in nothing more of it for two minutes, or with its item failed
+    part-way, it's opened again at the same place (five times, then it's said why). A film someone paused stays
+    paused. `NativePlayer.lookForFreeze` and `MacPlayer.look` in `App/Shared/PhonePlayer.swift`; each step is a
+    "Playback" line in `diagnostics.log`, as are memory warnings and every stop during a film on an iPhone or iPad.
+    On an iPhone or iPad a film Apple's player can't be trusted with goes on in the app's own player, from where it
+    was, and starts there from then on (`App/iOS/PhoneFilmPlayer.swift`: `PhoneOwnPlayer` and its touch screen,
+    `PhoneFilmScreen`): one it reads from two places far apart, one that froze or failed with its stream sound, one
+    that stopped to wait three times on a connection twice as fast as the film. After two such films on a device,
+    every Drive film starts in the app's own player there. With the connection gone the film stays in Apple's player
+    and is opened again there.
+  - `App/iOS/PhoneFilmCheck.swift`: plays a film in the iPhone and iPad app with nobody watching, in the simulator
+    (launch arguments only), and prints how its players and stream get on.
   - `FilmRuns.swift`, `FilmTrack.swift`, `FilmPlayer.swift`, `FilmIndexFile.swift`: the app's own film player (Apple TV).
     Apple's player can't play a film whose sound and picture are stored far apart: it hops between the two hundreds of
     times a second and stops every twenty seconds or so. This one has Apple's reader say where each sample is, reads each

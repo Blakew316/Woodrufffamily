@@ -14,9 +14,12 @@ import WoodruffKit
 /// places 542 MB apart, no stall, no pause and no error). The app's own player reads each track straight on from
 /// its own place, as it does on the Apple TV and as the Android TVs' player does.
 ///
-/// It has the films Apple's player has been seen reading that way on this device (`remember`): Apple's player hands
-/// such a film over as soon as it's seen (`NativePlayer.toOwnPlayer`), from where it is, and the film starts here from
-/// then on. A film it can't open, or can't go on with, goes back to Apple's player.
+/// It has the films Apple's player has been seen reading that way on this device, or has stopped on with the film
+/// arriving soundly (`remember`): Apple's player hands such a film over as soon as it's seen
+/// (`NativePlayer.toOwnPlayer`), from where it is, and the film starts here from then on. Once that has happened to
+/// two films on a device, every Drive film starts here on it (`startsHere`): the trouble is that device's player's,
+/// not the films' (on the one iPad it was every film played, and each would otherwise stop once before it was
+/// handed over). A film it can't open, or can't go on with, goes back to Apple's player.
 @MainActor
 final class PhoneOwnPlayer {
     static let shared = PhoneOwnPlayer()
@@ -39,9 +42,15 @@ final class PhoneOwnPlayer {
         return false
     }
 
-    /// Whether [key] is a film that's been seen read from two places by Apple's player.
+    /// Whether [key] is a film Apple's player has handed over on this device.
     static func knows(_ key: String) -> Bool {
         (UserDefaults.standard.stringArray(forKey: filmsKey) ?? []).contains(key)
+    }
+
+    /// Whether every Drive film starts in the app's own player on this device: Apple's player has had to hand over
+    /// two different films here.
+    static var startsHere: Bool {
+        (UserDefaults.standard.stringArray(forKey: filmsKey) ?? []).count >= 2
     }
 
     /// [key] is one of its films from now on.
@@ -90,7 +99,7 @@ final class PhoneOwnPlayer {
     /// Whether [play] is one for the app's own player.
     static func plays(_ play: PhonePlay) -> Bool {
         guard case .drive = play.source, !hasGivenUp(on: play.key) else { return false }
-        return knows(play.key)
+        return knows(play.key) || startsHere
     }
 
     /// Play pressed: plays [play] on this device, in the app's own player when it's one of its films, else in
