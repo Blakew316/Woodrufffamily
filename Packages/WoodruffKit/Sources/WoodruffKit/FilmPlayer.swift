@@ -296,8 +296,10 @@ public final class FilmPlayer: @unchecked Sendable {
     private var startPending: Date?
     /// When the picture's clock was last held up against the sound's, and how far apart they've been lately.
     private var stepCheckedAt = Date.distantPast
-    /// When the sound's clock was last running while the film played, or wasn't meant to be (`watchSoundClock`).
+    /// When the sound's clock was last running while the film played, or wasn't meant to be, and where it stood then
+    /// (`watchSoundClock`).
     private var soundClockSeen = Date()
+    private var soundClockStoodAt = CMTime.invalid
     private var pictureOffAverage = 0.0
     private let soundRenderer = AVSampleBufferAudioRenderer()
     private var pictureRenderer: AVSampleBufferVideoRenderer?
@@ -992,6 +994,18 @@ public final class FilmPlayer: @unchecked Sendable {
         }
     }
 
+    /// The device had no room for something (memory or address space, files, network buffers): ENOMEM, ENFILE, EMFILE
+    /// or ENOBUFS, at any depth of [error].
+    static func outOfRoom(_ error: Error?) -> Bool {
+        var e = error as NSError?
+        for _ in 0..<5 {
+            guard let x = e else { return false }
+            if x.domain == NSPOSIXErrorDomain, [12, 23, 24, 55].contains(x.code) { return true }
+            e = x.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        return false
+    }
+
     private func arrived(_ run: FilmRun, _ result: Result<Data, Error>, for pipe: Pipe, turn: Int, resets: Int, asked: Date) {
         // Asked for before the film was moved, before this track was started again from somewhere (its frames
         // would come twice), or for a sound track no longer playing: not wanted.
@@ -1000,7 +1014,10 @@ public final class FilmPlayer: @unchecked Sendable {
         case .failure(let error):
             // The connection, or whoever sends the film being busy for a moment (`FilmReadFailure`), not the film:
             // asked for again a few times, a little later each time.
-            let passing = (error as NSError).domain == NSURLErrorDomain || (error as? FilmReadFailure)?.mayPass == true
+            // (Never the device having no room for something, under whatever it comes wrapped in: the film is let go
+            // of and opened again for that, which asking again would only put off by minutes.)
+            let passing = !Self.outOfRoom(error)
+                && ((error as NSError).domain == NSURLErrorDomain || (error as? FilmReadFailure)?.mayPass == true)
             if passing, pipe.tries < 6 {
                 pipe.tries += 1
                 lock.lock()
@@ -1234,9 +1251,19 @@ public final class FilmPlayer: @unchecked Sendable {
     /// it waits instead: both clocks are put back together, the film shows as waiting, and the next look starts it
     /// again, as often as it takes for the clock to run.
     private func watchSoundClock() {
+        let now = clock.currentTime()
         guard wanted, !waiting, startPending == nil, why == nil, !ended, !closed,
               CMTimebaseGetRate(clock.timebase) == 0 else {
             soundClockSeen = Date()
+            soundClockStoodAt = now
+            return
+        }
+        // Stopped means its rate reads nothing and its time hasn't moved: a clock whose time goes on is running,
+        // whatever its rate reads (on some sound output it might read nothing while it plays, and the film would
+        // be stopped and started again every second).
+        if soundClockStoodAt.isValid, abs(CMTimeSubtract(now, soundClockStoodAt).seconds) > 0.05 {
+            soundClockSeen = Date()
+            soundClockStoodAt = now
             return
         }
         guard Date().timeIntervalSince(soundClockSeen) >= 1 else { return }

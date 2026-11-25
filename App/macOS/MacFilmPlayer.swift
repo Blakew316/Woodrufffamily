@@ -101,6 +101,8 @@ final class MacOwnPlayer: NSObject, NSWindowDelegate {
     /// The film has been told to play; it has played (its first frame moved).
     private var begun = false
     private var started = false
+    /// The film has moved from where it was started here: only then is where it got to kept (`report`).
+    private var leftStart = false
     private var ticks = 0
     /// Why it can't go on has been said.
     private var said = false
@@ -156,6 +158,7 @@ final class MacOwnPlayer: NSObject, NSWindowDelegate {
         current = play
         begun = false
         started = false
+        leftStart = false
         ticks = 0
         said = false
         lastState = nil
@@ -289,10 +292,13 @@ final class MacOwnPlayer: NSObject, NSWindowDelegate {
             let error = player.failure
             // The connection or Google: said. Anything else is this player's trouble with the film: opened again
             // here, or Apple's player has it.
-            if stream?.recentFailure != nil || stream?.refusalNow() != nil || error is URLError || error is GoogleDrive.Failure {
+            // (The device having no room for something comes as the connection's failure too: that one is put right by
+            // letting go of the film and opening it again, as on the Apple TV.)
+            let noRoom = PlayCrumb.outOfRoom(error) || PlayCrumb.outOfRoom(stream?.recentFailure)
+            if !noRoom, stream?.recentFailure != nil || stream?.refusalNow() != nil || error is URLError || error is GoogleDrive.Failure {
                 failed(why(error))
             } else {
-                openAgainOrGive(play, player, "couldn’t go on", error)
+                openAgainOrGive(play, player, noRoom ? "had no room" : "couldn’t go on", error)
             }
             return
         }
@@ -339,6 +345,12 @@ final class MacOwnPlayer: NSObject, NSWindowDelegate {
         guard started, !MacFilmCheck.on, let player, let play = current else { return }
         let pos = player.time, length = player.length
         guard pos > 0 else { return }
+        // Only once it has moved from where it was started: opened and closed again, a film stamped the place this
+        // device had for it (which another may have moved on from) as the family's newest.
+        if !leftStart {
+            guard abs(pos - play.start) >= 3 else { return }
+            leftStart = true
+        }
         DriveLibrary.shared.played(play.key, title: play.title, pos: pos * 1000, dur: length * 1000)
     }
 
@@ -761,10 +773,17 @@ final class MacFilmView: NSView {
     /// The bar dragged: the times follow it, and the film goes there when it's let go.
     @objc private func scrubbed() {
         guard let player else { return }
-        let ended = NSApp.currentEvent?.type == .leftMouseUp
-        scrubbing = !ended
-        labels(slider.doubleValue, player.length)
-        if ended { player.seek(to: slider.doubleValue) }
+        // Being dragged only while the mouse is down on it. Anything else that moves the bar (a scroll over it,
+        // VoiceOver) is a move made and done: taken for a drag, it left the bar "being dragged" for good, and the
+        // times stopped following the film.
+        let type = NSApp.currentEvent?.type
+        scrubbing = type == .leftMouseDown || type == .leftMouseDragged
+        let length = player.length
+        // (Not into the film's last seconds: let go at the end of the bar, the film ended at once, closed, and was
+        // marked watched with its place gone.)
+        let to = length > 20 ? min(slider.doubleValue, length - 10) : slider.doubleValue
+        labels(to, length)
+        if !scrubbing { player.seek(to: to) }
         onPointer?()
     }
 

@@ -112,10 +112,13 @@ final class PhonePlayback {
     }
 
     /// What's chosen for [item] now. (Asked of the item's own tracks, which are read already for a film that has
-    /// played; a second and a half at most all the same, for an item that has stopped answering.)
+    /// played; waited for a second and a half at most all the same: an item that has stopped answering may never
+    /// say, and the film it's asked for must go on without it.)
     static func choices(of item: AVPlayerItem?, speed: Double) async -> Choices {
         guard let item else { return Choices(speed: speed) }
-        let read = Task { () -> Choices in
+        final class Found { var choices: Choices; init(_ c: Choices) { choices = c } }
+        let found = Found(Choices(speed: speed))
+        let read = Task { @MainActor in
             var c = Choices(speed: speed)
             if let group = try? await item.asset.loadMediaSelectionGroup(for: .audible),
                let picked = item.currentMediaSelection.selectedMediaOption(in: group) {
@@ -128,12 +131,27 @@ final class PhonePlayback {
                     c.wordsOff = true
                 }
             }
-            return c
+            found.choices = c
         }
-        let limit = Task { try? await Task.sleep(nanoseconds: 1_500_000_000); read.cancel() }
-        let found = await read.value
-        limit.cancel()
-        return found
+        await wait(for: read, atMost: 1.5)
+        return found.choices
+    }
+
+    /// Waits for [task], [seconds] at most: it goes on by itself after that, and whoever asked goes on without it.
+    /// (For what's asked of Apple's player and may never be answered: a seek on an item that has stopped, the tracks
+    /// of one that never opened. Waited for without a limit, each could park whoever was watching the film.)
+    static func wait(for task: Task<Void, Never>, atMost seconds: Double) async {
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            var told = false
+            Task { @MainActor in
+                await task.value
+                if !told { told = true; done.resume() }
+            }
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                if !told { told = true; done.resume() }
+            }
+        }
     }
 
     /// Whether two language codes, as a film's tracks carry them ("eng", "en", "en-US"), are the same language.
@@ -778,6 +796,10 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
     /// Where the film last was while it was open and had found its place: where it's opened again, or handed on from,
     /// when its player can't say.
     private var lastPlace: Double = 0
+    /// The last item of this film that opened: what's chosen on it (sound, subtitles) is carried to the next.
+    private var lastOpened: AVPlayerItem?
+    /// The film has moved from where it was started: only then is where it got to kept (`report`).
+    private var leftStart = false
     /// What there is to say of an item that failed part-way, if opening the film again doesn't help.
     private var failedWords: String?
     /// Hears an item give up before its end.
@@ -915,11 +937,26 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         old?.onGone = nil
         old?.delegate = nil
         finish()
-        if let old, old.presentingViewController != nil { old.dismiss(animated: false) }
+        // (From below, so that anything up over the old player goes with it.)
+        if let old, let under = old.presentingViewController { under.dismiss(animated: false) }
         // One in picture in picture: its small window goes too (it stayed up, black, with nothing in it).
         if let old, old.presentingViewController == nil { old.player = nil }
         inPictureInPicture = false
         begun = false
+        // What the freeze watch keeps of a film starts afresh with each one. (Kept from the film before, a film
+        // Apple's player couldn't open was handed to the app's own player at the place that one was left at.)
+        lastPlace = play.start > 5 ? play.start : 0
+        lastOpened = nil
+        leftStart = false
+        reopenPlace = nil
+        broughtBefore = 0
+        farBefore = 0
+        idleStalls = 0
+        failedWords = nil
+        owedToOwnPlayer = false
+        handingOver = false
+        stoppedItself = false
+        pausedBySomeone = false
         fileReady = false
         onScreen = false
         presentAttempts = 0
@@ -1429,6 +1466,7 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         let found = open && reopenPlace == nil && at.isFinite
         let position = found ? at : (reopenPlace ?? lastPlace)
         if found, at > 0 { lastPlace = at }
+        if open { lastOpened = item }
         let length = item.duration.seconds
         let over = open && length.isFinite && length > 0 && position >= length - 1
         let onScreen = (UIApplication.shared.applicationState == .active || inPictureInPicture)
@@ -1496,7 +1534,8 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
     /// with them. One that can't be opened is opened again in its turn (`lookForFreeze`), and why is said after the
     /// last of those.
     private func reopen(_ p: AVPlayer, _ play: PhonePlay, at seconds: Double, playing: Bool = true) {
-        let old = p.currentItem
+        // (The last one that opened: one that never did has nothing chosen on it, and may never answer.)
+        let old = p.currentItem?.status == .readyToPlay ? p.currentItem : lastOpened
         let next: AVPlayerItem
         switch play.source {
         case .url(let u):
@@ -1529,6 +1568,7 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
             }
             guard let self, self.player === p, p.currentItem === next, next.status == .readyToPlay else { return }
             await PhonePlayback.toResumePoint(p, on)
+            guard self.player === p, p.currentItem === next else { return }
             if self.reopenPlace == place { self.reopenPlace = nil }
             // The sound and the subtitles chosen in the player, as they were (a new item starts with its own).
             if let old { await PhonePlayback.carryChoices(from: old, to: next) }
@@ -1708,9 +1748,16 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
     /// over a TV's newer one).
     private func report() {
         // Only once it has played: a film that never started (it failed to open) leaves where it was left off alone.
-        guard begun, let p = player, let play = current else { return }
+        // Not while it's being opened again either: the new item says 0:00 until it has found its place.
+        guard begun, reopenPlace == nil, let p = player, let play = current else { return }
         let pos = p.currentTime().seconds, dur = p.currentItem?.duration.seconds ?? 0
         guard pos.isFinite, pos > 0 else { return }
+        // And only once it has moved from where it was started: opened and closed again, a film stamped the place
+        // this device had for it (which another device may have moved on from) as the family's newest.
+        if !leftStart {
+            guard abs(pos - play.start) >= 3 else { return }
+            leftStart = true
+        }
         DriveLibrary.shared.played(play.key, title: play.title, pos: pos * 1000, dur: dur.isFinite ? dur * 1000 : 0)
     }
 
@@ -1944,6 +1991,17 @@ final class MacPlayer: NSObject, NSWindowDelegate {
     private var farBefore = 0
     /// Where the film last was while it was open: where it's opened again from when its player can't say.
     private var lastPlace: Double = 0
+    /// The item that has just opened is being taken to its place (it says 0:00 until it's there).
+    private var placing = false
+    /// The film has moved from where it was started: only then is where it got to kept (`report`).
+    private var leftStart = false
+    /// When the film last stopped with no reason given, and the Mac's sleeping and waking (a stop that comes with
+    /// either is the Mac's, and stays: `watchPauses`).
+    private var unexplainedStopAt: Date?
+    private var asleep = false
+    private var sleptAt = Date.distantPast
+    private var wokeAt = Date.distantPast
+    private var sleepWatch: [NSObjectProtocol] = []
     /// Times the film has stopped to wait with nothing owed to it, on a connection well faster than the film.
     private var idleStalls = 0
 
@@ -1961,13 +2019,51 @@ final class MacPlayer: NSObject, NSWindowDelegate {
                     self.pausedBySomeone = false
                     return
                 }
-                if reason == AVPlayer.RateDidChangeReason.setRateCalled { self.pausedBySomeone = true }
-                guard self.begun, let why = PhonePlayback.systemPause(reason) else { return }
+                let asked = reason == AVPlayer.RateDidChangeReason.setRateCalled
+                if asked { self.pausedBySomeone = true }
+                guard self.begun else { return }
+                guard let why = PhonePlayback.systemPause(reason) else {
+                    // Stopped part-way with no one asking and no reason the system names: the player's own doing,
+                    // looked at as a film that should be playing (`look`). It was taken for one someone had paused
+                    // and never looked at again. Not when the Mac is going to sleep or has just woken.
+                    let length = p.currentItem?.duration.seconds ?? 0, at = p.currentTime().seconds
+                    let atEnd = length.isFinite && length > 0 && at >= length - 1
+                    guard !asked, !atEnd else { return }
+                    let now = Date()
+                    if self.asleep || now.timeIntervalSince(self.sleptAt) < 5 || now.timeIntervalSince(self.wokeAt) < 10 {
+                        self.pausedBySomeone = true
+                        return
+                    }
+                    self.stoppedItself = true
+                    self.unexplainedStopAt = now
+                    Diagnostics.shared.notePlayback("\(play.title): stopped at \(PhonePlayback.clock(at)) (\(reason?.rawValue ?? "no reason given"))")
+                    return
+                }
                 // Stopped by the player, not by anyone: looked at as a film that should be playing (`look`).
                 if reason == AVPlayer.RateDidChangeReason.setRateFailed { self.stoppedItself = true }
                 Diagnostics.shared.notePlayback("\(play.title): paused at \(PhonePlayback.clock(p.currentTime().seconds)) by the system: \(why)")
             }
         }
+        guard sleepWatch.isEmpty else { return }
+        let center = NSWorkspace.shared.notificationCenter
+        sleepWatch.append(center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.asleep = true
+                self.sleptAt = Date()
+                // The film stopped a moment before the Mac said it was going to sleep: that stop was the Mac's.
+                if let at = self.unexplainedStopAt, Date().timeIntervalSince(at) < 5, self.stoppedItself {
+                    self.stoppedItself = false
+                    self.pausedBySomeone = true
+                }
+            }
+        })
+        sleepWatch.append(center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.asleep = false
+                self?.wokeAt = Date()
+            }
+        })
     }
 
     /// Hears [item] stop to wait for more of itself (written in the Macs' log with what the stream was waiting for),
@@ -2038,7 +2134,7 @@ final class MacPlayer: NSObject, NSWindowDelegate {
     private func look(_ p: AVPlayer, _ item: AVPlayerItem, opened: Bool) -> (step: FilmFreeze.Step, at: Double, wants: Bool) {
         let broken = item.status == .failed
         let at = p.currentTime().seconds
-        let found = opened && !broken && at.isFinite
+        let found = opened && !broken && !placing && at.isFinite
         let position = found ? at : lastPlace
         if found, at > 0 { lastPlace = at }
         let length = item.duration.seconds
@@ -2076,6 +2172,7 @@ final class MacPlayer: NSObject, NSWindowDelegate {
         var on = play
         on.start = seconds.isFinite ? max(0, seconds) : 0
         lastPlace = on.start
+        placing = false
         stoppedItself = false
         watchStalls(next, p, play)
         p.replaceCurrentItem(with: next)
@@ -2116,6 +2213,9 @@ final class MacPlayer: NSObject, NSWindowDelegate {
         farBefore = 0
         idleStalls = 0
         lastPlace = play.start > 5 ? play.start : 0
+        placing = false
+        leftStart = false
+        unexplainedStopAt = nil
         watchStalls(item, p, play)
         watchPauses(p, play)
 
@@ -2194,6 +2294,10 @@ final class MacPlayer: NSObject, NSWindowDelegate {
                     // Google refusing the file, or a film that never started: said. One that had started is opened
                     // again a few seconds on (below).
                     if refusal != nil || !self.begun {
+                        // One Apple's player can't open, with nothing heard from Google or the connection: the app's
+                        // own player has it before anything is said, as on an iPhone.
+                        if refusal == nil, self.stream?.recentFailure == nil,
+                           self.toOwnPlayer(play, at: play.start, asks: nil, why: "couldn’t play, \(PhonePlayback.errorTrail(item))") { return }
                         self.failed(words)
                         return
                     }
@@ -2206,11 +2310,21 @@ final class MacPlayer: NSObject, NSWindowDelegate {
                 if !opened, item.status == .readyToPlay {
                     opened = true
                     if first { PhonePlayback.noteFormats(of: item, title: play.title) }
-                    await PhonePlayback.toResumePoint(p, play)
+                    // To its place, waited for five seconds at most, and what was chosen in the player (its sound,
+                    // its subtitles: a new item starts with its own), not waited for at all. Nothing asked of
+                    // Apple's player may park this loop: a seek on an item that has stopped is never answered, nor
+                    // are the tracks of one that never opened, and with the loop parked nothing looked at the film
+                    // again for the rest of it.
+                    self.placing = true
+                    let now = item, place = play, from = old
+                    let landed = Task { @MainActor [weak self] in
+                        await PhonePlayback.toResumePoint(p, place)
+                        if let self, self.player === p, p.currentItem === now { self.placing = false }
+                    }
+                    if let from { Task { @MainActor in await PhonePlayback.carryChoices(from: from, to: now) } }
+                    await PhonePlayback.wait(for: landed, atMost: 5)
                     guard self.player === p, p.currentItem === item else { continue }
                     if playWhenOpen { PhonePlayback.startPlaying(p) }
-                    // The sound and the subtitles chosen in the player, as they were (a new item starts with its own).
-                    if let old { await PhonePlayback.carryChoices(from: old, to: item) }
                     first = false
                     old = nil
                 }
@@ -2264,7 +2378,8 @@ final class MacPlayer: NSObject, NSWindowDelegate {
                         } else {
                             Diagnostics.shared.notePlayback(head + ", from the TV" + tail)
                         }
-                        old = item
+                        // (What was chosen is carried from the last item that opened: one that never did has nothing.)
+                        if opened { old = item }
                         play.start = seen.at.isFinite ? max(0, seen.at) : 0
                         item = self.reopen(p, play, at: play.start, playing: playWhenOpen)
                         opened = false
@@ -2373,10 +2488,17 @@ final class MacPlayer: NSObject, NSWindowDelegate {
     }
 
     private func report() {
-        // (Nothing of a film check's film is kept.)
-        guard begun, !MacFilmCheck.on, let play = current, let p = player else { return }
+        // (Nothing of a film check's film is kept; nor while an item that has just opened is being taken to its
+        // place, when it says 0:00.)
+        guard begun, !placing, !MacFilmCheck.on, let play = current, let p = player else { return }
         let pos = p.currentTime().seconds, dur = p.currentItem?.duration.seconds ?? 0
         guard pos.isFinite, pos > 0 else { return }
+        // Only once it has moved from where it was started: opened and closed again, a film stamped the place this
+        // Mac had for it as the family's newest.
+        if !leftStart {
+            guard abs(pos - play.start) >= 3 else { return }
+            leftStart = true
+        }
         DriveLibrary.shared.played(play.key, title: play.title, pos: pos * 1000, dur: dur.isFinite ? dur * 1000 : 0)
     }
 

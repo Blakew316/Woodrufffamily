@@ -32,6 +32,9 @@ final class OwnPlayer {
     /// When each film was last opened again by itself after the device ran out of room (`failed`).
     private static var openedAgain: [String: Date] = [:]
     static func hasGivenUp(on key: String) -> Bool { gaveUp.contains(key) }
+    /// The sound track and the subtitles chosen in a film that's being opened again by itself (`openAgain`), for the
+    /// film it opens as: it came back on the file's first sound track with no subtitles, mid-film, nothing said.
+    private static var carried: (key: String, choices: PhonePlayback.Choices)?
 
     /// Whether [play] is one for the app's own player.
     static func plays(_ play: PhonePlay) -> Bool {
@@ -69,6 +72,8 @@ final class OwnPlayer {
     /// The film has been told to play; it has played (its first frame moved).
     private var begun = false
     private var started = false
+    /// The film has moved from where it was started here: only then is where it got to kept (`report`).
+    private var leftStart = false
     private var ticks = 0
     /// A film whose sound comes out with overhead channels (TrueHD Atmos, DTS:X): the Apple TV's HDMI output is
     /// kept in Dolby Atmos while it plays, which is the only way overhead channels travel to the sound system.
@@ -174,6 +179,7 @@ final class OwnPlayer {
         current = play
         begun = false
         started = false
+        leftStart = false
         ticks = 0
         startedTick = 0
         soundSaid = false
@@ -248,6 +254,20 @@ final class OwnPlayer {
             // The sound's timing the family set on this Apple TV (Audio → Sound Timing), for every film.
             player.soundTiming(Double(FilmScreen.soundTiming) / 1000)
             screen.attach(player)
+            // What was chosen in this film before it was opened again by itself.
+            if let carried = Self.carried, carried.key == play.key {
+                let film = player.film, chosen = carried.choices
+                if let same = film.sounds.first(where: { $0.playable && PhonePlayback.sameLanguage($0.language, chosen.sound) }), same.id != film.sound {
+                    player.choose(sound: same.id)
+                }
+                if chosen.wordsOff {
+                    player.choose(words: nil)
+                } else if chosen.words != nil,
+                          let same = film.words.first(where: { PhonePlayback.sameLanguage($0.language, chosen.words) }) ?? film.words.first {
+                    player.choose(words: same.id)
+                }
+            }
+            Self.carried = nil
             player.seek(to: play.start > 5 ? play.start : 0)
             let waited = await screen.matchDisplay(to: player.film.picture)
             // (Not once it's been said that it didn't start in time: it played on under that alert.)
@@ -600,6 +620,9 @@ final class OwnPlayer {
             failed(why(player.failure))
             return
         }
+        // The device had no room for something, as the film's stream heard it (a piece that couldn't be fetched for
+        // want of room): let go of and opened again now, as `failed` does, without waiting for the player to fail.
+        if started, !said, PlayCrumb.outOfRoom(stream?.recentFailure), openAgain(play, why: "out of room", emptying: true) { return }
         // A film that should be moving and isn't, with nothing said: playing with its time standing still for ten
         // seconds, or waiting half a minute with nothing owed to it by the stream (the connection isn't what it
         // waits for). Nothing is known to leave it so; if something does, it doesn't stay so: it's let go of and
@@ -654,6 +677,12 @@ final class OwnPlayer {
         guard started, let player, let play = current else { return }
         let pos = player.time, length = player.length
         guard pos > 0 else { return }
+        // Only once it has moved from where it was started: opened and closed again, a film stamped the place this
+        // device had for it (which another may have moved on from) as the family's newest.
+        if !leftStart {
+            guard abs(pos - play.start) >= 3 else { return }
+            leftStart = true
+        }
         DriveLibrary.shared.played(play.key, title: play.title, pos: pos * 1000, dur: length * 1000)
     }
 
@@ -753,6 +782,11 @@ final class OwnPlayer {
         if !emptying, let index, index.file != nil, !index.fresh, case .drive(let id) = play.source { FilmIndex.forget(id) }
         var again = play
         again.start = max(0, (player?.time ?? play.start) - 3)
+        if let film = player?.film {
+            let words = film.words.first { $0.id == film.showing }
+            Self.carried = (play.key, PhonePlayback.Choices(sound: film.sounds.first { $0.id == film.sound }?.language,
+                                                           words: words.map { $0.language ?? "und" }, wordsOff: words == nil))
+        }
         Diagnostics.shared.notePlayback("\(play.title), the app’s own player: \(why), so it’s let go of and opened again from \(Int(again.start)) s in")
         report()
         closeForAnother(keepDisplay: true)

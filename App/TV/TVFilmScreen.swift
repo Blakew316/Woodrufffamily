@@ -1198,12 +1198,14 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
     /// Closes without a word (another player, or another film, takes over): once it has finished coming up, if
     /// it's still on its way (a screen can't be taken down while it's being put up).
     func closeQuietly() {
+        // From below, so that anything up over the film's screen (a menu, its words) goes with it: a screen asked to
+        // dismiss while it presents something lets go of only that, and stayed behind the next film, black.
         if isBeingPresented, let coming = transitionCoordinator {
             coming.animate(alongsideTransition: nil) { [weak self] _ in
-                self?.dismiss(animated: false)
+                self?.presentingViewController?.dismiss(animated: false)
             }
-        } else if presentingViewController != nil {
-            dismiss(animated: false)
+        } else if let under = presentingViewController {
+            under.dismiss(animated: false)
         }
     }
 

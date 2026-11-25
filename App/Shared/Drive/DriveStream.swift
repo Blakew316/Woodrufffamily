@@ -718,6 +718,10 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
     /// 100). Those got none of a piece's tries, and the app's own player stopped on them.
     private static func passes(_ error: Error?) -> Bool {
         guard let error else { return false }
+        // (Not the device having no room for something, which comes this way too: asking again can't help while
+        // the film holds what it holds. Given up at once, so the film is let go of and opened again within seconds,
+        // not after minutes of tries.)
+        if PlayCrumb.outOfRoom(error) { return false }
         if let e = error as? URLError { return transient.contains(e.code) }
         let domain = (error as NSError).domain
         return domain == NSPOSIXErrorDomain || domain == "kCFErrorDomainCFNetwork"

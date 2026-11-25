@@ -152,6 +152,8 @@ final class PhoneOwnPlayer {
     /// The film has been told to play; it has played (its first frame moved).
     private var begun = false
     private var started = false
+    /// The film has moved from where it was started here: only then is where it got to kept (`report`).
+    private var leftStart = false
     private var ticks = 0
     /// Why it can't go on has been said.
     private var said = false
@@ -213,6 +215,7 @@ final class PhoneOwnPlayer {
         current = play
         begun = false
         started = false
+        leftStart = false
         ticks = 0
         said = false
         presentAttempts = 0
@@ -446,10 +449,13 @@ final class PhoneOwnPlayer {
             let error = player.failure
             // The connection or Google: said. Anything else (Apple's decoder gave up, the file isn't as its index says)
             // is this player's trouble with the film: opened again here, or Apple's player has it.
-            if stream?.recentFailure != nil || stream?.refusalNow() != nil || error is URLError || error is GoogleDrive.Failure {
+            // (The device having no room for something comes as the connection's failure too: that one is put right by
+            // letting go of the film and opening it again, as on the Apple TV.)
+            let noRoom = PlayCrumb.outOfRoom(error) || PlayCrumb.outOfRoom(stream?.recentFailure)
+            if !noRoom, stream?.recentFailure != nil || stream?.refusalNow() != nil || error is URLError || error is GoogleDrive.Failure {
                 failed(why(error))
             } else {
-                openAgainOrGive(play, player, "couldn’t go on", error)
+                openAgainOrGive(play, player, noRoom ? "had no room" : "couldn’t go on", error)
             }
             return
         }
@@ -506,6 +512,12 @@ final class PhoneOwnPlayer {
         guard started, let player, let play = current else { return }
         let pos = player.time, length = player.length
         guard pos > 0 else { return }
+        // Only once it has moved from where it was started: opened and closed again, a film stamped the place this
+        // device had for it (which another may have moved on from) as the family's newest.
+        if !leftStart {
+            guard abs(pos - play.start) >= 3 else { return }
+            leftStart = true
+        }
         DriveLibrary.shared.played(play.key, title: play.title, pos: pos * 1000, dur: length * 1000)
     }
 
@@ -1002,12 +1014,14 @@ final class PhoneFilmScreen: UIViewController {
     /// Closes without a word (another player, or another film, takes over): once it has finished coming up, if it's
     /// still on its way (a screen can't be taken down while it's being put up, and stayed behind the next player).
     func closeQuietly() {
+        // From below, so that anything up over the film's screen (a menu, its words) goes with it: a screen asked to
+        // dismiss while it presents something lets go of only that, and stayed behind the next film, black.
         if isBeingPresented, let coming = transitionCoordinator {
             coming.animate(alongsideTransition: nil) { [weak self] _ in
-                self?.dismiss(animated: false)
+                self?.presentingViewController?.dismiss(animated: false)
             }
-        } else if presentingViewController != nil {
-            dismiss(animated: false)
+        } else if let under = presentingViewController {
+            under.dismiss(animated: false)
         }
     }
 
@@ -1190,7 +1204,11 @@ final class PhoneFilmScreen: UIViewController {
     @objc private func scrubEnded() {
         guard scrubbing else { return }
         scrubbing = false
-        player?.seek(to: Double(slider.value))
+        // (Not into the film's last seconds: a thumb let go at the end of the bar ended the film at once, closed it,
+        // and marked it watched with its place gone on every device.)
+        let length = player?.length ?? 0
+        let to = Double(slider.value)
+        player?.seek(to: length > 20 ? min(to, length - 10) : to)
         hideSoon()
     }
 }
