@@ -144,16 +144,21 @@ final class PhonePlayback {
 
     /// What was chosen in the app's own player ([chosen]), picked on [item] in Apple's, for a film handed back to it
     /// part-way: its sound and its subtitles in the same language, as far as the item has them. Subtitles turned off
-    /// stay off.
+    /// stay off. Apple's own choice of sound is left when it's in that language already, and a track Apple's player
+    /// can't play is never picked (the films have DTS and TrueHD tracks beside the ones it plays: the first track in
+    /// the language can be one of those, and the film would go on with no sound).
     nonisolated static func apply(_ chosen: Choices, to item: AVPlayerItem) async {
         if let want = chosen.sound, let group = try? await item.asset.loadMediaSelectionGroup(for: .audible),
-           let same = group.options.first(where: { sameLanguage($0.extendedLanguageTag, want) }) {
+           !sameLanguage(item.currentMediaSelection.selectedMediaOption(in: group)?.extendedLanguageTag, want),
+           let same = group.options.first(where: { $0.isPlayable && sameLanguage($0.extendedLanguageTag, want) }) {
             item.select(same, in: group)
         }
         if let group = try? await item.asset.loadMediaSelectionGroup(for: .legible) {
             if chosen.wordsOff {
                 if group.allowsEmptySelection { item.select(nil, in: group) }
-            } else if let want = chosen.words, let same = group.options.first(where: { sameLanguage($0.extendedLanguageTag, want) }) {
+            } else if let want = chosen.words,
+                      !sameLanguage(item.currentMediaSelection.selectedMediaOption(in: group)?.extendedLanguageTag, want),
+                      let same = group.options.first(where: { $0.isPlayable && sameLanguage($0.extendedLanguageTag, want) }) {
                 item.select(same, in: group)
             }
         }
@@ -985,6 +990,8 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
     private var lastOpened: AVPlayerItem?
     /// The film has moved from where it was started: only then is where it got to kept (`report`).
     private var leftStart = false
+    /// The place last kept for this film (`report`): the same place isn't stamped again as the family's newest.
+    private var reported: Double?
     /// What there is to say of an item that failed part-way, if opening the film again doesn't help.
     private var failedWords: String?
     /// Hears an item give up before its end.
@@ -1137,6 +1144,7 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         lastPlace = play.start > 5 ? play.start : 0
         lastOpened = nil
         leftStart = false
+        reported = nil
         reopenPlace = nil
         broughtBefore = 0
         farBefore = 0
@@ -1990,6 +1998,11 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
             guard abs(pos - play.start) >= 3 else { return }
             leftStart = true
         }
+        // Not the place it has already kept: a film left paused here, kept again each time the app was put away
+        // (`putAway`) or as it was closed, stamped its old place as the family's newest, over wherever a TV had got
+        // to with it since.
+        if let reported, abs(pos - reported) < 0.5 { return }
+        reported = pos
         DriveLibrary.shared.played(play.key, title: play.title, pos: pos * 1000, dur: dur.isFinite ? dur * 1000 : 0)
     }
 
@@ -2195,13 +2208,16 @@ final class PlayerController: AVPlayerViewController {
 /// its title bar goes while the film plays with the pointer at rest. Where the film's got to is saved every 10
 /// seconds and when the window closes, for Continue Watching.
 @MainActor
-final class MacPlayer: NSObject, NSWindowDelegate {
+final class MacPlayer: NSObject, NSWindowDelegate, AVPlayerViewDelegate, AVPlayerViewPictureInPictureDelegate {
     static let shared = MacPlayer()
     /// The name the window's place and size are kept under, from one film to the next.
     private static let frameName = "WoodruffFilmWindow"
     private var window: NSWindow?
-    /// Apple's own view of the film in that window (`giveWindow` asks whether it's still there).
+    /// Apple's own view of the film in that window (`giveWindow` asks whether it's still there), and whether it has
+    /// said its picture is in full screen from its own button, or in picture in picture.
     private weak var appleView: AVPlayerView?
+    private var appleFullScreen = false
+    private var applePicture = false
     private var player: AVPlayer?
     /// Kept while a Drive video plays (it fetches the parts the player asks for).
     private var stream: DriveStream?
@@ -2425,13 +2441,32 @@ final class MacPlayer: NSObject, NSWindowDelegate {
     /// Nor when Apple's picture isn't in the window to be swapped there: in picture in picture the window sits in
     /// the Dock and the picture in a small window of the system's, and from the player's own full-screen button the
     /// picture may be in a window of the system's too. Taken over then, the film would play on with its sound and
-    /// nothing on screen. Those close, and the film opens in a window in front, as before.
+    /// nothing on screen. Those close, and the film opens in a window in front, as before. (The view says when it's
+    /// in either; the window in the Dock, or the view gone from it, is refused whatever it has said.)
     func giveWindow(for play: PhonePlay) -> NSWindow? {
-        guard let w = window, current?.id == play.id, w.attachedSheet == nil, !w.isMiniaturized, appleView?.window === w else { return nil }
+        guard let w = window, current?.id == play.id, w.attachedSheet == nil, !w.isMiniaturized, appleView?.window === w,
+              !applePicture, !(appleFullScreen && !w.styleMask.contains(.fullScreen)) else { return nil }
         // (No longer this player's to hear about: whatever becomes of it from here isn't taken for this film's end.)
         w.delegate = nil
         letGo(keepingWindow: true)
         return w
+    }
+
+    // Apple's view, on where its picture is (`giveWindow`). Each only notes it for the view now in the window.
+    nonisolated func playerViewWillEnterFullScreen(_ v: AVPlayerView) {
+        MainActor.assumeIsolated { if v === appleView { appleFullScreen = true } }
+    }
+    nonisolated func playerViewDidExitFullScreen(_ v: AVPlayerView) {
+        MainActor.assumeIsolated { if v === appleView { appleFullScreen = false } }
+    }
+    nonisolated func playerViewWillStartPicture(inPicture v: AVPlayerView) {
+        MainActor.assumeIsolated { if v === appleView { applePicture = true } }
+    }
+    nonisolated func playerViewDidStopPicture(inPicture v: AVPlayerView) {
+        MainActor.assumeIsolated { if v === appleView { applePicture = false } }
+    }
+    nonisolated func playerView(_ v: AVPlayerView, failedToStartPictureInPictureWithError error: Error) {
+        MainActor.assumeIsolated { if v === appleView { applePicture = false } }
     }
 
     /// Closes the film showing here, without a word (the app's own player takes over).
@@ -2558,6 +2593,11 @@ final class MacPlayer: NSObject, NSWindowDelegate {
 
         let view = AVPlayerView()
         appleView = view
+        appleFullScreen = false
+        applePicture = false
+        // (Only heard, for `giveWindow`: what the view does about full screen and picture in picture is left to it.)
+        view.delegate = self
+        view.pictureInPictureDelegate = self
         view.player = p
         view.controlsStyle = .floating
         view.showsFullScreenToggleButton = true
@@ -2978,6 +3018,8 @@ final class MacPlayer: NSObject, NSWindowDelegate {
         begun = false
         lastOpened = nil
         handingOver = false
+        appleFullScreen = false
+        applePicture = false
         chosenElsewhere = nil
         // Its place is kept already (written each time the window moved): the name is free for the next film's window.
         // (A window that stays up keeps the name, and its place goes on being kept under it: both players use the
