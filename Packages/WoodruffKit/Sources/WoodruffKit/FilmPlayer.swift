@@ -300,6 +300,16 @@ public final class FilmPlayer: @unchecked Sendable {
     /// (`watchSoundClock`).
     private var soundClockSeen = Date()
     private var soundClockStoodAt = CMTime.invalid
+    /// How long the sound's clock may stand stopped before the film is made to wait for it, and since when it has
+    /// been seen running (`watchSoundClock`).
+    private var soundClockPatience = 2.0
+    private var soundClockRanSince: Date?
+    /// When the clocks were last told to run, until the sound's is seen running; and the longest that has taken.
+    private var clocksToldAt: Date?
+    private var slowestClockStart = 0.0
+    /// What the sound's clock is given to start in, before anything is made of it standing still: two seconds, or
+    /// twice what this output has been seen to need.
+    private var soundClockPatienceAtFirst: Double { min(32, max(2, slowestClockStart * 2 + 1)) }
     private var pictureOffAverage = 0.0
     private let soundRenderer = AVSampleBufferAudioRenderer()
     private var pictureRenderer: AVSampleBufferVideoRenderer?
@@ -1247,13 +1257,34 @@ public final class FilmPlayer: @unchecked Sendable {
     /// The sound's clock is the film's time, and nothing else said whether it runs. When the system takes the sound
     /// (a call, Siri, an alarm) it stops that clock by itself, and with the sound still taken it won't start: the
     /// picture's clock ran on alone through the seconds in hand, then the film stood still for good, said to be
-    /// playing, and Play did nothing (it was playing already). A second of that while the film should be playing, and
-    /// it waits instead: both clocks are put back together, the film shows as waiting, and the next look starts it
-    /// again, as often as it takes for the clock to run.
+    /// playing, and Play did nothing (it was playing already). Two seconds of that while the film should be playing,
+    /// and it waits instead: both clocks are put back together, the film shows as waiting, and the next look starts
+    /// it again.
+    ///
+    /// A sound output may take its time to start the clock (speakers reached over the network, a headset): stopped
+    /// and started again every two seconds, the film would never begin on one that takes longer. So each time the
+    /// clock is found stopped again without having run meanwhile, it's given twice as long (to half a minute): the
+    /// slowest output gets the time it needs after a few tries, and a film is never kept from playing by this. What
+    /// the output was seen to need is remembered for the rest of the film, so it's tried again only the once.
     private func watchSoundClock() {
         let now = clock.currentTime()
-        guard wanted, !waiting, startPending == nil, why == nil, !ended, !closed,
-              CMTimebaseGetRate(clock.timebase) == 0 else {
+        let rate = CMTimebaseGetRate(clock.timebase)
+        if rate > 0 {
+            // (How long this output took to start it, for the patience it's given from now on.)
+            if let told = clocksToldAt {
+                slowestClockStart = max(slowestClockStart, Date().timeIntervalSince(told))
+                clocksToldAt = nil
+            }
+            // Running, for five seconds on end: the next stop is looked into as quickly as the first.
+            if let since = soundClockRanSince {
+                if Date().timeIntervalSince(since) >= 5 { soundClockPatience = soundClockPatienceAtFirst }
+            } else {
+                soundClockRanSince = Date()
+            }
+        } else {
+            soundClockRanSince = nil
+        }
+        guard wanted, !waiting, startPending == nil, why == nil, !ended, !closed, rate == 0 else {
             soundClockSeen = Date()
             soundClockStoodAt = now
             return
@@ -1266,8 +1297,9 @@ public final class FilmPlayer: @unchecked Sendable {
             soundClockStoodAt = now
             return
         }
-        guard Date().timeIntervalSince(soundClockSeen) >= 1 else { return }
+        guard Date().timeIntervalSince(soundClockSeen) >= soundClockPatience else { return }
         soundClockSeen = Date()
+        soundClockPatience = min(32, soundClockPatience * 2)
         waiting = true
         waitBegan = Date()
         stopClocks()
@@ -1282,6 +1314,7 @@ public final class FilmPlayer: @unchecked Sendable {
     /// Both clocks stopped: where [time] says (the film was moved), else the picture's where the sound's stopped.
     private func stopClocks(at time: CMTime? = nil) {
         startPending = nil
+        clocksToldAt = nil
         if let time {
             clock.setRate(0, time: time)
             pictureClock.setRate(0, time: CMTimeAdd(time, pictureLead))
@@ -1310,6 +1343,7 @@ public final class FilmPlayer: @unchecked Sendable {
         let pictureReady = showing == nil || (pictureRenderer?.hasSufficientMediaDataForReliablePlaybackStart ?? true)
         if !(soundReady && pictureReady), Date().timeIntervalSince(since) < 2 { return }
         startPending = nil
+        clocksToldAt = Date()
         let host = CMClockGetHostTimeClock()
         let at = CMTimeAdd(CMClockGetTime(host), CMTime(value: 1, timescale: 20))
         let from = clock.currentTime()
