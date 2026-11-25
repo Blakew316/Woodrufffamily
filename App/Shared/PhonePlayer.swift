@@ -386,7 +386,11 @@ final class PhonePlayback {
             guard let inner = (e as NSError?)?.userInfo[NSUnderlyingErrorKey] as? Error else { break }
             e = inner
         }
-        let offline = [NSURLErrorNotConnectedToInternet, NSURLErrorNetworkConnectionLost, NSURLErrorTimedOut]
+        // (Every way the connection fails, not only the three commonest: a host that can't be reached or found was
+        // told as "Apple's player couldn't play it".)
+        let offline = [NSURLErrorNotConnectedToInternet, NSURLErrorNetworkConnectionLost, NSURLErrorTimedOut,
+                       NSURLErrorCannotConnectToHost, NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed,
+                       NSURLErrorDataNotAllowed, NSURLErrorInternationalRoamingOff, NSURLErrorSecureConnectionFailed]
         // A Drive request that failed this way reaches here as an OSStatus of the same number (the player keeps only
         // the number): "OSStatus -1001" is a request that timed out.
         if let ns = e as NSError?, ns.domain == NSURLErrorDomain || ns.domain == NSOSStatusErrorDomain, offline.contains(ns.code) {
