@@ -519,6 +519,39 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         inPictureInPicture = false
     }
 
+    /// The film check's line (`PhoneFilmCheck`): where the film is, how the player stands and what its stream has
+    /// asked for. (What the stream is waiting for follows on a line of its own.)
+    var checkLine: String? {
+        guard let p = player, current != nil else { return nil }
+        let item = p.currentItem
+        let at = p.currentTime().seconds
+        var loaded = at
+        for value in item?.loadedTimeRanges ?? [] {
+            let range = value.timeRangeValue
+            let from = range.start.seconds, to = range.end.seconds
+            if from.isFinite, to.isFinite, from <= at + 1, to > loaded { loaded = to }
+        }
+        let status = item.map { $0.status == .readyToPlay ? "open" : $0.status == .failed ? "failed" : "opening" } ?? "no item"
+        var words = "Apple’s player at \(PhonePlayback.clock(at)) (\(Self.standing(p)), \(status), loaded to \(PhonePlayback.clock(loaded))"
+        if let item {
+            words += ", keeps up \(item.isPlaybackLikelyToKeepUp), full \(item.isPlaybackBufferFull), empty \(item.isPlaybackBufferEmpty)"
+        }
+        words += "); opened again \(freeze.reopens) times; stream: " + (stream?.askedNow() ?? "none")
+        stream?.waiting { waiting in PhoneFilmCheck.say("CHECK   its stream: \(waiting)") }
+        return words
+    }
+
+    /// Something the film check does to the film, as someone watching would.
+    func checkDo(_ what: String, _ value: Double?) {
+        guard let p = player else { return }
+        switch what {
+        case "seek": if let value { p.seek(to: CMTime(seconds: value, preferredTimescale: 600)) }
+        case "pause": p.pause()
+        case "play": p.play()
+        default: break
+        }
+    }
+
     /// Apple's player is reading this film from two places far apart (its sound and its picture, stored apart): it
     /// is handed the same parts over and over and, a few minutes in, stops for good with nothing said. The film is
     /// remembered as one for the app's own player, which reads each track straight on, and goes on there from

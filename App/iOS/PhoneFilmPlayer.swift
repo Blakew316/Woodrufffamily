@@ -42,6 +42,37 @@ final class PhoneOwnPlayer {
         UserDefaults.standard.set(all, forKey: filmsKey)
     }
 
+    /// [key] is no longer one of its films (the film check starts each run afresh).
+    static func forget(_ key: String) {
+        var all = UserDefaults.standard.stringArray(forKey: filmsKey) ?? []
+        all.removeAll { $0 == key }
+        UserDefaults.standard.set(all, forKey: filmsKey)
+        gaveUp.remove(key)
+    }
+
+    /// The film check's line (`PhoneFilmCheck`): where the film is and how the player, its screen and its stream stand.
+    var checkLine: String? {
+        guard let play = current else { return nil }
+        guard let player else { return "the app’s own player: opening \(play.title)" }
+        let n = player.notes
+        return "the app’s own player at \(PhonePlayback.clock(player.time)) of \(PhonePlayback.clock(player.length)) (\(player.state)), "
+            + "\(n.waits) stops to wait (\(String(format: "%.1f", n.waited)) s), decoders started afresh \(n.mended) times; "
+            + "screen: \(screen?.checkLine ?? "none"); stream: \(stream?.askedNow() ?? "none")"
+    }
+
+    /// Something the film check does to the film, as someone watching would. False when no film is open here.
+    func checkDo(_ what: String, _ value: Double?) -> Bool {
+        guard current != nil else { return false }
+        guard let player else { return true }
+        switch what {
+        case "seek": if let value { player.seek(to: value) }
+        case "pause": player.pause()
+        case "play": player.play()
+        default: screen?.checkDo(what, value)
+        }
+        return true
+    }
+
     /// Whether [play] is one for the app's own player.
     static func plays(_ play: PhonePlay) -> Bool {
         guard case .drive = play.source, !gaveUp.contains(play.key) else { return false }
@@ -677,6 +708,39 @@ final class PhoneFilmScreen: UIViewController {
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
         if isBeingDismissed || presentingViewController == nil { onGone?() }
+    }
+
+    // MARK: The film check
+
+    /// How the screen stands, for the film check's line.
+    var checkLine: String {
+        "controls \(controls.alpha > 0 ? "showing" : "hidden"), spinner \(spinner.isAnimating ? "on" : "off"), "
+            + "poster \(shown ? "gone" : "up"), bar \(elapsedLabel.text ?? "") \(leftLabel.text ?? ""), speed \(speed), "
+            + "\(inPicture ? "in picture in picture" : "full screen"), "
+            + "picture layer \(picture.display.sampleBufferRenderer.status == .failed ? "failed" : "ok"), "
+            + "fill \(picture.display.videoGravity == .resizeAspectFill), words \(wordsLabel.text ?? "none")"
+    }
+
+    /// Something the film check does on the screen, as a tap on that control would.
+    func checkDo(_ what: String, _ value: Double?) {
+        switch what {
+        case "controls": showControls(true)
+        case "hide": showControls(false)
+        case "speed":
+            if let value {
+                speed = value
+                player?.speed(value)
+                tracksMenu()
+            }
+        case "fill": toggleFill()
+        case "pip": togglePicture()
+        case "back": back()
+        case "forward": forward()
+        case "playpause": playPause()
+        case "words": if let first = player?.film.words.first { player?.choose(words: first.id) }
+        case "close": close()
+        default: break
+        }
     }
 
     // MARK: The film

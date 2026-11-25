@@ -145,6 +145,7 @@ enum GoogleDrive {
     /// A current access token: the kept one until [minLife] seconds before it runs out (a minute by default), then a
     /// fresh one. Opening a title asks for ten minutes, so the film's first requests never wait for a new one.
     static func token(minLife: Double = 60) async throws -> String {
+        if checkURL != nil { return "check" }
         if let a = memo.get(minLife: minLife) { return a }
         let expires = Double(Keychain.get("gdrive.expires") ?? "") ?? 0
         if let a = Keychain.get("gdrive.access"), !a.isEmpty, expires - Date().timeIntervalSince1970 > minLife {
@@ -187,7 +188,7 @@ enum GoogleDrive {
 
     /// The token in memory when it has more than a minute left, from any thread (the player's stream asks for one for
     /// every part it fetches, and shouldn't wait for the main thread or the keychain to get it).
-    nonisolated static func cachedToken() -> String? { memo.get(minLife: 60) }
+    nonisolated static func cachedToken() -> String? { checkURL != nil ? "check" : memo.get(minLife: 60) }
     /// The kept token if it lasts at least [minLife] seconds more.
     nonisolated static func cachedToken(minLife: Double) -> String? { memo.get(minLife: minLife) }
     /// The kept token and when it runs out (seconds since 1970), if it lasts at least [minLife] seconds more: a
@@ -499,7 +500,12 @@ enum GoogleDrive {
     }
 
     /// The file's bytes, from where the player or a download asks.
+    /// The film check in the simulator (`PhoneFilmCheck`): films come from this address in place of Google. Nil but
+    /// in a launch asked for with -phoneFilmCheck.
+    nonisolated(unsafe) static var checkURL: URL?
+
     nonisolated static func mediaURL(_ id: String, acknowledgeAbuse: Bool = false) -> URL {
+        if let checkURL { return checkURL }
         var c = URLComponents(string: "\(filesBase)/\(id)")!
         c.queryItems = [.init(name: "alt", value: "media"), .init(name: "supportsAllDrives", value: "true")]
         // A file Google flagged: its owner may still have it, once that's acknowledged.

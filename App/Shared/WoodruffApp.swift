@@ -227,6 +227,10 @@ struct WoodruffApp: App {
                     GoogleGrants.start(fleet)
                     // Continue Watching kept current with the family's devices, whether or not Watch is opened.
                     DriveLibrary.shared.keepSynced()
+                    #if os(iOS)
+                    // A film played by the app itself, when it was opened with -phoneFilmCheck (see `PhoneFilmCheck`).
+                    PhoneFilmCheck.startIfAsked()
+                    #endif
                     #if os(macOS)
                     VehicleWatch.shared.start()
                     // The cameras' pictures for the family's Apple TVs (the Mac Studio only).
