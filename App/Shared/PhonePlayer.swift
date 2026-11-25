@@ -748,6 +748,10 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
     /// screen.
     private func toOwnPlayer(_ play: PhonePlay, at seconds: Double, asks: Int?, why: String) -> Bool {
         guard case .drive = play.source, play.key.hasPrefix("drive:") else { return false }
+        // Not a film playing on another screen (AirPlay): the app's own player can't send its picture there, so the
+        // film would leave the TV for this device's screen, and be kept for that player from then on. It's opened
+        // again in Apple's player instead (`lookForFreeze`), where it stays on the TV.
+        guard player?.isExternalPlaybackActive != true else { return false }
         guard !handingOver else { return true }
         let far = farNow()
         let twoPlaces = far >= max(1, asks ?? 20)
@@ -782,7 +786,10 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         // iPhone or iPad with the sound, the subtitles and the speed chosen here, as far as the film has them there.
         handingOver = true
         #if os(iOS)
-        let item = player?.currentItem, from = player
+        // (From the last item what was chosen had reached: one just opened again starts with the file's own sound and
+        // no subtitles until they've been carried to it.)
+        let now = player?.currentItem
+        let item = now?.status == .readyToPlay && reopenPlace == nil ? now : (lastOpened ?? now), from = player
         let speed = player.map { Double($0.rate > 0 ? $0.rate : $0.defaultRate) } ?? 1
         Task { @MainActor [weak self] in
             let chosen = await PhonePlayback.choices(of: item, speed: speed > 0 ? speed : 1)
@@ -1563,7 +1570,7 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         let found = open && reopenPlace == nil && at.isFinite
         let position = found ? at : (reopenPlace ?? lastPlace)
         if found, at > 0 { lastPlace = at }
-        if open { lastOpened = item }
+        if found { lastOpened = item }
         // (Requests from two places far apart count from when this item first moves: `farNow`.)
         if farBase == nil, found, let before = farLookedAt, at > before, at - before < 5 { farBase = stream?.farAsksNow() ?? 0 }
         farLookedAt = found ? at : nil
@@ -1575,7 +1582,9 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         // again unless someone has paused it meanwhile; one whose item has failed, paused or not (it's put right
         // where it stands, and stays paused if it was).
         let moving = broken || (open ? p.timeControlStatus != .paused || stoppedItself : !pausedBySomeone)
-        let wants = onScreen && !over && !pausedBySystem && !p.isExternalPlaybackActive && moving
+        // (One playing on another screen is left alone unless its item has failed: that one is opened again here, in
+        // this player, so it stays on that screen; nothing else said or did anything about it.)
+        let wants = onScreen && !over && !pausedBySystem && (broken || !p.isExternalPlaybackActive) && moving
         let keepPaused = broken && pausedBySomeone
         if wants, !broken, toOwnPlayer(play, at: position, asks: 60, why: "seen as it played") { return }
         // How far the player holds the film from where it is.
@@ -1634,8 +1643,9 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
     /// with them. One that can't be opened is opened again in its turn (`lookForFreeze`), and why is said after the
     /// last of those.
     private func reopen(_ p: AVPlayer, _ play: PhonePlay, at seconds: Double, playing: Bool = true) {
-        // (The last one that opened: one that never did has nothing chosen on it, and may never answer.)
-        let old = p.currentItem?.status == .readyToPlay ? p.currentItem : lastOpened
+        // (The last one that opened and had found its place: one that never did has nothing chosen on it, and may
+        // never answer; one still finding its place hasn't been given what was chosen yet.)
+        let old = p.currentItem?.status == .readyToPlay && reopenPlace == nil ? p.currentItem : lastOpened
         let next: AVPlayerItem
         switch play.source {
         case .url(let u):
@@ -1671,9 +1681,15 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
             guard let self, self.player === p, p.currentItem === next, next.status == .readyToPlay else { return }
             await PhonePlayback.toResumePoint(p, on)
             guard self.player === p, p.currentItem === next else { return }
+            // The sound and the subtitles chosen in the player, as they were (a new item starts with its own): given
+            // two seconds before the film counts as back at its place, so whoever asks this item what was chosen
+            // (the next time it's opened again, or handed over) is told what was, not what the file starts with.
+            if let old {
+                let carried = Task { await PhonePlayback.carryChoices(from: old, to: next) }
+                await PhonePlayback.wait(for: carried, atMost: 2)
+                guard self.player === p, p.currentItem === next else { return }
+            }
             if self.reopenPlace == place { self.reopenPlace = nil }
-            // The sound and the subtitles chosen in the player, as they were (a new item starts with its own).
-            if let old { await PhonePlayback.carryChoices(from: old, to: next) }
         }
     }
 
@@ -1993,8 +2009,10 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
             guard owedToOwnPlayer, let p = player else { return }
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 700_000_000)
-                guard let self, self.player === p, self.owedToOwnPlayer, !self.inPictureInPicture, let play = self.current,
-                      self.controller?.presentingViewController != nil else { return }
+                // (Not one someone paused in its small window: the app's own player would start it playing. It goes
+                // over at the next look once it plays again and is seen reading from two places, or freezes.)
+                guard let self, self.player === p, self.owedToOwnPlayer, !self.inPictureInPicture, !self.pausedBySomeone,
+                      let play = self.current, self.controller?.presentingViewController != nil else { return }
                 self.owedToOwnPlayer = false
                 let at = p.currentTime().seconds
                 _ = self.toOwnPlayer(play, at: at.isFinite && at > 0 ? at : self.lastPlace, asks: nil, why: "back from picture in picture")
@@ -2236,6 +2254,8 @@ final class MacPlayer: NSObject, NSWindowDelegate {
     /// failing (opened again here instead).
     private func toOwnPlayer(_ play: PhonePlay, at seconds: Double, asks: Int?, why: String) -> Bool {
         guard case .drive = play.source, play.key.hasPrefix("drive:") else { return false }
+        // (Not a film playing on another screen, AirPlay: the app's own player can't send its picture there.)
+        guard player?.isExternalPlaybackActive != true else { return false }
         let far = farNow()
         let twoPlaces = far >= max(1, asks ?? 20)
         let sound = stream?.soundNow() == true
@@ -2273,7 +2293,8 @@ final class MacPlayer: NSObject, NSWindowDelegate {
         let length = item.duration.seconds
         let over = found && length.isFinite && length > 0 && position >= length - 1
         let moving = broken || (opened ? p.timeControlStatus != .paused || stoppedItself : !pausedBySomeone)
-        let wants = !over && !p.isExternalPlaybackActive && moving
+        // (One playing on another screen is left alone unless its item has failed: that one is opened again here.)
+        let wants = !over && (broken || !p.isExternalPlaybackActive) && moving
         var loaded = position
         for value in item.loadedTimeRanges {
             let range = value.timeRangeValue
