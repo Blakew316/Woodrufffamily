@@ -692,6 +692,13 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
     private var stoppedItself = false
     /// Someone paused the film (the player was asked to stop): it stays stopped whatever is done for it meanwhile.
     private var pausedBySomeone = false
+    #if os(iOS)
+    /// When the film last stopped with no reason given, and when headphones or a speaker last went away (the stop
+    /// that comes with that is theirs: `watchPauses`).
+    private var unexplainedStopAt: Date?
+    private var routeLostAt: Date?
+    private var routeWatch: NSObjectProtocol?
+    #endif
     /// Stops written in the Macs' log for this film (a handful: dragging along the film makes one each time).
     private var stopsNoted = 0
     /// Times the film has stopped to wait with nothing owed to it, on a connection well faster than the film
@@ -1016,11 +1023,26 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
                     return
                 }
                 guard let why = PhonePlayback.systemPause(reason) else {
-                    if reason == AVPlayer.RateDidChangeReason.setRateCalled { self.pausedBySomeone = true }
+                    let asked = reason == AVPlayer.RateDidChangeReason.setRateCalled
+                    if asked { self.pausedBySomeone = true }
+                    let length = p.currentItem?.duration.seconds ?? 0, at = p.currentTime().seconds
+                    let atEnd = length.isFinite && length > 0 && at >= length - 1
+                    #if os(iOS)
+                    // Stopped part-way with no one asking and no reason the system names: the player's own doing,
+                    // looked at as a film that should be playing (`lookForFreeze`), unless headphones or a speaker
+                    // went away just then (that stop is theirs, and stays).
+                    if !asked, !atEnd {
+                        if let lost = self.routeLostAt, Date().timeIntervalSince(lost) < 3 {
+                            self.pausedBySomeone = true
+                        } else {
+                            self.stoppedItself = true
+                            self.unexplainedStopAt = Date()
+                        }
+                    }
+                    #endif
                     // Pressed, or stopped for a reason the system has no name for: written down too, so a film found
                     // stopped says how it came to be (its end is no stop worth a line).
-                    let length = p.currentItem?.duration.seconds ?? 0, at = p.currentTime().seconds
-                    if !(length.isFinite && length > 0 && at >= length - 1), self.stopsNoted < 12 {
+                    if !atEnd, self.stopsNoted < 12 {
                         self.stopsNoted += 1
                         Diagnostics.shared.notePlayback("\(play.title): stopped at \(PhonePlayback.clock(at)) (\(reason?.rawValue ?? "no reason given"))")
                     }
@@ -1032,6 +1054,23 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
                 Diagnostics.shared.notePlayback("\(play.title): paused at \(PhonePlayback.clock(p.currentTime().seconds)) by the system: \(why)")
             }
         }
+        #if os(iOS)
+        if routeWatch == nil {
+            routeWatch = NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil,
+                                                                queue: .main) { [weak self] note in
+                let reason = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt).flatMap { AVAudioSession.RouteChangeReason(rawValue: $0) }
+                MainActor.assumeIsolated {
+                    guard let self, reason == .oldDeviceUnavailable else { return }
+                    self.routeLostAt = Date()
+                    // Headphones taken out a moment after the film stopped with no reason given: that stop was theirs.
+                    if let at = self.unexplainedStopAt, Date().timeIntervalSince(at) < 3, self.stoppedItself {
+                        self.stoppedItself = false
+                        self.pausedBySomeone = true
+                    }
+                }
+            }
+        }
+        #endif
         guard interruptWatch == nil else { return }
         interruptWatch = NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil,
                                                                 queue: .main) { [weak self] note in
@@ -1266,6 +1305,9 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         checkStuck = false
         stoppedItself = false
         pausedBySomeone = false
+        #if os(iOS)
+        unexplainedStopAt = nil
+        #endif
         stopsNoted = 0
         idleStalls = 0
         reopenPlace = nil
