@@ -257,6 +257,10 @@ summary of what was installed where, and names the temporary folder its logs are
   - `FilmStartWatch.swift`: how long each film takes to start on a TV's own player, worked out from the TV's answers
     (when its player opened, when it knew the film's length, when it began to play). Each start is a "Playback" line
     in `~/Library/Logs/Woodruff Family/diagnostics.log` on the Macs: the TV app times its starts only in Android's log.
+  - `FilmFreeze.swift`: tells a film that has frozen on an iPhone or iPad from one waiting on a slow connection. Still
+    with its next part in hand, it's told to play; with nothing moving or arriving for 20 seconds it's opened again at
+    the same place, three times at most, then it's said why (`NativePlayer.lookForFreeze` in `App/Shared/PhonePlayer.swift`).
+    Each step is a "Playback" line in `diagnostics.log`, as are memory warnings during a film.
   - `FilmRuns.swift`, `FilmTrack.swift`, `FilmPlayer.swift`, `FilmIndexFile.swift`: the app's own film player (Apple TV).
     Apple's player can't play a film whose sound and picture are stored far apart: it hops between the two hundreds of
     times a second and stops every twenty seconds or so. This one has Apple's reader say where each sample is, reads each
