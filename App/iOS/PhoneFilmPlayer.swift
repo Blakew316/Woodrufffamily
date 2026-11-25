@@ -133,7 +133,9 @@ final class PhoneOwnPlayer {
                 guard let self, !Task.isCancelled, self.current?.id == play.id, !self.started, !self.said else { return }
                 if self.player?.state != .paused, UIApplication.shared.applicationState == .active { waited += 1 }
                 if waited >= PhonePlayback.startLimit {
-                    self.failed(PhonePlayback.tooSlow)
+                    // Not started in half a minute: Apple's player has it, rather than the film not playing at all
+                    // (it says why if it can't start it either).
+                    self.giveToApple(play, at: play.start, "didn’t start within \(PhonePlayback.startLimit) seconds", self.player?.failure)
                     return
                 }
             }
