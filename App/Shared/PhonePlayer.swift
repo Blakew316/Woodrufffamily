@@ -2201,6 +2201,8 @@ final class MacPlayer: NSObject, NSWindowDelegate {
 
     /// Closes the film showing here, without a word (the app's own player takes over).
     func closeForAnother() {
+        // (An alert up over the film goes with its window.)
+        if let w = window, let sheet = w.attachedSheet { w.endSheet(sheet) }
         window?.close()
     }
 
@@ -2262,7 +2264,7 @@ final class MacPlayer: NSObject, NSWindowDelegate {
     var isOpen: Bool { player != nil }
 
     func present(_ play: PhonePlay) {
-        window?.close()
+        closeForAnother()
         MacOwnPlayer.shared.closeForAnother()
         current = play
         // An episode's season, listed as it starts (from Continue Watching it plays without its show's page): the one

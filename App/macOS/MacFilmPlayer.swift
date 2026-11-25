@@ -144,6 +144,8 @@ final class MacOwnPlayer: NSObject, NSWindowDelegate {
         // The film has the keyboard from the start (Space pauses, the arrows step), without a click on it first.
         w.initialFirstResponder = view
         w.contentAspectRatio = NSSize(width: 16, height: 9)
+        // (Never too small for its controls to fit.)
+        w.contentMinSize = NSSize(width: 560, height: 315)
         w.collectionBehavior.insert(.fullScreenPrimary)
         w.delegate = self
         w.center()
@@ -247,6 +249,8 @@ final class MacOwnPlayer: NSObject, NSWindowDelegate {
 
     /// Closes the film showing here, without a word (another player, or another film, takes over).
     func closeForAnother() {
+        // (An alert up over the film goes with its window.)
+        if let w = window, let sheet = w.attachedSheet { w.endSheet(sheet) }
         window?.close()
     }
 
