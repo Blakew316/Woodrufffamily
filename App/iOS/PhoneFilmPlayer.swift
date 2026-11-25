@@ -1,6 +1,7 @@
 #if os(iOS)
 import UIKit
 import AVFoundation
+import AVKit
 import MediaPlayer
 import WoodruffKit
 
@@ -318,7 +319,15 @@ final class PhoneOwnPlayer {
                 guard let self, self.current != nil else { return }
                 self.report()
                 DriveLibrary.shared.flush()
-                self.player?.pause()
+                // It stops, unless it has gone into picture in picture (which starts as the app is put away: looked
+                // at a moment later).
+                let film = self.current?.id
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 800_000_000)
+                    guard let self, self.current?.id == film, self.screen?.inPicture != true,
+                          UIApplication.shared.applicationState == .background else { return }
+                    self.player?.pause()
+                }
             }
         })
         watches.append(center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
@@ -379,7 +388,7 @@ final class PhoneOwnPlayer {
             MPMediaItemPropertyTitle: play.title,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: player.time,
             MPMediaItemPropertyPlaybackDuration: player.length,
-            MPNowPlayingInfoPropertyPlaybackRate: player.state == .playing ? 1.0 : 0.0,
+            MPNowPlayingInfoPropertyPlaybackRate: player.state == .playing ? (screen?.speed ?? 1.0) : 0.0,
         ]
         if let artwork { info[MPMediaItemPropertyArtwork] = artwork }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
@@ -475,6 +484,14 @@ final class PhoneFilmScreen: UIViewController {
     private let titleLabel = UILabel()
     private let closeButton = UIButton(type: .system)
     private let tracksButton = UIButton(type: .system)
+    private let pictureButton = UIButton(type: .system)
+    private let routeButton = AVRoutePickerView()
+    /// Picture in picture for this film's own display layer, where the device has it.
+    private var pip: AVPictureInPictureController?
+    /// The film is in picture in picture (or going into it).
+    private(set) var inPicture = false
+    /// How fast it plays (the Speed menu).
+    private(set) var speed = 1.0
     private let backButton = UIButton(type: .system)
     private let playButton = UIButton(type: .system)
     private let forwardButton = UIButton(type: .system)
@@ -542,10 +559,19 @@ final class PhoneFilmScreen: UIViewController {
         closeButton.accessibilityLabel = "Close"
         closeButton.addTarget(self, action: #selector(close), for: .touchUpInside)
 
-        tracksButton.setImage(UIImage(systemName: "captions.bubble"), for: .normal)
-        tracksButton.accessibilityLabel = "Audio and Subtitles"
+        tracksButton.setImage(UIImage(systemName: "ellipsis.circle"), for: .normal)
+        tracksButton.accessibilityLabel = "Speed, Audio and Subtitles"
         tracksButton.showsMenuAsPrimaryAction = true
-        tracksButton.isHidden = true
+
+        pictureButton.setImage(UIImage(systemName: "pip.enter"), for: .normal)
+        pictureButton.accessibilityLabel = "Picture in Picture"
+        pictureButton.addTarget(self, action: #selector(togglePicture), for: .touchUpInside)
+        pictureButton.isHidden = !AVPictureInPictureController.isPictureInPictureSupported()
+
+        // Where the sound goes (AirPods, a speaker). The picture stays here: see `PhoneOwnPlayer`.
+        routeButton.tintColor = .white
+        routeButton.activeTintColor = .white
+        routeButton.prioritizesVideoDevices = false
 
         let big = UIImage.SymbolConfiguration(pointSize: 34, weight: .semibold)
         let huge = UIImage.SymbolConfiguration(pointSize: 46, weight: .semibold)
@@ -571,7 +597,7 @@ final class PhoneFilmScreen: UIViewController {
         }
         leftLabel.textAlignment = .right
 
-        for v in [titleLabel, closeButton, tracksButton, backButton, playButton, forwardButton, slider, elapsedLabel, leftLabel] as [UIView] {
+        for v in [titleLabel, closeButton, tracksButton, pictureButton, routeButton, backButton, playButton, forwardButton, slider, elapsedLabel, leftLabel] as [UIView] {
             v.tintColor = .white
             v.translatesAutoresizingMaskIntoConstraints = false
             controls.addSubview(v)
@@ -597,9 +623,19 @@ final class PhoneFilmScreen: UIViewController {
             tracksButton.widthAnchor.constraint(equalToConstant: 44),
             tracksButton.heightAnchor.constraint(equalToConstant: 44),
 
+            routeButton.trailingAnchor.constraint(equalTo: tracksButton.leadingAnchor, constant: -4),
+            routeButton.centerYAnchor.constraint(equalTo: closeButton.centerYAnchor),
+            routeButton.widthAnchor.constraint(equalToConstant: 44),
+            routeButton.heightAnchor.constraint(equalToConstant: 44),
+
+            pictureButton.leadingAnchor.constraint(equalTo: closeButton.trailingAnchor, constant: 4),
+            pictureButton.centerYAnchor.constraint(equalTo: closeButton.centerYAnchor),
+            pictureButton.widthAnchor.constraint(equalToConstant: 44),
+            pictureButton.heightAnchor.constraint(equalToConstant: 44),
+
             titleLabel.centerYAnchor.constraint(equalTo: closeButton.centerYAnchor),
-            titleLabel.leadingAnchor.constraint(equalTo: closeButton.trailingAnchor, constant: 8),
-            titleLabel.trailingAnchor.constraint(equalTo: tracksButton.leadingAnchor, constant: -8),
+            titleLabel.leadingAnchor.constraint(equalTo: pictureButton.trailingAnchor, constant: 8),
+            titleLabel.trailingAnchor.constraint(equalTo: routeButton.leadingAnchor, constant: -8),
 
             playButton.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             playButton.centerYAnchor.constraint(equalTo: view.centerYAnchor),
@@ -626,6 +662,13 @@ final class PhoneFilmScreen: UIViewController {
         let tap = UITapGestureRecognizer(target: self, action: #selector(tapped))
         tap.delegate = self
         view.addGestureRecognizer(tap)
+        // Twice, or a pinch: the picture fills the screen, or fits inside it, as in Apple's player.
+        let twice = UITapGestureRecognizer(target: self, action: #selector(toggleFill))
+        twice.numberOfTapsRequired = 2
+        twice.delegate = self
+        view.addGestureRecognizer(twice)
+        tap.require(toFail: twice)
+        view.addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(pinched(_:))))
         showControls(true, animated: false)
     }
 
@@ -643,6 +686,14 @@ final class PhoneFilmScreen: UIViewController {
         player.show(on: picture.display.sampleBufferRenderer)
         player.onChange = { [weak self] in self?.changed() }
         player.onWords = { [weak self] line in self?.wordsLabel.text = line }
+        if pip == nil, AVPictureInPictureController.isPictureInPictureSupported() {
+            let source = AVPictureInPictureController.ContentSource(sampleBufferDisplayLayer: picture.display, playbackDelegate: self)
+            let made = AVPictureInPictureController(contentSource: source)
+            made.delegate = self
+            // Leaving the app while it plays: it goes on in its small window, as Apple's player's does.
+            made.canStartPictureInPictureAutomaticallyFromInline = true
+            pip = made
+        }
         refresher?.invalidate()
         refresher = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.refresh() }
@@ -659,6 +710,9 @@ final class PhoneFilmScreen: UIViewController {
         player?.onChange = nil
         player?.onWords = nil
         player = nil
+        if let pip, pip.isPictureInPictureActive { pip.stopPictureInPicture() }
+        pip = nil
+        inPicture = false
     }
 
     func setPoster(_ image: UIImage) {
@@ -696,6 +750,8 @@ final class PhoneFilmScreen: UIViewController {
             playButton.accessibilityIdentifier = symbol
             playButton.accessibilityLabel = playing ? "Pause" : "Play"
             playButton.setImage(UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 46, weight: .semibold)), for: .normal)
+            // The small window's own play button follows.
+            pip?.invalidatePlaybackState()
         }
         let length = player.length
         guard !scrubbing else { return }
@@ -729,6 +785,15 @@ final class PhoneFilmScreen: UIViewController {
         let film = player.film
         let sounds = film.sounds.filter { $0.playable }
         var sections: [UIMenu] = []
+        let speeds: [Double] = [0.5, 0.75, 1, 1.25, 1.5, 2]
+        sections.append(UIMenu(title: "Speed", options: .displayInline, children: speeds.map { times in
+            UIAction(title: times == 1 ? "Normal" : String(format: "%g×", times), state: times == speed ? .on : .off) { [weak self] _ in
+                guard let self else { return }
+                self.speed = times
+                self.player?.speed(times)
+                self.tracksMenu()
+            }
+        }))
         if sounds.count > 1 {
             let actions = sounds.enumerated().map { i, s in
                 UIAction(title: Self.language(s.language, else: "Track \(i + 1)") + " · \(s.channels) channels",
@@ -748,8 +813,7 @@ final class PhoneFilmScreen: UIViewController {
             }
             sections.append(UIMenu(title: "Subtitles", options: .displayInline, children: actions))
         }
-        tracksButton.isHidden = sections.isEmpty
-        tracksButton.menu = sections.isEmpty ? nil : UIMenu(children: sections)
+        tracksButton.menu = UIMenu(children: sections)
     }
 
     // MARK: The controls
@@ -780,6 +844,27 @@ final class PhoneFilmScreen: UIViewController {
     @objc private func tapped() { showControls(controls.alpha == 0) }
 
     @objc private func close() { dismiss(animated: true) }
+
+    @objc private func togglePicture() {
+        guard let pip else { return }
+        if pip.isPictureInPictureActive { pip.stopPictureInPicture() } else { pip.startPictureInPicture() }
+    }
+
+    @objc private func toggleFill() {
+        fill(picture.display.videoGravity != .resizeAspectFill)
+    }
+
+    @objc private func pinched(_ pinch: UIPinchGestureRecognizer) {
+        guard pinch.state == .ended else { return }
+        fill(pinch.scale > 1)
+    }
+
+    /// The picture fills the screen (its edges cut off), or fits inside it.
+    private func fill(_ on: Bool) {
+        let to: AVLayerVideoGravity = on ? .resizeAspectFill : .resizeAspect
+        guard picture.display.videoGravity != to else { return }
+        UIView.animate(withDuration: 0.2) { self.picture.display.videoGravity = to }
+    }
 
     @objc private func playPause() {
         guard let player else { return }
@@ -820,6 +905,64 @@ extension PhoneFilmScreen: UIGestureRecognizerDelegate {
     /// A tap on a control is the control's, not one that hides them all.
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
         !(touch.view is UIControl)
+    }
+}
+
+extension PhoneFilmScreen: AVPictureInPictureSampleBufferPlaybackDelegate {
+    nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, setPlaying playing: Bool) {
+        MainActor.assumeIsolated {
+            if playing { player?.play() } else { player?.pause() }
+        }
+    }
+
+    nonisolated func pictureInPictureControllerTimeRangeForPlayback(_ pictureInPictureController: AVPictureInPictureController) -> CMTimeRange {
+        MainActor.assumeIsolated {
+            CMTimeRange(start: .zero, duration: CMTime(seconds: max(player?.length ?? 0, 1), preferredTimescale: 600))
+        }
+    }
+
+    nonisolated func pictureInPictureControllerIsPlaybackPaused(_ pictureInPictureController: AVPictureInPictureController) -> Bool {
+        MainActor.assumeIsolated {
+            let state = player?.state
+            return !(state == .playing || state == .waiting)
+        }
+    }
+
+    nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
+                                                didTransitionToRenderSize newRenderSize: CMVideoDimensions) {}
+
+    nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, skipByInterval skipInterval: CMTime,
+                                                completion completionHandler: @escaping () -> Void) {
+        let seconds = skipInterval.seconds
+        MainActor.assumeIsolated {
+            if seconds.isFinite { step(seconds) }
+        }
+        completionHandler()
+    }
+}
+
+extension PhoneFilmScreen: AVPictureInPictureControllerDelegate {
+    nonisolated func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        MainActor.assumeIsolated { inPicture = true }
+    }
+
+    nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        MainActor.assumeIsolated {
+            inPicture = false
+            // Its small window closed with the app still put away: the film stops, its picture nowhere to be seen.
+            if UIApplication.shared.applicationState == .background { player?.pause() }
+        }
+    }
+
+    nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
+                                                failedToStartPictureInPictureWithError error: Error) {
+        MainActor.assumeIsolated { inPicture = false }
+    }
+
+    /// Brought back from its small window: the screen is still up under it.
+    nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
+                                                restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
+        completionHandler(true)
     }
 }
 

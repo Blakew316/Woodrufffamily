@@ -277,6 +277,8 @@ public final class FilmPlayer: @unchecked Sendable {
     private let clock = AVSampleBufferRenderSynchronizer()
     /// The picture's clock: the host's (the screen's), started with the sound's and kept within a frame of it.
     private let pictureClock = AVSampleBufferRenderSynchronizer()
+    /// How fast both clocks run while the film plays (`speed`): 1 unless asked otherwise.
+    private var speedNow: Float = 1
     /// How far ahead of the sound the picture is shown (seconds; negative: behind), as the family set it (the Sound
     /// menu's Sound Timing, `soundTiming`): a TV that takes a moment over each picture puts it behind the sound.
     private var pictureLead = CMTime.zero
@@ -701,10 +703,29 @@ public final class FilmPlayer: @unchecked Sendable {
             let host = CMClockGetHostTimeClock()
             if CMTimebaseGetRate(self.clock.timebase) > 0, self.startPending == nil {
                 let at = CMTimeAdd(CMClockGetTime(host), CMTime(value: 1, timescale: 50))
-                self.pictureClock.setRate(1, time: CMTimeAdd(CMSyncConvertTime(at, from: host, to: self.clock.timebase), lead), atHostTime: at)
+                self.pictureClock.setRate(self.speedNow, time: CMTimeAdd(CMSyncConvertTime(at, from: host, to: self.clock.timebase), lead), atHostTime: at)
             } else {
                 self.pictureClock.setRate(0, time: CMTimeAdd(self.clock.currentTime(), lead))
             }
+            self.stepCheckedAt = Date()
+            self.pictureOffAverage = 0
+        }
+    }
+
+    /// How fast the film plays: 1 as it was made, from half that to twice it (the iPhone and iPad's Speed menu). Both
+    /// clocks take the new speed at one moment, from where the film is; a film that's stopped or waiting takes it when
+    /// it goes on.
+    public func speed(_ times: Double) {
+        queue.async {
+            let rate = Float(max(0.5, min(2, times.isFinite ? times : 1)))
+            guard rate != self.speedNow else { return }
+            self.speedNow = rate
+            guard CMTimebaseGetRate(self.clock.timebase) > 0, self.startPending == nil else { return }
+            let host = CMClockGetHostTimeClock()
+            let at = CMTimeAdd(CMClockGetTime(host), CMTime(value: 1, timescale: 50))
+            let from = CMSyncConvertTime(at, from: host, to: self.clock.timebase)
+            self.clock.setRate(rate, time: from, atHostTime: at)
+            self.pictureClock.setRate(rate, time: CMTimeAdd(from, self.pictureLead), atHostTime: at)
             self.stepCheckedAt = Date()
             self.pictureOffAverage = 0
         }
@@ -1220,8 +1241,8 @@ public final class FilmPlayer: @unchecked Sendable {
         let host = CMClockGetHostTimeClock()
         let at = CMTimeAdd(CMClockGetTime(host), CMTime(value: 1, timescale: 20))
         let from = clock.currentTime()
-        clock.setRate(1, time: from, atHostTime: at)
-        pictureClock.setRate(1, time: CMTimeAdd(from, pictureLead), atHostTime: at)
+        clock.setRate(speedNow, time: from, atHostTime: at)
+        pictureClock.setRate(speedNow, time: CMTimeAdd(from, pictureLead), atHostTime: at)
         stepCheckedAt = Date()
         pictureOffAverage = 0
     }
@@ -1244,7 +1265,7 @@ public final class FilmPlayer: @unchecked Sendable {
         lock.unlock()
         guard abs(pictureOffAverage) > 0.03 else { return }
         let at = CMTimeAdd(now, CMTime(value: 1, timescale: 50))
-        pictureClock.setRate(1, time: CMTimeAdd(CMSyncConvertTime(at, from: host, to: clock.timebase), pictureLead), atHostTime: at)
+        pictureClock.setRate(speedNow, time: CMTimeAdd(CMSyncConvertTime(at, from: host, to: clock.timebase), pictureLead), atHostTime: at)
         pictureOffAverage = 0
         lock.lock()
         sharedNotes.pictureSteps += 1
