@@ -2200,6 +2200,8 @@ final class MacPlayer: NSObject, NSWindowDelegate {
     /// The name the window's place and size are kept under, from one film to the next.
     private static let frameName = "WoodruffFilmWindow"
     private var window: NSWindow?
+    /// Apple's own view of the film in that window (`giveWindow` asks whether it's still there).
+    private weak var appleView: AVPlayerView?
     private var player: AVPlayer?
     /// Kept while a Drive video plays (it fetches the parts the player asks for).
     private var stream: DriveStream?
@@ -2419,8 +2421,13 @@ final class MacPlayer: NSObject, NSWindowDelegate {
     /// window closes (`letGo`), but the window stays up as it is: where it was, as big, in full screen if it was, in
     /// front or behind. Nil, and nothing done, when this player isn't showing that viewing, or has an alert up over
     /// it (that one closes with its window, as before).
+    ///
+    /// Nor when Apple's picture isn't in the window to be swapped there: in picture in picture the window sits in
+    /// the Dock and the picture in a small window of the system's, and from the player's own full-screen button the
+    /// picture may be in a window of the system's too. Taken over then, the film would play on with its sound and
+    /// nothing on screen. Those close, and the film opens in a window in front, as before.
     func giveWindow(for play: PhonePlay) -> NSWindow? {
-        guard let w = window, current?.id == play.id, w.attachedSheet == nil else { return nil }
+        guard let w = window, current?.id == play.id, w.attachedSheet == nil, !w.isMiniaturized, appleView?.window === w else { return nil }
         // (No longer this player's to hear about: whatever becomes of it from here isn't taken for this film's end.)
         w.delegate = nil
         letGo(keepingWindow: true)
@@ -2550,6 +2557,7 @@ final class MacPlayer: NSObject, NSWindowDelegate {
         watchPauses(p, play)
 
         let view = AVPlayerView()
+        appleView = view
         view.player = p
         view.controlsStyle = .floating
         view.showsFullScreenToggleButton = true
