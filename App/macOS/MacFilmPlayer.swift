@@ -78,9 +78,10 @@ final class MacOwnPlayer: NSObject, NSWindowDelegate {
         }
     }
 
-    /// A film handed over by Apple's player part-way (`MacPlayer.toOwnPlayer`): goes on here.
-    static func handOver(_ play: PhonePlay) {
-        shared.present(play)
+    /// A film handed over by Apple's player part-way (`MacPlayer.toOwnPlayer`): goes on here, with what was [chosen]
+    /// there (its sound's language, its subtitles, its speed) as far as the film has them here.
+    static func handOver(_ play: PhonePlay, _ chosen: PhonePlayback.Choices? = nil) {
+        shared.present(play, chosen: chosen)
     }
 
     /// A film is open in its window (Space is its own there, not the TV's: see `SpaceKey`).
@@ -112,6 +113,15 @@ final class MacOwnPlayer: NSObject, NSWindowDelegate {
     /// been moving (`tick`).
     private var lastTime = 0.0
     private var stoodStill = 0
+    /// How many times the engine had found its sound's clock stopped when the film last moved (`tick`).
+    private var clockStopsAtMove = 0
+    /// The film has been seen moving here since it was opened: playing, with its time further on at the next look.
+    private var seenMoving = false
+    /// The place last kept for this film (`report`): the same place isn't stamped again as the family's newest.
+    private var reported: Double?
+    /// What was chosen for the film where it comes from (Apple's player at a hand-over, this one for a film opened
+    /// again), taken up as the film opens.
+    private var chosen: PhonePlayback.Choices?
     /// When the pointer last moved over the film's window (or the film opened).
     private var pointerAt = Date()
     /// Keeps the display awake while the film plays (Apple's player does that by itself; this one's picture doesn't).
@@ -120,39 +130,63 @@ final class MacOwnPlayer: NSObject, NSWindowDelegate {
 
     // MARK: Starting
 
-    func present(_ play: PhonePlay) {
+    /// [chosen]: the sound, the subtitles and the speed the film had where it comes from (Apple's player at a
+    /// hand-over, this one for a film opened again), taken up as it opens.
+    func present(_ play: PhonePlay, chosen: PhonePlayback.Choices? = nil) {
         guard case .drive(let id) = play.source else {
-            MacPlayer.shared.present(play)
+            MacPlayer.shared.present(play, chosen: chosen)
             return
         }
+        // The same viewing, already in a window (handed over by Apple's player, or opened again here): it goes on in
+        // that window, which is taken over as it stands (`giveWindow`). Closed and built again at every rescue, a
+        // film in full screen dropped to a window on the desktop, and the app came to the front over whatever was
+        // being done. (Another film, or the same one started afresh with Play, closes it and opens its own.)
+        let kept = giveWindow(for: play) ?? MacPlayer.shared.giveWindow(for: play)
         closeForAnother()
         MacPlayer.shared.closeForAnother()
+        self.chosen = chosen
 
         let stream = DriveStream(fileID: id, name: play.title)
         let view = MacFilmView(frame: NSRect(x: 0, y: 0, width: 1120, height: 630))
         view.onPointer = { [weak self] in self?.pointerMoved() }
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1120, height: 630),
+        let w: NSWindow
+        if let kept {
+            // Only what fills it changes. Not moved, resized, brought forward or made the keyboard's window, and the
+            // app isn't brought forward: in full screen it stays in full screen, behind other work it stays behind.
+            w = kept
+            w.title = play.title
+            w.contentView = view
+            w.initialFirstResponder = view
+            // (Apple's player's window has no least size: never too small for these controls to fit.)
+            w.contentMinSize = NSSize(width: 560, height: 315)
+            w.delegate = self
+            // The keyboard is the film's in it (it was the last picture's, which has gone): Space pauses, the arrows
+            // step, now if the window has the keyboard and whenever it next does.
+            w.makeFirstResponder(view)
+        } else {
+            w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1120, height: 630),
                          styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                          backing: .buffered, defer: false)
-        w.title = play.title
-        w.titlebarAppearsTransparent = true
-        // Dark whatever the Mac's appearance: the title and the controls sit over the film.
-        w.appearance = NSAppearance(named: .darkAqua)
-        w.backgroundColor = .black
-        w.isReleasedWhenClosed = false
-        w.contentView = view
-        // The film has the keyboard from the start (Space pauses, the arrows step), without a click on it first.
-        w.initialFirstResponder = view
-        w.contentAspectRatio = NSSize(width: 16, height: 9)
-        // (Never too small for its controls to fit.)
-        w.contentMinSize = NSSize(width: 560, height: 315)
-        w.collectionBehavior.insert(.fullScreenPrimary)
-        w.delegate = self
-        w.center()
-        if !w.setFrameAutosaveName(Self.frameName) { _ = w.setFrameUsingName(Self.frameName) }
-        w.makeKeyAndOrderFront(nil)
-        NSApp.activate()
-        w.makeFirstResponder(view)
+            w.title = play.title
+            w.titlebarAppearsTransparent = true
+            // Dark whatever the Mac's appearance: the title and the controls sit over the film.
+            w.appearance = NSAppearance(named: .darkAqua)
+            w.backgroundColor = .black
+            w.isReleasedWhenClosed = false
+            w.contentView = view
+            // The film has the keyboard from the start (Space pauses, the arrows step), without a click on it first.
+            w.initialFirstResponder = view
+            w.contentAspectRatio = NSSize(width: 16, height: 9)
+            // (Never too small for its controls to fit.)
+            w.contentMinSize = NSSize(width: 560, height: 315)
+            w.collectionBehavior.insert(.fullScreenPrimary)
+            w.delegate = self
+            w.center()
+            if !w.setFrameAutosaveName(Self.frameName) { _ = w.setFrameUsingName(Self.frameName) }
+            w.makeKeyAndOrderFront(nil)
+            NSApp.activate()
+            w.makeFirstResponder(view)
+        }
 
         self.window = w
         self.view = view
@@ -167,6 +201,9 @@ final class MacOwnPlayer: NSObject, NSWindowDelegate {
         checkedIndex = false
         lastTime = 0
         stoodStill = 0
+        clockStopsAtMove = 0
+        seenMoving = false
+        reported = nil
         pointerAt = Date()
         // An episode's season, listed as it starts, as Apple's player's start does (`DriveLibrary.listSeason`).
         if !MacFilmCheck.on { Task { await DriveLibrary.shared.listSeason(of: play.key) } }
@@ -209,6 +246,12 @@ final class MacOwnPlayer: NSObject, NSWindowDelegate {
             self.index = index
             self.player = player
             view.attach(player)
+            // What was chosen in Apple's player, for a film handed over from it; or here, for one opened again.
+            if let chosen {
+                PhonePlayback.take(chosen, in: player)
+                if chosen.speed != 1, chosen.speed >= 0.5, chosen.speed <= 2 { view.take(speed: chosen.speed) }
+                self.chosen = nil
+            }
             player.seek(to: play.start > 5 ? play.start : 0)
             player.play()
             begun = true
@@ -243,8 +286,11 @@ final class MacOwnPlayer: NSObject, NSWindowDelegate {
         Diagnostics.shared.notePlayback("\(play.title): the app’s own player \(what) (\(PlayCrumb.trail(error))); Apple’s player has it for now")
         var on = play
         on.start = seconds.isFinite ? max(0, seconds) : play.start
-        closeForAnother()
-        MacPlayer.shared.present(on)
+        // With the sound, the subtitles and the speed chosen here (or in Apple's player before, for a film that never
+        // opened here), as far as Apple's player has them. In the window the film is in: Apple's player takes it
+        // over as it stands, or closes it when it can't (`MacPlayer.present`), so it isn't closed here first.
+        let carried = choicesNow() ?? chosen
+        MacPlayer.shared.present(on, chosen: carried)
     }
 
     /// Closes the film showing here, without a word (another player, or another film, takes over).
@@ -254,16 +300,26 @@ final class MacOwnPlayer: NSObject, NSWindowDelegate {
         window?.close()
     }
 
+    /// The window of the film showing here, for the player that goes on with the same viewing in it ([play]'s, as
+    /// handed on from one player to the other or opened again: `present`). Everything held for the film is let go
+    /// of as when its window closes (`letGo`), but the window stays up as it is: where it was, as big, in full
+    /// screen if it was, in front or behind. Nil, and nothing done, when this player isn't showing that viewing, or
+    /// has an alert up over it (that one closes with its window, as before).
+    func giveWindow(for play: PhonePlay) -> NSWindow? {
+        guard let w = window, current?.id == play.id, w.attachedSheet == nil else { return nil }
+        // (No longer this player's to hear about: whatever becomes of it from here isn't taken for this film's end.)
+        w.delegate = nil
+        letGo(keepingWindow: true)
+        return w
+    }
+
     // MARK: While it plays
 
     private func tick() {
         guard let player, let play = current, let view else { return }
         ticks += 1
         let state = player.state
-        if state == .playing, !started {
-            started = true
-            Self.gaveUpTimes[play.key] = nil
-        }
+        if state == .playing, !started { started = true }
         stayAwake(state == .playing || state == .waiting)
         rest(state)
         if state != lastState {
@@ -288,7 +344,7 @@ final class MacOwnPlayer: NSObject, NSWindowDelegate {
                 FilmIndex.forget(id)
                 var again = play
                 again.start = player.time
-                present(again)
+                present(again, chosen: choicesNow())
                 return
             }
         }
@@ -309,14 +365,30 @@ final class MacOwnPlayer: NSObject, NSWindowDelegate {
         // A film that should be moving and isn't, with nothing said: playing with its time standing still for ten
         // seconds, or waiting half a minute with nothing owed to it by the stream.
         let time = player.time
+        let moved = abs(time - lastTime) >= 0.05
+        let clockStops = player.notes.clockStops
+        if moved { clockStopsAtMove = clockStops }
+        // Seen moving: playing, and a little further on than at the last look (not the first look of a film taken up
+        // part-way, nor a skip). Only that says the film plays here: the state alone said so of one whose time never
+        // moved, and the count of times it was given up running started afresh with every Play.
+        if state == .playing, !seenMoving, time - lastTime >= 0.05, time - lastTime < 3, ticks > 1 {
+            seenMoving = true
+            Self.gaveUpTimes[play.key] = nil
+        }
         let idle = state == .waiting && stream?.owingNow() == false && stream?.recentFailure == nil
-        if !said, !view.scrubbing, state == .playing || idle, abs(time - lastTime) < 0.05 {
+        if !said, !view.scrubbing, state == .playing || idle, !moved {
             stoodStill += 1
         } else {
             stoodStill = 0
         }
         lastTime = time
-        if stoodStill >= (state == .playing ? 10 : 30) {
+        // The engine has found its sound's clock stopped since the film last moved, and is starting it again itself
+        // with more patience each time (`FilmPlayer.watchSoundClock`: an output slow to start, speakers over the
+        // network, a headset): left to that for as long as three of its tries take (4, 8 and 16 seconds). Opened
+        // again at ten seconds, the new engine began with its shortest patience again, and such an output never got
+        // the film started.
+        let limit = state == .playing ? (clockStops > clockStopsAtMove ? 35 : 10) : 30
+        if stoodStill >= limit {
             stoodStill = 0
             openAgainOrGive(play, player, state == .playing ? "stood still while playing" : "waited with nothing to wait for", nil)
             return
@@ -340,7 +412,13 @@ final class MacOwnPlayer: NSObject, NSWindowDelegate {
         report()
         var again = play
         again.start = from
-        present(again)
+        present(again, chosen: choicesNow())
+    }
+
+    /// The sound track, the subtitles and the speed chosen here now, for the film opened again or handed back.
+    private func choicesNow() -> PhonePlayback.Choices? {
+        guard let player else { return nil }
+        return PhonePlayback.choices(of: player, speed: view?.speed ?? 1)
     }
 
     /// Another device had got to [seconds] in the film just started here (`PhonePlayback.catchUp`): moved there, if
@@ -349,9 +427,16 @@ final class MacOwnPlayer: NSObject, NSWindowDelegate {
         guard current?.id == play.id else { return .no }
         // (Still being opened, or not playing yet: asked again in a moment.)
         guard let player, started else { return .opening }
-        if let not = PhonePlayback.awayFromStart(play, now: player.time) { return not }
+        // (Its first seek has landed by the time it has played: one before its start was put there by someone.)
+        if let not = PhonePlayback.awayFromStart(play, now: player.time, placed: true) { return not }
         player.seek(to: seconds)
         return .moved
+    }
+
+    /// The app is quitting with a film open here: where it has got to is kept now (`MacAppDelegate`), not as of the
+    /// last ten-second look.
+    func keepPlace() {
+        report()
     }
 
     /// Where it got to, once it has played (one that never started would only stamp its old place as the newest).
@@ -366,6 +451,10 @@ final class MacOwnPlayer: NSObject, NSWindowDelegate {
             guard abs(pos - play.start) >= 3 else { return }
             leftStart = true
         }
+        // Not the place it has already kept: a film left paused in its window (a Mac's stays open for days) stamped
+        // the same place as the family's newest every ten seconds, over wherever a TV had got to with it since.
+        if let reported, abs(pos - reported) < 0.5 { return }
+        reported = pos
         DriveLibrary.shared.played(play.key, title: play.title, pos: pos * 1000, dur: length * 1000)
     }
 
@@ -485,11 +574,21 @@ final class MacOwnPlayer: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         guard (notification.object as? NSWindow) === window else { return }
+        letGo(keepingWindow: false)
+    }
+
+    /// Lets go of everything held for the film showing here: where it got to is kept and shared, and its player,
+    /// its stream, its timers and tasks, the keyboard's media keys and the display kept awake all go. As its window
+    /// closes; or ([keepingWindow]) with the window left up for the player that goes on with the film in it
+    /// (`giveWindow`).
+    private func letGo(keepingWindow: Bool) {
         report()
         if begun, let player, let play = current, let stream {
             let n = player.notes
             let waits = n.waits == 1 ? "1 stop to wait" : "\(n.waits) stops to wait"
-            Diagnostics.shared.notePlayback("\(play.title) via the app’s own player on \(PhonePlayback.deviceName): \(waits) (\(String(format: "%.1f", n.waited)) s), asked Google for \(stream.askedNow())")
+            // (Its sound's clock found stopped: said when it happened, so an output that is slow to start shows in the log.)
+            let clock = n.clockStops == 0 ? "" : ", its sound’s clock found stopped \(n.clockStops) time\(n.clockStops == 1 ? "" : "s")"
+            Diagnostics.shared.notePlayback("\(play.title) via the app’s own player on \(PhonePlayback.deviceName): \(waits) (\(String(format: "%.1f", n.waited)) s)\(clock), asked Google for \(stream.askedNow())")
         }
         if !MacFilmCheck.on {
             // Queued, not waited for: the window froze as it closed while the whole library was written.
@@ -516,8 +615,9 @@ final class MacOwnPlayer: NSObject, NSWindowDelegate {
         current = nil
         view = nil
         begun = false
-        // Its place is kept already: the name is free for the next film's window.
-        _ = window?.setFrameAutosaveName("")
+        // Its place is kept already: the name is free for the next film's window. (A window that stays up keeps the
+        // name, and its place goes on being kept under it: both players use the one name.)
+        if !keepingWindow { _ = window?.setFrameAutosaveName("") }
         window?.delegate = nil
         window = nil
     }
@@ -543,6 +643,10 @@ final class MacOwnPlayer: NSObject, NSWindowDelegate {
         case "pause": player.pause()
         case "play": player.play()
         case "close": window?.close()
+        // The two rescues this player makes by itself, made now: the film let go of and opened again here (a second
+        // time within five minutes, Apple's player has it), and the film handed back to Apple's player.
+        case "again": if let play = current { openAgainOrGive(play, player, "was asked by the film check to open it again", nil) }
+        case "giveback": if let play = current { giveToApple(play, at: player.time, "was asked by the film check to give it back", nil) }
         default: view?.checkDo(what, value)
         }
         return true
@@ -550,6 +654,12 @@ final class MacOwnPlayer: NSObject, NSWindowDelegate {
 
     /// The film's window, for a picture of it (`MacFilmCheck`).
     var checkWindow: NSWindow? { window }
+
+    /// The film check's words for this player's picture: whether its layer is in the film's window and showing.
+    var checkPicture: String {
+        guard let view, current != nil else { return "the own player has no picture up" }
+        return view.checkPicture
+    }
 }
 
 /// The view the film's picture is drawn in: Apple's display layer for frames handed to it one at a time.
@@ -719,6 +829,12 @@ final class MacFilmView: NSView {
         player?.onChange = nil
         player?.onWords = nil
         player = nil
+    }
+
+    /// Plays at [times] the speed from here on (what was chosen where the film comes from).
+    func take(speed times: Double) {
+        speed = times
+        player?.speed(times)
     }
 
     private func refresh() {
@@ -915,7 +1031,19 @@ final class MacFilmView: NSView {
         if speed != 1 { bits.append(String(format: "%g× speed", speed)) }
         if !wordsLabel.stringValue.isEmpty { bits.append("subtitles on screen") }
         if window?.styleMask.contains(.fullScreen) == true { bits.append("full screen") }
+        bits.append(window?.firstResponder === self ? "the keyboard is the film’s" : "the keyboard isn’t the film’s")
         return bits.joined(separator: ", ")
+    }
+
+    /// The film check's words for the picture: whether its layer is in a window, in sight and has a size, and what
+    /// Apple's renderer says of it.
+    var checkPicture: String {
+        let layer = picture.display
+        let status = layer.sampleBufferRenderer.status
+        let how = status == .failed ? "failed" : status == .rendering ? "rendering" : "not rendering yet"
+        let size = picture.bounds.size
+        let showing = window != nil && !picture.isHiddenOrHasHiddenAncestor && size.width > 0 && size.height > 0
+        return "the own player’s picture layer \(showing ? "showing" : "not showing") (\(how), \(Int(size.width))×\(Int(size.height)))"
     }
 
     /// Something the film check does to the window, as someone at the Mac would.

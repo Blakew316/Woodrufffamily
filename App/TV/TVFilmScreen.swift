@@ -1180,12 +1180,22 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
 
     /// Says why it can't play, over the picture; OK closes the film. Whatever is up over the film (the Audio or
     /// Subtitles menu) comes down first: with one open the reason was never said, and the film stood still with
-    /// nothing on screen that Play could start.
+    /// nothing on screen that Play could start. One already on its way down (a track just chosen in it) is waited
+    /// for: the reason went unsaid then too.
     func fail(_ title: String, _ message: String) {
         guard !gone else { return }
         if let over = presentedViewController {
             // (Its own words, up already: left.)
-            guard !(over is UIAlertController), !over.isBeingDismissed else { return }
+            guard !(over is UIAlertController) else { return }
+            guard !over.isBeingDismissed else {
+                // Said half a second on, once it has gone, unless the film's screen has gone by then.
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    guard let self, self.presentingViewController != nil, !self.isBeingDismissed else { return }
+                    self.fail(title, message)
+                }
+                return
+            }
             over.dismiss(animated: false) { [weak self] in self?.fail(title, message) }
             return
         }

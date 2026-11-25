@@ -15,13 +15,25 @@ import AVFoundation
 /// - `-macFilmCheckStart`: where the film was left off (seconds). `-macFilmCheckPlayer`: "apple" (Apple's player,
 ///   which hands the film to the app's own when it must) or "own".
 /// - `-macFilmCheckScript`: things done at those seconds, as someone at the Mac would: seek, pause, play, close,
-///   shot (a picture of the window); for the app's own player controls, speed, back, forward, playpause, space,
-///   words, menu; for Apple's player handover (to the app's own player, now) and stick (held still from then on).
+///   shot (a picture of the window), fullscreen (the film's window into full screen, or out of it) and window (a
+///   line on how the film's window stands); for the app's own player controls, speed, back, forward, playpause,
+///   space, words, menu, again (let go of and opened again here; a second time within five minutes, handed back)
+///   and giveback (handed back to Apple's player, now); for Apple's player handover (to the app's own player, now)
+///   and stick (held still from then on).
 ///
 /// Every "Playback" line the players write for the Macs' log is written to check.log ("PLAYBACK …") instead of
-/// kept, and every five seconds a line says where the film is and how the player and its stream stand ("CHECK …").
+/// kept, and every five seconds a line says where the film is and how the player and its stream stand ("CHECK …"),
+/// then how its window stands: up or not, in full screen or not, whether the window has the keyboard and the app is
+/// in front, whether it's the window the film was in before the script's last hand-over (handover, again,
+/// giveback), and whether the app's own player's picture layer is showing in it.
 /// Nothing of the film is kept for Continue Watching, its pieces go in a folder of their own, and the copy quits
 /// when it's done. Only this launch's own arguments are read, never a saved setting.
+///
+/// A film in full screen handed from Apple's player to the app's own, opened again there and handed back: it must
+/// stay in the one window, in full screen, each time, and keep the speed chosen on the way:
+///
+///     … -macFilmCheckPlayer apple -macFilmCheckSeconds 110 \
+///         -macFilmCheckScript "12:fullscreen;20:window;22:handover;30:speed=1.5;32:window;34:shot;45:again;55:window;65:giveback;75:window;77:shot"
 @MainActor
 enum MacFilmCheck {
     /// The film check is on for this launch.
@@ -29,6 +41,10 @@ enum MacFilmCheck {
     private static var asked = false
     private static var folder: URL?
     private static var log: FileHandle?
+    /// The window the film was in just before the script's last hand-over, and whether there has been one: a
+    /// hand-over must leave the film in that window (`windowWords`).
+    private static weak var windowBefore: NSWindow?
+    private static var handedOver = false
 
     static func say(_ words: String) {
         guard let data = (words + "\n").data(using: .utf8) else { return }
@@ -81,13 +97,25 @@ enum MacFilmCheck {
                     say("CHECK \(Int(at)) s: doing \(step.what)" + (step.value.map { " \($0)" } ?? ""))
                     if step.what == "shot" {
                         shoot("shot-\(Int(step.at))")
-                    } else if !MacOwnPlayer.shared.checkDo(step.what, step.value) {
-                        MacPlayer.shared.checkDo(step.what, step.value)
+                    } else if step.what == "fullscreen" {
+                        fullScreen()
+                    } else if step.what == "window" {
+                        say("CHECK   the film’s window: " + windowWords)
+                    } else {
+                        // (The window the film is in before a hand-over, to say afterwards whether it kept it.)
+                        if ["handover", "again", "giveback"].contains(step.what) {
+                            windowBefore = filmWindow
+                            handedOver = true
+                        }
+                        if !MacOwnPlayer.shared.checkDo(step.what, step.value) {
+                            MacPlayer.shared.checkDo(step.what, step.value)
+                        }
                     }
                 }
                 if Int(at) / 5 != lines {
                     lines = Int(at) / 5
-                    say("CHECK \(Int(at)) s: " + (MacOwnPlayer.shared.checkLine ?? MacPlayer.shared.checkLine ?? "no film is open"))
+                    say("CHECK \(Int(at)) s: " + (MacOwnPlayer.shared.checkLine ?? MacPlayer.shared.checkLine ?? "no film is open")
+                        + "; " + windowWords)
                 }
                 if at >= seconds { break }
             }
@@ -99,6 +127,37 @@ enum MacFilmCheck {
             // copy's is from when it started).
             exit(0)
         }
+    }
+
+    /// The film's window, whichever player has it.
+    private static var filmWindow: NSWindow? {
+        MacOwnPlayer.shared.checkWindow ?? MacPlayer.shared.checkWindow
+    }
+
+    /// How the film's window stands, for the check's lines: whether one is up, whether it's in full screen, whether
+    /// it has the keyboard and the app is in front, whether it's the one the film was in before the script's last
+    /// hand-over, and whether the app's own player's picture layer is showing in it.
+    private static var windowWords: String {
+        guard let window = filmWindow else { return "no film window" }
+        var bits = [window.isVisible ? "film window up" : "film window not on screen"]
+        bits.append(window.styleMask.contains(.fullScreen) ? "in full screen" : "not in full screen")
+        bits.append(window.isKeyWindow ? "has the keyboard" : "hasn’t the keyboard")
+        bits.append(NSApp.isActive ? "the app in front" : "the app not in front")
+        if handedOver {
+            bits.append(window === windowBefore ? "the same window as before the hand-over" : "not the window from before the hand-over")
+        }
+        bits.append(MacOwnPlayer.shared.checkPicture)
+        return bits.joined(separator: ", ")
+    }
+
+    /// The film's window into full screen (or out of it), as its green button would.
+    private static func fullScreen() {
+        guard let window = filmWindow else {
+            say("CHECK   fullscreen: no film window")
+            return
+        }
+        say("CHECK   fullscreen: asked to " + (window.styleMask.contains(.fullScreen) ? "leave" : "enter") + " full screen")
+        window.toggleFullScreen(nil)
     }
 
     /// A picture of the film's window, written as [name].png, and a line saying how it was made.

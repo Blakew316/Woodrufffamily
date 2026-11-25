@@ -377,6 +377,10 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate {
     /// their way to disk are written first. The Mac never goes through the background on the way out, where the
     /// iPhone and Apple TV write them, so a film's place from the last minute was lost with every update.
     func applicationWillTerminate(_ notification: Notification) {
+        // A film open in its window: where it has got to first (kept every ten seconds while it plays and as its
+        // window closes, which quitting doesn't wait for: up to ten seconds of it were lost).
+        MacPlayer.shared.keepPlace()
+        MacOwnPlayer.shared.keepPlace()
         DriveLibrary.shared.flush()
     }
 }

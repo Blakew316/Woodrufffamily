@@ -496,8 +496,9 @@ final class PhoneOwnPlayer {
         lastTime = time
         // The engine has found its sound's clock stopped since the film last moved, and is starting it again itself
         // with more patience each time (`FilmPlayer.watchSoundClock`: an output slow to start, speakers over the
-        // network, a headset): left to that for as long as four of its tries take. Opened again at ten seconds, the
-        // new engine began with its shortest patience again, and such an output never got the film started.
+        // network, a headset): left to that for as long as three of its tries take (4, 8 and 16 seconds). Opened
+        // again at ten seconds, the new engine began with its shortest patience again, and such an output never got
+        // the film started.
         let limit = state == .playing ? (clockStops > clockStopsAtMove ? 35 : 10) : 30
         if stoodStill >= limit {
             stoodStill = 0
@@ -739,7 +740,9 @@ final class PhoneOwnPlayer {
         guard let player, let play = current, let stream else { return }
         let n = player.notes
         let waits = n.waits == 1 ? "1 stop to wait" : "\(n.waits) stops to wait"
-        Diagnostics.shared.notePlayback("\(play.title) via the app’s own player on \(PhonePlayback.deviceName): \(waits) (\(String(format: "%.1f", n.waited)) s), asked Google for \(stream.askedNow())")
+        // (Its sound's clock found stopped: said when it happened, so an output that is slow to start shows in the log.)
+        let clock = n.clockStops == 0 ? "" : ", its sound’s clock found stopped \(n.clockStops) time\(n.clockStops == 1 ? "" : "s")"
+        Diagnostics.shared.notePlayback("\(play.title) via the app’s own player on \(PhonePlayback.deviceName): \(waits) (\(String(format: "%.1f", n.waited)) s)\(clock), asked Google for \(stream.askedNow())")
     }
 
     private func finish() {

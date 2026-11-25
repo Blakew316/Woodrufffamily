@@ -302,14 +302,16 @@ public final class FilmPlayer: @unchecked Sendable {
     private var soundClockStoodAt = CMTime.invalid
     /// How long the sound's clock may stand stopped before the film is made to wait for it, and since when it has
     /// been seen running (`watchSoundClock`).
-    private var soundClockPatience = 2.0
+    private var soundClockPatience = 4.0
     private var soundClockRanSince: Date?
     /// When the clocks were last told to run, until the sound's is seen running; and the longest that has taken.
     private var clocksToldAt: Date?
     private var slowestClockStart = 0.0
-    /// What the sound's clock is given to start in, before anything is made of it standing still: two seconds, or
-    /// twice what this output has been seen to need.
-    private var soundClockPatienceAtFirst: Double { min(32, max(2, slowestClockStart * 2 + 1)) }
+    /// What the sound's clock is given to start in, before anything is made of it standing still: four seconds, or
+    /// twice what this output has been seen to need. (Four, not two: an output that takes two or three seconds to
+    /// start, a receiver changing its sound format, speakers over the network, would have had every film's start
+    /// stopped and begun again once.)
+    private var soundClockPatienceAtFirst: Double { min(32, max(4, slowestClockStart * 2 + 1)) }
     private var pictureOffAverage = 0.0
     private let soundRenderer = AVSampleBufferAudioRenderer()
     private var pictureRenderer: AVSampleBufferVideoRenderer?
@@ -1257,12 +1259,12 @@ public final class FilmPlayer: @unchecked Sendable {
     /// The sound's clock is the film's time, and nothing else said whether it runs. When the system takes the sound
     /// (a call, Siri, an alarm) it stops that clock by itself, and with the sound still taken it won't start: the
     /// picture's clock ran on alone through the seconds in hand, then the film stood still for good, said to be
-    /// playing, and Play did nothing (it was playing already). Two seconds of that while the film should be playing,
+    /// playing, and Play did nothing (it was playing already). Four seconds of that while the film should be playing,
     /// and it waits instead: both clocks are put back together, the film shows as waiting, and the next look starts
     /// it again.
     ///
     /// A sound output may take its time to start the clock (speakers reached over the network, a headset): stopped
-    /// and started again every two seconds, the film would never begin on one that takes longer. So each time the
+    /// and started again every few seconds, the film would never begin on one that takes longer. So each time the
     /// clock is found stopped again without having run meanwhile, it's given twice as long (to half a minute): the
     /// slowest output gets the time it needs after a few tries, and a film is never kept from playing by this. What
     /// the output was seen to need is remembered for the rest of the film, so it's tried again only the once.
