@@ -74,6 +74,10 @@ final class DriveStream: NSObject {
     /// 3.1 GB to the player, 130 MB kept at most"), for the Macs' log.
     func askedNow() -> String { loader.notes.tally }
 
+    /// How much of the film has been sent by Google and handed to the player so far (bytes; only ever more): while a
+    /// film stands still, this going up says it's waiting for a slow connection, not frozen (`FilmFreeze`).
+    func broughtNow() -> Int64 { loader.notes.brought }
+
     /// Whether the player is hopping between two places in the film all the time (its sound and its picture, stored
     /// far apart): some hundreds of requests made while it read from both.
     func hoppingNow() -> Bool { loader.notes.hopping }
@@ -401,6 +405,9 @@ private final class StreamNotes: @unchecked Sendable {
     func gave(_ bytes: Int64) { lock.lock(); handed += bytes; lock.unlock() }
     func keeping(_ bytes: Int64) { lock.lock(); most = max(most, bytes); lock.unlock() }
     func refuse(_ why: String, limit isLimit: Bool) { lock.lock(); refused = why; limit = isLimit; lock.unlock() }
+
+    /// Everything Google has sent and everything handed to the player, together: only ever more.
+    var brought: Int64 { lock.lock(); defer { lock.unlock() }; return sent + handed }
 
     var refusal: String? { lock.lock(); defer { lock.unlock() }; return refused }
     /// Google refused the file with its daily limit.

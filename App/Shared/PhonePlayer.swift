@@ -134,6 +134,9 @@ final class PhonePlayback {
 
     static let tooSlow = "It didn’t start within 30 seconds. Check the connection, then try again."
 
+    /// Said when a film froze part-way and opening it again didn’t get it going (`FilmFreeze`).
+    static let frozen = "It stopped and couldn’t be started again. Check the connection, then try again."
+
     /// What a Drive film needs each second (its size over its length) and the fastest it has arrived here, in megabits
     /// a second. Nil until both are known.
     static func rates(_ stream: DriveStream?, _ item: AVPlayerItem?) -> (needs: Double, fastest: Double)? {
@@ -549,6 +552,19 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
     private var pausedBySystem = false
     /// After a memory warning, when the player's and the stream's room come back (two minutes with no more warnings).
     private var roomBack: Task<Void, Never>?
+    #if os(iOS)
+    /// Looks at the film every second once it has started, for a freeze (`FilmFreeze`): a film that should be playing,
+    /// with nothing moving and nothing more of it arriving. On an iPad films stopped a few minutes in and stayed
+    /// stopped, the player still up, until they were closed.
+    private var freezeWatch: Task<Void, Never>?
+    private var freeze = FilmFreeze()
+    /// The player stopped by itself (it couldn't go on): still a film that should be playing, not one someone paused.
+    private var stoppedItself = false
+    /// Where the film was as it was opened again, until the new item is open there.
+    private var reopenPlace: Double?
+    /// What the streams let go of when the film was opened again had brought (each new one counts from nothing).
+    private var broughtBefore: Int64 = 0
+    #endif
     #if os(tvOS)
     /// Apple TV: what the player's title and info panel say about the film in words (`describe`), and its picture once
     /// that has come (`artwork`). Together they are `metadata`, whichever comes first.
@@ -740,15 +756,7 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         player = p
         current = play
         stalls = 0
-        if let w = stallWatch { NotificationCenter.default.removeObserver(w) }
-        stallWatch = NotificationCenter.default.addObserver(forName: Notification.Name.AVPlayerItemPlaybackStalled, object: item,
-                                                            queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self, self.player === p else { return }
-                self.stalls += 1
-                PhonePlayback.noteStall(play.title, at: p.currentTime().seconds, count: self.stalls, stream: self.stream)
-            }
-        }
+        watchStalls(item, p, play)
         watchPauses(p, play)
         // An episode's season, listed as it starts (from Continue Watching it plays without its show's page): the one
         // after it then goes in Continue Watching as this one ends, on every device (`DriveLibrary.listSeason`).
@@ -804,6 +812,19 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         show(c, tries: 0)
     }
 
+    /// Hears [item] stop to wait for more of itself: written in the Macs' log with what the stream was waiting for.
+    private func watchStalls(_ item: AVPlayerItem, _ p: AVPlayer, _ play: PhonePlay) {
+        if let w = stallWatch { NotificationCenter.default.removeObserver(w) }
+        stallWatch = NotificationCenter.default.addObserver(forName: Notification.Name.AVPlayerItemPlaybackStalled, object: item,
+                                                            queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.player === p else { return }
+                self.stalls += 1
+                PhonePlayback.noteStall(play.title, at: p.currentTime().seconds, count: self.stalls, stream: self.stream)
+            }
+        }
+    }
+
     /// The system pausing the film: written in the Macs' log with why, and when its sound was taken (a call, Siri, an
     /// alarm, another app's sound beside it on the iPad), played again once the system says it may. A film paused that
     /// way stayed paused, its play button showing, until someone pressed it.
@@ -816,9 +837,19 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
             MainActor.assumeIsolated {
                 guard let self, self.player === p, self.begun else { return }
                 // Playing again (pressed, or played again here): nothing to bring back.
-                guard p.rate == 0 else { self.pausedBySystem = false; return }
+                guard p.rate == 0 else {
+                    self.pausedBySystem = false
+                    #if os(iOS)
+                    self.stoppedItself = false
+                    #endif
+                    return
+                }
                 guard let why = PhonePlayback.systemPause(reason) else { return }
                 if reason == AVPlayer.RateDidChangeReason.audioSessionInterrupted { self.pausedBySystem = true }
+                #if os(iOS)
+                // Stopped by the player, not by anyone: looked at as a film that should be playing (`lookForFreeze`).
+                if reason == AVPlayer.RateDidChangeReason.setRateFailed { self.stoppedItself = true }
+                #endif
                 Diagnostics.shared.notePlayback("\(play.title): paused at \(PhonePlayback.clock(p.currentTime().seconds)) by the system: \(why)")
             }
         }
@@ -972,6 +1003,9 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         startAnyway?.cancel()
         startAnyway = nil
         begun = true
+        #if os(iOS)
+        watchForFreeze(p, play)
+        #endif
         #if os(tvOS)
         let c = controller
         #endif
@@ -1023,6 +1057,121 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         // A moment more for the TV to show a picture again.
         if took != nil { try? await Task.sleep(nanoseconds: 300_000_000) }
         return took
+    }
+    #endif
+
+    #if os(iOS)
+    // MARK: A frozen film
+
+    /// From the film's start to its close, a look every second (`lookForFreeze`).
+    private func watchForFreeze(_ p: AVPlayer, _ play: PhonePlay) {
+        freezeWatch?.cancel()
+        freeze = FilmFreeze()
+        stoppedItself = false
+        reopenPlace = nil
+        broughtBefore = 0
+        freezeWatch = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard let self, !Task.isCancelled, self.player === p else { return }
+                self.lookForFreeze(p, play)
+            }
+        }
+    }
+
+    /// One look at a film that has started (`FilmFreeze` decides). A film that should be playing, standing still with
+    /// its next part in hand, is told to play. One with nothing moving and nothing more of it arriving for twenty
+    /// seconds is opened again where it is; after three of those it's said why. Not a film someone paused, one whose
+    /// sound the system has taken (it plays again when the sound comes back: `interrupted`), one at its end, one
+    /// playing on another screen, or one with the app put away.
+    private func lookForFreeze(_ p: AVPlayer, _ play: PhonePlay) {
+        guard begun, let item = p.currentItem, item.status != .failed else { return }
+        let open = item.status == .readyToPlay
+        let at = p.currentTime().seconds
+        let position = open && at.isFinite ? at : (reopenPlace ?? 0)
+        let length = item.duration.seconds
+        let over = open && length.isFinite && length > 0 && position >= length - 1
+        let onScreen = UIApplication.shared.applicationState == .active && controller?.presentedViewController == nil
+        let wants = onScreen && !over && !pausedBySystem && !p.isExternalPlaybackActive
+            && (p.timeControlStatus != .paused || stoppedItself || !open)
+        // How far the player holds the film from where it is.
+        var loaded = position
+        for value in item.loadedTimeRanges {
+            let range = value.timeRangeValue
+            let from = range.start.seconds, to = range.end.seconds
+            if from.isFinite, to.isFinite, from <= position + 1, to > loaded { loaded = to }
+        }
+        let now = FilmFreeze.Look(at: ProcessInfo.processInfo.systemUptime, position: position, loaded: loaded,
+                                  bytes: broughtBefore + (stream?.broughtNow() ?? 0), wantsToPlay: wants)
+        let place = PhonePlayback.clock(position)
+        switch freeze.look(now) {
+        case .none:
+            break
+        case .nudge:
+            Diagnostics.shared.notePlayback("\(play.title): still at \(place) with its next part in hand (\(Self.standing(p))): told to play")
+            p.playImmediately(atRate: p.defaultRate > 0 ? p.defaultRate : 1)
+        case .reopen:
+            let head = "\(play.title): frozen at \(place) (\(Self.standing(p)); the player said \(PhonePlayback.errorTrail(item)))"
+            let tail = "; opened again there (time \(freeze.reopens))"
+            // What the stream was waiting for, asked before it's let go.
+            if let s = stream {
+                s.waiting { words in Diagnostics.shared.notePlayback(head + ": " + words + tail) }
+            } else {
+                Diagnostics.shared.notePlayback(head + ", from a download or the TV" + tail)
+            }
+            reopen(p, play, at: position)
+        case .giveUp:
+            Diagnostics.shared.notePlayback("\(play.title): frozen at \(place) after being opened again \(freeze.reopens) times (\(Self.standing(p)))")
+            let heard = stream?.recentFailure
+            failed(stream?.refusalNow() ?? heard.map { PhonePlayback.failure($0, play) } ?? PhonePlayback.frozen)
+        }
+    }
+
+    /// How the player stands, for the Macs' log: playing, stopped by itself, or waiting and what for.
+    private static func standing(_ p: AVPlayer) -> String {
+        switch p.timeControlStatus {
+        case .playing: return "playing"
+        case .paused: return "stopped by the player"
+        default: return "waiting: " + (p.reasonForWaitingToPlay?.rawValue ?? "no reason given")
+        }
+    }
+
+    /// Opens the film again at [seconds], playing, in the player that's up: a new item, and for a film from Google a
+    /// new stream, so whatever the old ones were stuck on goes with them. If it can't be opened, that is said the way
+    /// any film that can't be is (`watch`).
+    private func reopen(_ p: AVPlayer, _ play: PhonePlay, at seconds: Double) {
+        let next: AVPlayerItem
+        switch play.source {
+        case .url(let u):
+            next = AVPlayerItem(url: u)
+        case .drive(let id):
+            broughtBefore += stream?.broughtNow() ?? 0
+            let s = DriveStream(fileID: id, name: play.title)
+            stream = s
+            next = AVPlayerItem(asset: s.asset())
+        }
+        next.externalMetadata = metadata
+        PhonePlayback.playing(next)
+        let place = seconds.isFinite ? max(0, seconds) : 0
+        let on = PhonePlay(source: play.source, key: play.key, title: play.title, start: place, art: play.art, copyOf: play.copyOf)
+        reopenPlace = place
+        stoppedItself = false
+        watchStalls(next, p, play)
+        watch(next, p, play)
+        p.replaceCurrentItem(with: next)
+        PhonePlayback.seekAhead(p, on)
+        PhonePlayback.startPlaying(p)
+        Task { @MainActor [weak self] in
+            // Once it's open: at that place, if the early ask didn't take (it would play on from the beginning).
+            var looks = 0
+            while next.status == .unknown, looks < 600 {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                looks += 1
+            }
+            guard let self, self.player === p, p.currentItem === next, next.status == .readyToPlay else { return }
+            await PhonePlayback.toResumePoint(p, on)
+            if self.reopenPlace == place { self.reopenPlace = nil }
+        }
     }
     #endif
 
@@ -1268,6 +1417,12 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         pausedBySystem = false
         roomBack?.cancel()
         roomBack = nil
+        #if os(iOS)
+        freezeWatch?.cancel()
+        freezeWatch = nil
+        stoppedItself = false
+        reopenPlace = nil
+        #endif
         statusWatch?.invalidate()
         statusWatch = nil
         displayWatch?.invalidate()
