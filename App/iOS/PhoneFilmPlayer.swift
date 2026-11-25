@@ -264,6 +264,7 @@ final class PhoneOwnPlayer {
             let index = try await FilmIndex.open(stream, id: id)
             guard current?.id == play.id, self.screen === screen else { return }
             let player = FilmPlayer(asset: index.asset, bytes: stream)
+            if PhoneFilmCheck.on, PhoneFilmCheck.mute { player.mute(true) }
             try await player.open()
             guard current?.id == play.id, self.screen === screen, !said else {
                 player.close()

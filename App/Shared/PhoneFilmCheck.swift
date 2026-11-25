@@ -14,6 +14,8 @@ import AVFoundation
 ///   whole file's size in Content-Range, as Google does.
 /// - `-phoneFilmCheckStart`: where the film was left off (seconds), as Continue Watching would start it.
 /// - `-phoneFilmCheckPlayer`: "apple" (Apple's player, which hands the film to the app's own when it must) or "own".
+/// - `-phoneFilmCheckMute YES`: without its sound (for a run on a real device: `xcrun devicectl device process launch
+///   --console --device <its name> com.blakew316.woodruff -demo YES -phoneFilmCheck http://<this Mac>:8777/film.mp4 …`).
 /// - `-phoneFilmCheckScript "30:seek=1200;60:pause;65:play;90:speed=2"`: things done at those seconds, as someone
 ///   watching would: seek, pause, play, and for the app's own player's screen controls, hide, speed, fill, pip, back,
 ///   forward, playpause, words, close. For Apple's player also handover (to the app's own player, now) and stick
@@ -25,8 +27,9 @@ import AVFoundation
 /// Only this launch's own arguments are read, never a saved setting: nothing on one of the family's devices turns it on.
 @MainActor
 enum PhoneFilmCheck {
-    /// The film check is on for this launch.
+    /// The film check is on for this launch; its film plays without its sound.
     nonisolated(unsafe) private(set) static var on = false
+    nonisolated(unsafe) private(set) static var mute = false
     private static var asked = false
 
     static func say(_ words: String) {
@@ -40,6 +43,8 @@ enum PhoneFilmCheck {
               url.scheme == "http" || url.scheme == "https" else { return }
         asked = true
         on = true
+        mute = (given["phoneFilmCheckMute"] as? String).map { ["yes", "true", "1"].contains($0.lowercased()) }
+            ?? (given["phoneFilmCheckMute"] as? NSNumber)?.boolValue ?? false
         GoogleDrive.checkURL = url
         func number(_ key: String) -> Double? {
             (given[key] as? String).flatMap { Double($0) } ?? (given[key] as? NSNumber)?.doubleValue

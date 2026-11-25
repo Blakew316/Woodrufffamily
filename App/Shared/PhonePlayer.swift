@@ -971,6 +971,7 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         PhonePlayback.quickStart(item)
 
         let p = AVPlayer(playerItem: item)
+        if PhoneFilmCheck.on, PhoneFilmCheck.mute { p.isMuted = true }
         player = p
         current = play
         stalls = 0
