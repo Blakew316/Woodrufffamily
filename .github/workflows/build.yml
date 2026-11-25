@@ -1,9 +1,10 @@
 name: Build apps
 
 on:
+  # Pushes to the apps' branch only; work branches are built through their pull request. (Every push to any branch
+  # ran here, and a push to a branch with a pull request ran twice: hundreds of runs, each with a Mac build.)
   push:
-    # Not release: it only ever points at a commit this workflow has built already.
-    branches-ignore: [screenshots, release, claude/tv-work]
+    branches: [claude/native-apps]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -14,6 +15,12 @@ on:
 
 permissions:
   contents: read
+
+# A newer push to a branch or pull request cancels its run still going. Not on the apps' branch, where a run can
+# be shipping a release.
+concurrency:
+  group: build-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/claude/native-apps' }}
 
 jobs:
   # The quick check a release waits for (about a minute): the scripts every Mac runs. The Mac Studio's own build is
@@ -32,7 +39,10 @@ jobs:
       - name: Script tests
         run: bash -n scripts/deploy.sh && python -m unittest discover -s scripts/tests -p 'test_*.py' -v
 
+  # Only for the apps' branch (GitHub's Mac minutes cost ten times Linux's, and the Mac Studio builds every release
+  # itself); a pull request gets the quick check.
   build:
+    if: github.ref == 'refs/heads/claude/native-apps'
     runs-on: macos-26
     timeout-minutes: 60
     steps:
