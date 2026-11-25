@@ -80,6 +80,11 @@ final class DriveStream: NSObject {
     /// 410 in a few minutes, was handed 822 MB for 286 MB of film, and stopped for good.
     func twoPlacesNow(asks: Int) -> Bool { loader.notes.twoPlaces(asks: asks) }
 
+    /// Whether the player has been waiting on Google for [seconds] or more: something it asked for isn't held and
+    /// nothing has been handed to it since. A film that stands still while this is false has everything it asked for:
+    /// it's the player that stopped, not the connection.
+    func waitingOnGoogleNow(for seconds: Double = 5) -> Bool { loader.notes.owedFor >= seconds }
+
     /// How much of the film has been sent by Google and handed to the player so far (bytes; only ever more): while a
     /// film stands still, this going up says it's waiting for a slow connection, not frozen (`FilmFreeze`).
     func broughtNow() -> Int64 { loader.notes.brought }
@@ -352,6 +357,8 @@ private final class StreamNotes: @unchecked Sendable {
     private var limit = false
     /// The file's size, once Google has said.
     private var whole: Int64?
+    /// Since when the player has waited for something that isn't held, with nothing handed to it meanwhile.
+    private var owedSince: Date?
     /// What arrived in each of the last seconds, and the most that arrived in any three seconds running (bytes): how
     /// fast the connection brings the film when it's asked for all it can give.
     private var perSecond: [Int: Int64] = [:]
@@ -389,6 +396,7 @@ private final class StreamNotes: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         runs += 1
         read += bytes
+        owedSince = nil
     }
     func got(_ bytes: Int64) {
         lock.lock(); defer { lock.unlock() }
@@ -408,7 +416,11 @@ private final class StreamNotes: @unchecked Sendable {
     /// seconds of it have been timed yet).
     var size: Int64? { lock.lock(); defer { lock.unlock() }; return whole }
     var fastest: Double { lock.lock(); defer { lock.unlock() }; return Double(bestThree) * 8 / 3 / 1_000_000 }
-    func gave(_ bytes: Int64) { lock.lock(); handed += bytes; lock.unlock() }
+    func gave(_ bytes: Int64) { lock.lock(); handed += bytes; owedSince = nil; lock.unlock() }
+    /// Something the player asked for isn't held: it waits for Google (from now, unless it already was).
+    func owing() { lock.lock(); if owedSince == nil { owedSince = Date() }; lock.unlock() }
+    /// How long the player has been waiting for Google with nothing handed to it (0: it isn't).
+    var owedFor: Double { lock.lock(); defer { lock.unlock() }; return owedSince.map { Date().timeIntervalSince($0) } ?? 0 }
     func keeping(_ bytes: Int64) { lock.lock(); most = max(most, bytes); lock.unlock() }
     func refuse(_ why: String, limit isLimit: Bool) { lock.lock(); refused = why; limit = isLimit; lock.unlock() }
 
@@ -906,8 +918,10 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
             guard let piece = piece(holding: read.at) else {
                 if let coming = piece(bringing: read.at) {
                     coming.used = Date()
+                    notes.owing()
                     return
                 }
+                notes.owing()
                 if !ask(from: read.at, upTo: once ? read.end : nil, sizeOnly: false, most: mostStep(lane: read.lane, at: read.at)) {
                     fail(read, URLError(.resourceUnavailable))
                 } else if !once, let asked = piece(bringing: read.at) {
@@ -1013,10 +1027,11 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         // On its way: answered as it arrives.
         if let coming = piece(bringing: want.at) {
             coming.used = Date()
+            notes.owing()
             return
         }
         // Nothing to ask for where it has got to (it shouldn't happen): said, rather than left waiting for ever.
-        if !ask(from: want.at, for: want) { fail(want, URLError(.resourceUnavailable)) }
+        if !ask(from: want.at, for: want) { fail(want, URLError(.resourceUnavailable)) } else { notes.owing() }
     }
 
     /// A film being read straight through: the pieces after [piece] are asked for while this one is still being

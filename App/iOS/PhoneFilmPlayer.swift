@@ -170,9 +170,14 @@ final class PhoneOwnPlayer {
                 guard let self, !Task.isCancelled, self.current?.id == play.id, !self.started, !self.said else { return }
                 if self.player?.state != .paused, UIApplication.shared.applicationState == .active { waited += 1 }
                 if waited >= PhonePlayback.startLimit {
-                    // Not started in half a minute: Apple's player has it, rather than the film not playing at all
-                    // (it says why if it can't start it either).
-                    self.giveToApple(play, at: play.start, "didn’t start within \(PhonePlayback.startLimit) seconds", self.player?.failure)
+                    // Not started in half a minute. Waiting on Google or the connection: said (Apple's player would
+                    // wait on the same). Else Apple's player has it, rather than the film not playing at all (it says
+                    // why if it can't start it either).
+                    if stream.recentFailure != nil || stream.refusalNow() != nil || stream.waitingOnGoogleNow() {
+                        self.failed(stream.refusalNow() ?? stream.recentFailure.map { PhonePlayback.failure($0, play) } ?? PhonePlayback.tooSlow)
+                    } else {
+                        self.giveToApple(play, at: play.start, "didn’t start within \(PhonePlayback.startLimit) seconds", self.player?.failure)
+                    }
                     return
                 }
             }

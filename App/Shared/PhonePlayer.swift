@@ -570,7 +570,8 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
               !PhoneOwnPlayer.hasGivenUp(on: play.key) else { return false }
         let twoPlaces = stream?.twoPlacesNow(asks: asks ?? 20) == true
         guard twoPlaces || asks == nil else { return false }
-        let lasting = twoPlaces || (stream?.recentFailure == nil && stream?.refusalNow() == nil)
+        // (Waiting on Google with nothing coming is the connection's trouble, not this film's in Apple's player.)
+        let lasting = twoPlaces || (stream?.recentFailure == nil && stream?.refusalNow() == nil && stream?.waitingOnGoogleNow() != true)
         PhoneOwnPlayer.remember(play.key, lasting: lasting)
         let place = seconds.isFinite && seconds > 0 ? seconds : play.start
         let on = PhonePlay(source: play.source, key: play.key, title: play.title, start: place, art: play.art, copyOf: play.copyOf)
