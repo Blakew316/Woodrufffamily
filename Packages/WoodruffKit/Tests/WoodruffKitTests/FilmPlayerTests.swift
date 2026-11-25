@@ -383,8 +383,31 @@ final class FilmPlayerTests: XCTestCase {
         XCTAssertTrue(failed)
         XCTAssertTrue(other.player.failure is Refused)
         other.player.close()
+
+        // Whoever sends the film busy for a moment (a failure that says it may pass): asked again, as the connection is.
+        struct Busy: FilmReadFailure { let mayPass: Bool }
+        let busy = try rig("h264-aac")
+        busy.bytes.failures = [Busy(mayPass: true)]
+        try await busy.player.open()
+        busy.player.show(on: busy.layer.sampleBufferRenderer)
+        busy.player.start(at: 0)
+        let went = await wait(8) { busy.player.state == .playing }
+        XCTAssertTrue(went, "state \(busy.player.state), failure \(String(describing: busy.player.failure))")
+        XCTAssertEqual(busy.player.notes.again, 1)
+        busy.player.close()
+        // One that says it won't pass stops the film.
+        let final = try rig("h264-aac")
+        final.bytes.failures = [Busy(mayPass: false)]
+        try await final.player.open()
+        final.player.show(on: final.layer.sampleBufferRenderer)
+        final.player.start(at: 0)
+        let stopped = await wait(4) { final.player.state == .failed }
+        XCTAssertTrue(stopped)
+        final.player.close()
         withExtendedLifetime(r) {}
         withExtendedLifetime(other) {}
+        withExtendedLifetime(busy) {}
+        withExtendedLifetime(final) {}
     }
 
     func testSoundTracksSubtitlesAndChapters() async throws {
