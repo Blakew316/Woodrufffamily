@@ -101,7 +101,8 @@ enum PhoneFilmCheck {
                     #else
                     let line = OwnPlayer.shared.checkLine ?? NativePlayer.shared.checkLine
                     #endif
-                    say("CHECK \(Int(at)) s\(state): " + (line ?? "no film is open"))
+                    // (With the note the Mac Studio's updater reads to leave a film alone: `PlayCrumb`.)
+                    say("CHECK \(Int(at)) s\(state): " + (line ?? "no film is open") + "; " + PlayCrumb.checkWords)
                 }
                 if at >= seconds { break }
             }

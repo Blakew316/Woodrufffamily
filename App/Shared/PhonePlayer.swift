@@ -582,6 +582,12 @@ enum PlayCrumb {
                                         + (detail.isEmpty ? "" : ": \(detail)"))
     }
 
+    /// The film check's words for the note (`PhoneFilmCheck`): how old it is, or that there's none.
+    static var checkWords: String {
+        guard let c = UserDefaults.standard.dictionary(forKey: key), let at = c["at"] as? Double else { return "no note of a film open" }
+        return String(format: "its note of a film open is %.0f s old", Date().timeIntervalSince1970 - at)
+    }
+
     /// How much more memory the app may take before the system ends it (an iPhone, iPad or Apple TV says).
     static var memoryLeft: String {
         #if os(iOS) || os(tvOS)
