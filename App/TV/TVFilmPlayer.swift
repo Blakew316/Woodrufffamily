@@ -77,6 +77,10 @@ final class OwnPlayer {
     /// The sound session was told this film's sound is multichannel (sound the app decodes itself).
     private var saidMultichannel = false
     private var checkedIndex = false
+    /// Where the film was at the last look, and for how many looks running it has stood still while it should have
+    /// been moving (`tick`).
+    private var lastTime = 0.0
+    private var stoodStill = 0
     /// Why it can't go on has been said.
     private var said = false
     private var nextUp: PlayAction?
@@ -112,6 +116,29 @@ final class OwnPlayer {
     private static let freshLayersMost = 3
     /// The sound session's work, one thing after another and never on the main thread (activating can take a moment).
     private static let soundQueue = DispatchQueue(label: "woodruff.film-sound", qos: .userInitiated)
+
+    /// The film check's line (`PhoneFilmCheck`): where the film is and how the player and its stream stand.
+    var checkLine: String? {
+        guard let play = current else { return nil }
+        guard let player else { return "the app’s own player: opening \(play.title)" }
+        let n = player.notes
+        return "the app’s own player at \(PhonePlayback.clock(player.time)) of \(PhonePlayback.clock(player.length)) (\(player.state)), "
+            + "\(n.waits) stops to wait (\(String(format: "%.1f", n.waited)) s), decoders started afresh \(n.mended) times, "
+            + "its sound’s clock found stopped \(n.clockStops) times; stream: \(stream?.askedNow() ?? "none")"
+    }
+
+    /// Something the film check does to the film, as someone watching would. False when no film is open here.
+    func checkDo(_ what: String, _ value: Double?) -> Bool {
+        guard current != nil else { return false }
+        guard let player else { return true }
+        switch what {
+        case "seek": if let value { player.seek(to: value) }
+        case "pause": player.pause()
+        case "play": player.play()
+        default: break
+        }
+        return true
+    }
 
     // MARK: Starting
 
@@ -164,6 +191,8 @@ final class OwnPlayer {
         dropMark = nil
         freshLayers = 0
         checkedIndex = false
+        lastTime = 0
+        stoodStill = 0
         said = false
         nextUp = nil
         switchWait = nil
@@ -556,6 +585,27 @@ final class OwnPlayer {
             failed(why(player.failure))
             return
         }
+        // A film that should be moving and isn't, with nothing said: playing with its time standing still for ten
+        // seconds, or waiting half a minute with nothing owed to it by the stream (the connection isn't what it
+        // waits for). Nothing is known to leave it so; if something does, it doesn't stay so: it's let go of and
+        // opened again from where it is, as a film the device had no room for is (`failed`). Not while it's held for
+        // the TV's picture mode, nor with the app put away.
+        let time = player.time
+        let idle = state == .waiting && stream?.owingNow() == false && stream?.recentFailure == nil
+        if started, !said, !heldForSwitch, UIApplication.shared.applicationState == .active, state == .playing || idle,
+           abs(time - lastTime) < 0.05 {
+            stoodStill += 1
+        } else {
+            stoodStill = 0
+        }
+        lastTime = time
+        if stoodStill >= (state == .playing ? 10 : 30) {
+            stoodStill = 0
+            let what = state == .playing ? "stood still while playing" : "waited with nothing to wait for"
+            Diagnostics.shared.notePlayback("\(play.title), the app’s own player: \(what) at \(PhonePlayback.clock(time)) [\(PlayCrumb.resources)]")
+            if !openAgain(play, why: what, emptying: false) { failed(PhonePlayback.frozen) }
+            return
+        }
         // The film Google sends must be the one the kept index was read from.
         if !checkedIndex, let index, let stream, stream.sizeNow() != nil {
             checkedIndex = true
@@ -665,25 +715,13 @@ final class OwnPlayer {
         // The device had no room for something ("Cannot allocate memory"), which isn't the film's doing: everything the
         // film held is let go and it's opened again from where it stopped, by itself, instead of stopping with words
         // on the screen. Not more than once in five minutes for a film: a second time so soon is said.
-        if PlayCrumb.outOfRoom(playerError) || PlayCrumb.outOfRoom(streamError),
-           Self.openedAgain[play.key].map({ Date().timeIntervalSince($0) > 300 }) ?? true {
-            Self.openedAgain[play.key] = Date()
-            var again = play
-            again.start = max(0, (player?.time ?? play.start) - 3)
-            Diagnostics.shared.notePlayback("\(play.title), the app’s own player: out of room, so it’s let go of and opened again from \(Int(again.start)) s in")
-            report()
-            closeForAnother(keepDisplay: true)
-            // Still a film on screen for the Mac Studio's updater (`PlayCrumb`), through the moment until it's open
-            // again: closing it took the note away, and an update could come in between.
-            PlayCrumb.note(again.title, "opening", detail: PlayCrumb.memoryLeft)
-            ImageStore.shared.memory.empty()
-            BlurStore.empty()
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
-                OwnPlayer.start(again)
-            }
-            return
-        }
+        let noRoom = PlayCrumb.outOfRoom(playerError) || PlayCrumb.outOfRoom(streamError)
+        // The same for any other trouble that is this player's own with the film (a decoder that gave up after being
+        // started afresh six times, a frame that couldn't be made), not the connection's or Google's: opening it
+        // again puts that right, as it does on an iPhone, where the film was closed with words here.
+        let ownTrouble = playerError != nil && streamError == nil && stream?.refusalNow() == nil
+            && !(playerError is URLError) && !(playerError is GoogleDrive.Failure)
+        if noRoom || ownTrouble, openAgain(play, why: noRoom ? "out of room" : "couldn’t go on", emptying: noRoom) { return }
         // Google's daily limit: whether it's this film alone or every film is found out first, and said.
         if stream?.overLimitNow() == true, case .drive(let id) = play.source {
             Task { @MainActor [weak self, weak screen] in
@@ -698,6 +736,31 @@ final class OwnPlayer {
             return
         }
         screen.fail("Can’t Play This Here", words)
+    }
+
+    /// Lets go of everything the film held and opens it again from just before where it is, by itself. False (nothing
+    /// done) when that was done for this film in the last five minutes: a second time so soon is said instead.
+    /// [emptying]: the pictures the app keeps in memory are let go too (the device had no room).
+    private func openAgain(_ play: PhonePlay, why: String, emptying: Bool) -> Bool {
+        guard Self.openedAgain[play.key].map({ Date().timeIntervalSince($0) > 300 }) ?? true else { return false }
+        Self.openedAgain[play.key] = Date()
+        var again = play
+        again.start = max(0, (player?.time ?? play.start) - 3)
+        Diagnostics.shared.notePlayback("\(play.title), the app’s own player: \(why), so it’s let go of and opened again from \(Int(again.start)) s in")
+        report()
+        closeForAnother(keepDisplay: true)
+        // Still a film on screen for the Mac Studio's updater (`PlayCrumb`), through the moment until it's open
+        // again: closing it took the note away, and an update could come in between.
+        PlayCrumb.note(again.title, "opening", detail: PlayCrumb.memoryLeft)
+        if emptying {
+            ImageStore.shared.memory.empty()
+            BlurStore.empty()
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            OwnPlayer.start(again)
+        }
+        return true
     }
 
     // MARK: The Lock Screen's and Siri's controls

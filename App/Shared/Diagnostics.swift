@@ -113,7 +113,7 @@ final class Diagnostics: NSObject {
 
     /// How a film played here (or why it didn't), for the Macs' log.
     func notePlayback(_ detail: String) {
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         // The film check prints its lines; they aren't kept, and never reach the family's log.
         if PhoneFilmCheck.on {
             PhoneFilmCheck.say("PLAYBACK " + detail)

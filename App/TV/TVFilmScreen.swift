@@ -1178,9 +1178,17 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
 
     // MARK: Saying why not, and closing
 
-    /// Says why it can't play, over the picture; OK closes the film.
+    /// Says why it can't play, over the picture; OK closes the film. Whatever is up over the film (the Audio or
+    /// Subtitles menu) comes down first: with one open the reason was never said, and the film stood still with
+    /// nothing on screen that Play could start.
     func fail(_ title: String, _ message: String) {
-        guard presentedViewController == nil, !gone else { return }
+        guard !gone else { return }
+        if let over = presentedViewController {
+            // (Its own words, up already: left.)
+            guard !(over is UIAlertController), !over.isBeingDismissed else { return }
+            over.dismiss(animated: false) { [weak self] in self?.fail(title, message) }
+            return
+        }
         spinner.stopAnimating()
         let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "OK", style: .default) { [weak self] _ in self?.close() })

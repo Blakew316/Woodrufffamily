@@ -29,6 +29,12 @@ public enum FilmLane {
     public static let chapters = 3
 }
 
+/// Why a read of the film failed, from whoever brings its bytes, when that isn't the connection's own error: one that
+/// may pass (the sender busy for a moment) is asked for again, as a dropped connection is.
+public protocol FilmReadFailure: Error {
+    var mayPass: Bool { get }
+}
+
 /// The app's own film player.
 ///
 /// Apple's player reads a film by asking for whichever sample comes next in time. For a film whose sound and picture
@@ -992,8 +998,10 @@ public final class FilmPlayer: @unchecked Sendable {
         guard turn == generation, resets == pipe.resets, !closed, pipe === picturePipe || pipe === soundPipe else { return }
         switch result {
         case .failure(let error):
-            // The connection, not the film: asked for again a few times, a little later each time.
-            if (error as NSError).domain == NSURLErrorDomain, pipe.tries < 6 {
+            // The connection, or whoever sends the film being busy for a moment (`FilmReadFailure`), not the film:
+            // asked for again a few times, a little later each time.
+            let passing = (error as NSError).domain == NSURLErrorDomain || (error as? FilmReadFailure)?.mayPass == true
+            if passing, pipe.tries < 6 {
                 pipe.tries += 1
                 lock.lock()
                 sharedNotes.again += 1

@@ -372,7 +372,7 @@ private final class StreamNotes: @unchecked Sendable {
     private var limit = false
     /// The file's size, once Google has said.
     private var whole: Int64?
-    /// Since when the player has waited for something that isn't held, with nothing handed to it meanwhile.
+    /// Since when the request that has waited longest has waited for a part that isn't held (`Loader.settle`).
     private var owedSince: Date?
     /// What arrived in each of the last seconds, and the most that arrived in any three seconds running (bytes): how
     /// fast the connection brings the film when it's asked for all it can give.
@@ -412,7 +412,6 @@ private final class StreamNotes: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         runs += 1
         read += bytes
-        owedSince = nil
     }
     func got(_ bytes: Int64) {
         lock.lock(); defer { lock.unlock() }
@@ -432,12 +431,10 @@ private final class StreamNotes: @unchecked Sendable {
     /// seconds of it have been timed yet).
     var size: Int64? { lock.lock(); defer { lock.unlock() }; return whole }
     var fastest: Double { lock.lock(); defer { lock.unlock() }; return Double(bestThree) * 8 / 3 / 1_000_000 }
-    func gave(_ bytes: Int64) { lock.lock(); handed += bytes; owedSince = nil; lock.unlock() }
-    /// Something the player asked for isn't held: it waits for Google (from now, unless it already was).
-    func owing() { lock.lock(); if owedSince == nil { owedSince = Date() }; lock.unlock() }
-    /// Nothing the player is asking for is waiting for Google any more (it let the request go, say).
-    func settled() { lock.lock(); owedSince = nil; lock.unlock() }
-    /// How long the player has been waiting for Google with nothing handed to it (0: it isn't).
+    func gave(_ bytes: Int64) { lock.lock(); handed += bytes; lock.unlock() }
+    /// Since when the longest-waiting request has waited for a part that isn't held (nil: none is waiting).
+    func owed(since: Date?) { lock.lock(); owedSince = since; lock.unlock() }
+    /// How long the request that has waited longest has been waiting for Google (0: none is).
     var owedFor: Double { lock.lock(); defer { lock.unlock() }; return owedSince.map { Date().timeIntervalSince($0) } ?? 0 }
     func keeping(_ bytes: Int64) { lock.lock(); most = max(most, bytes); lock.unlock() }
     func refuse(_ why: String, limit isLimit: Bool) { lock.lock(); refused = why; limit = isLimit; lock.unlock() }
@@ -650,6 +647,8 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         var handed: Int64 = 0
         var notBefore = Date.distantPast
         var waiting = false
+        /// Since when it has waited for a part that isn't held (nil: it isn't waiting for Google).
+        var owedSince: Date?
 
         init(request: AVAssetResourceLoadingRequest, at: Int64, end: Int64?) {
             self.request = request
@@ -666,6 +665,8 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         let end: Int64
         var data = Data()
         let then: (Result<Data, Error>) -> Void
+        /// Since when it has waited for a part that isn't held (nil: it isn't waiting for Google).
+        var owedSince: Date?
 
         init(lane: Int, at: Int64, end: Int64, then: @escaping (Result<Data, Error>) -> Void) {
             self.lane = lane
@@ -767,13 +768,30 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         settle()
     }
 
-    /// Whether anything asked of the stream is waiting for a part that isn't held; when nothing is, the player is
-    /// owed nothing (`StreamNotes.owing`). Looked at whenever a request goes away without being answered: one the
-    /// player dropped while it waited left the film looking as if it waited on Google for ever, and a film Apple's
-    /// player had stopped on by itself was taken for one the connection had failed.
+    /// What the stream owes just now, told to the notes: since when the request that has waited longest (of Apple's
+    /// player's, and of the app's own player's reads) has waited for a part that isn't held. Each request is marked
+    /// as it's found waiting and cleared as it's handed something; looked at again whenever one goes away.
+    ///
+    /// One mark for the whole stream said the wrong thing both ways. Cleared by anything handed over, a film whose
+    /// sound was still read from parts held while its picture waited on Google looked as if it waited for nothing.
+    /// And never cleared by a request the player dropped while it waited, a film Apple's player had stopped on by
+    /// itself looked as if it waited on Google for ever.
     private func settle() {
-        let waiting = wants.contains { piece(holding: $0.at) == nil } || reads.contains { piece(holding: $0.at) == nil }
-        if !waiting { notes.settled() }
+        var oldest: Date?
+        for since in wants.compactMap({ $0.owedSince }) + reads.compactMap({ $0.owedSince }) {
+            if oldest.map({ since < $0 }) ?? true { oldest = since }
+        }
+        notes.owed(since: oldest)
+    }
+
+    private func owe(_ want: Want) {
+        if want.owedSince == nil { want.owedSince = Date() }
+        settle()
+    }
+
+    private func owe(_ read: Read) {
+        if read.owedSince == nil { read.owedSince = Date() }
+        settle()
     }
 
     /// A request of the player's is over (dropped, answered in full or failed): where it had got to stays a place
@@ -954,10 +972,10 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
             guard let piece = piece(holding: read.at) else {
                 if let coming = piece(bringing: read.at) {
                     coming.used = Date()
-                    notes.owing()
+                    owe(read)
                     return
                 }
-                notes.owing()
+                owe(read)
                 if !ask(from: read.at, upTo: once ? read.end : nil, sizeOnly: false, most: mostStep(lane: read.lane, at: read.at)) {
                     fail(read, URLError(.resourceUnavailable))
                 } else if !once, let asked = piece(bringing: read.at) {
@@ -971,6 +989,7 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
             let lo = piece.data.startIndex + Int(read.at - piece.offset), hi = piece.data.startIndex + Int(upTo - piece.offset)
             read.data.append(piece.data[lo..<hi])
             read.at = upTo
+            read.owedSince = nil
             piece.used = Date()
             if !once {
                 lanes[read.lane] = upTo
@@ -979,6 +998,7 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         }
         reads.removeAll { $0 === read }
         notes.readerGot(Int64(read.data.count))
+        settle()
         read.then(.success(read.data))
     }
 
@@ -1021,7 +1041,7 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
                 if !pieces.contains(where: { $0.fetching }), !ask(from: want.at, for: want) {
                     fail(want, URLError(.resourceUnavailable))
                 } else {
-                    notes.owing()
+                    owe(want)
                 }
                 return
             }
@@ -1054,6 +1074,8 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
             if want.handed >= Loader.burst { want.notBefore = Date().addingTimeInterval(Double(bytes.count) / Loader.pace) }
             piece.used = Date()
             notes.gave(Int64(bytes.count))
+            want.owedSince = nil
+            settle()
             d.respond(with: bytes)
             // Before a request answered in full is finished: most of the iPhone's are a few hundred kilobytes, answered
             // at once, and looked ahead for only after they were finished, never.
@@ -1066,11 +1088,11 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         // On its way: answered as it arrives.
         if let coming = piece(bringing: want.at) {
             coming.used = Date()
-            notes.owing()
+            owe(want)
             return
         }
         // Nothing to ask for where it has got to (it shouldn't happen): said, rather than left waiting for ever.
-        if !ask(from: want.at, for: want) { fail(want, URLError(.resourceUnavailable)) } else { notes.owing() }
+        if !ask(from: want.at, for: want) { fail(want, URLError(.resourceUnavailable)) } else { owe(want) }
     }
 
     /// A film being read straight through: the pieces after [piece] are asked for while this one is still being
@@ -1193,7 +1215,9 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
                     // its own and a dropped transfer's patience (half a minute): counted with the piece's tries and
                     // three at most, a MacBook opened after an hour with a film paused had about six seconds for its
                     // Wi‑Fi to be back, and none if the transfer under way had already failed three times.
-                    let passing = (error as? URLError).map { Loader.transient.contains($0.code) || $0.code == .notConnectedToInternet } ?? false
+                    // (Or Google's sign-in service in trouble for a moment: the same.)
+                    let passing = (error as? URLError).map { Loader.transient.contains($0.code) || $0.code == .notConnectedToInternet }
+                        ?? ((error as? GoogleDrive.Failure)?.mayPass ?? false)
                     let again = passing && piece.tokenTries < Loader.connectionTries
                     // (Written down the first time and the last, not nine times over.)
                     if !again || piece.tokenTries == 0 {
@@ -1443,18 +1467,30 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         store(piece)
     }
 
-    /// Google refused a piece. Busy (its rate limits, a server error): asked again after a growing pause. A file it
-    /// flagged: asked again with that acknowledged. Anything else (its daily limit for the file, say): the player is
-    /// told Google's reason, which is what's shown.
+    /// Google refused a piece. Busy (its rate limits, a server error): asked again after a growing pause, half a
+    /// minute in all; busy still, the player is told so as something that may pass (the app's own player asks again
+    /// a few more times, Apple's is opened again), not as Google refusing the film. A file it flagged: asked again
+    /// with that acknowledged. Anything else (its daily limit for the file, say): the player is told Google's
+    /// reason, which is what's shown.
     private func refused(_ piece: Piece) {
         let code = piece.status, reason = GoogleDrive.reason(piece.body)
         let what = "Drive answered \(code)" + (reason.isEmpty ? "" : " (\(reason))") + (name.isEmpty ? "" : " for \(name)")
             + ", asked for \(max(1, (piece.limit - piece.end) >> 20)) MB"
         Task { @MainActor in Diagnostics.shared.notePlayback(what) }
-        let busy = code == 429 || code >= 500 || ["rateLimitExceeded", "userRateLimitExceeded", "backendError", "internalError"].contains(reason)
-        if busy, piece.busy < 4 {
+        let busy = code == 429 || code == 408 || code >= 500
+            || ["rateLimitExceeded", "userRateLimitExceeded", "backendError", "internalError"].contains(reason)
+        if busy, piece.busy < 6 {
             piece.busy += 1
-            again(piece, after: pow(2, Double(piece.busy - 1)))
+            again(piece, after: min(8, pow(2, Double(piece.busy - 1))))
+            return
+        }
+        if busy {
+            // (Fifteen seconds of it, four tries, ended a film with "Google Drive is busy" and OK closed it, while a
+            // connection gone altogether was waited out for minutes.)
+            var passing = GoogleDrive.failure(code, piece.body)
+            passing.mayPass = true
+            quietUntil = Date().addingTimeInterval(60)
+            gaveUp(piece, passing)
             return
         }
         if reason == "cannotDownloadAbusiveFile", !acknowledge {

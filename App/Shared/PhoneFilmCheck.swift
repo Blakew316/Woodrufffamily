@@ -1,9 +1,10 @@
-#if os(iOS)
+#if os(iOS) || os(tvOS)
 import UIKit
 import AVFoundation
 
-/// A film played by the app itself on an iPhone or iPad, to see how its players get on with a film without anyone
-/// watching, as `FilmCheck` does on the Mac. Run in the simulator, on a Mac:
+/// A film played by the app itself on an iPhone, iPad or Apple TV, to see how its players get on with a film without
+/// anyone watching, as `FilmCheck` does on the Mac. Run in the simulator, on a Mac (the Apple TV app's the same way,
+/// under its own name, com.blakew316.woodruff.tv):
 ///
 ///     xcrun simctl launch --console <device> com.blakew316.woodruff -demo YES \
 ///         -phoneFilmCheck http://127.0.0.1:8777/film.mp4 -phoneFilmCheckStart 2157 \
@@ -51,15 +52,26 @@ enum PhoneFilmCheck {
             // The app's own start comes first.
             try? await Task.sleep(nanoseconds: 5_000_000_000)
             let play = PhonePlay(source: .drive("filmcheck"), key: "drive:filmcheck", title: "Film check", start: start)
+            say("CHECK starting in \(own ? "the app’s own player" : "Apple’s player") from \(Int(start)) s in, for \(Int(seconds)) s")
+            #if os(iOS)
             // (A run before this one may have left it remembered as a film for the app's own player.)
             PhoneOwnPlayer.forget(play.key)
-            say("CHECK starting in \(own ? "the app’s own player" : "Apple’s player") from \(Int(start)) s in, for \(Int(seconds)) s")
             if own {
                 NativePlayer.shared.closeForAnother()
                 PhoneOwnPlayer.shared.present(play)
             } else {
                 PhoneOwnPlayer.start(play)
             }
+            #else
+            // (The Apple TV's own player has every film unless Settings says otherwise: Apple's is asked for by name.)
+            if own {
+                NativePlayer.shared.closeForAnother()
+                OwnPlayer.shared.present(play)
+            } else {
+                OwnPlayer.shared.closeForAnother()
+                NativePlayer.shared.present(play)
+            }
+            #endif
             let began = Date()
             var done = 0
             var lines = 0
@@ -70,12 +82,21 @@ enum PhoneFilmCheck {
                     let step = steps[done]
                     done += 1
                     say("CHECK \(Int(at)) s: doing \(step.what)" + (step.value.map { " \($0)" } ?? ""))
+                    #if os(iOS)
                     if !PhoneOwnPlayer.shared.checkDo(step.what, step.value) { NativePlayer.shared.checkDo(step.what, step.value) }
+                    #else
+                    if !OwnPlayer.shared.checkDo(step.what, step.value) { NativePlayer.shared.checkDo(step.what, step.value) }
+                    #endif
                 }
                 if Int(at) / 5 != lines {
                     lines = Int(at) / 5
                     let state = UIApplication.shared.applicationState == .active ? "" : " (the app isn’t in front)"
-                    say("CHECK \(Int(at)) s\(state): " + (PhoneOwnPlayer.shared.checkLine ?? NativePlayer.shared.checkLine ?? "no film is open"))
+                    #if os(iOS)
+                    let line = PhoneOwnPlayer.shared.checkLine ?? NativePlayer.shared.checkLine
+                    #else
+                    let line = OwnPlayer.shared.checkLine ?? NativePlayer.shared.checkLine
+                    #endif
+                    say("CHECK \(Int(at)) s\(state): " + (line ?? "no film is open"))
                 }
                 if at >= seconds { break }
             }

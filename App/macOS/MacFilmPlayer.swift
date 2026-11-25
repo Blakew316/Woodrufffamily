@@ -222,7 +222,7 @@ final class MacOwnPlayer: NSObject, NSWindowDelegate {
         } catch {
             guard current?.id == play.id, self.view === view else { return }
             // The connection or Google failed while the film was being read: said over the film's window.
-            if stream.recentFailure != nil || stream.refusalNow() != nil || error is URLError {
+            if stream.recentFailure != nil || stream.refusalNow() != nil || error is URLError || error is GoogleDrive.Failure {
                 failed(why(error))
                 return
             }
@@ -276,7 +276,7 @@ final class MacOwnPlayer: NSObject, NSWindowDelegate {
             let error = player.failure
             // The connection or Google: said. Anything else is this player's trouble with the film: opened again
             // here, or Apple's player has it.
-            if stream?.recentFailure != nil || stream?.refusalNow() != nil || error is URLError {
+            if stream?.recentFailure != nil || stream?.refusalNow() != nil || error is URLError || error is GoogleDrive.Failure {
                 failed(why(error))
             } else {
                 openAgainOrGive(play, player, "couldn’t go on", error)

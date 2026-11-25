@@ -82,6 +82,8 @@ struct WoodruffTVApp: App {
                     TVScreenQuestion.shared.start(fleet)
                     // Continue Watching kept current with the family's devices, whichever page is open.
                     DriveLibrary.shared.keepSynced()
+                    // A film played by the app itself, when it was opened with -phoneFilmCheck (see `PhoneFilmCheck`).
+                    PhoneFilmCheck.startIfAsked()
                     DecoWifi.shared.start()
                     Task.detached(priority: .background) { await ImageStore.shared.trim() }
                 }

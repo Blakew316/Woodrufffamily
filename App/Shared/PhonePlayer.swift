@@ -519,7 +519,8 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         old?.onGone = nil
         old?.delegate = nil
         finish()
-        if let old, old.presentingViewController != nil { old.dismiss(animated: false) }
+        // From below, so that anything up over the player goes with it (see the iPhone's, below).
+        if let old, let under = old.presentingViewController { under.dismiss(animated: false) }
         inPictureInPicture = false
     }
     #endif
@@ -537,6 +538,7 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         old?.player = nil
         inPictureInPicture = false
     }
+    #endif
 
     /// The film check's line (`PhoneFilmCheck`): where the film is, how the player stands and what its stream has
     /// asked for. (What the stream is waiting for follows on a line of its own.)
@@ -574,7 +576,8 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         }
     }
 
-    /// The film goes on in the app's own player (`PhoneOwnPlayer`), from [seconds] in, when Apple's player can't be
+    /// The film goes on in the app's own player (`PhoneOwnPlayer`; on Apple TV, `OwnPlayer`), from [seconds] in, when
+    /// Apple's player can't be
     /// trusted with it, and starts there from now on:
     ///
     /// - It is reading the film from two places far apart at once ([asks] requests or more made while it did, over
@@ -598,21 +601,37 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         guard !inPictureInPicture else {
             if !owedToOwnPlayer {
                 owedToOwnPlayer = true
+                #if os(iOS)
                 PhoneOwnPlayer.remember(play.key)
+                #else
+                TVHandOff.remember(play.key)
+                #endif
                 Diagnostics.shared.notePlayback("\(play.title): Apple’s player \(what) (\(why)) in picture in picture; it goes on in the app’s own player once it’s back on the screen")
             }
             return false
         }
+        #if os(iOS)
         guard !PhoneOwnPlayer.hasGivenUp(on: play.key) else { return false }
         PhoneOwnPlayer.remember(play.key)
+        #else
+        // (Apple TV: the films its own player has are the ones seen to go wrong in Apple's, `TVHandOff`, when
+        // Settings doesn't give it every film.)
+        guard !OwnPlayer.hasGivenUp(on: play.key) else { return false }
+        TVHandOff.remember(play.key)
+        #endif
         let place = seconds.isFinite && seconds > 0 ? seconds : play.start
         let on = PhonePlay(source: play.source, key: play.key, title: play.title, start: place, art: play.art, copyOf: play.copyOf)
         Diagnostics.shared.notePlayback("\(play.title): Apple’s player \(what) (\(why) at \(PhonePlayback.clock(place))); it goes on in the app’s own player, and starts there from now on; the stream: \(stream?.askedNow() ?? "none")")
         // Once this look at the film is over (it's made from inside Apple's player's own watching of it).
-        Task { @MainActor in PhoneOwnPlayer.handOver(on) }
+        Task { @MainActor in
+            #if os(iOS)
+            PhoneOwnPlayer.handOver(on)
+            #else
+            OwnPlayer.start(on)
+            #endif
+        }
         return true
     }
-    #endif
     private var player: AVPlayer?
     private var stream: DriveStream?
     private var ticker: Any?
@@ -659,7 +678,6 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
     private var pausedBySystem = false
     /// After a memory warning, when the player's and the stream's room come back (two minutes with no more warnings).
     private var roomBack: Task<Void, Never>?
-    #if os(iOS)
     /// Looks at the film every second once it has started, for a freeze (`FilmFreeze`): a film that should be playing,
     /// with nothing moving and nothing more of it arriving. On an iPad films stopped a few minutes in and stayed
     /// stopped, the player still up, until they were closed.
@@ -695,7 +713,6 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
     /// It became one of the app's own player's films while in picture in picture (where it can't change players):
     /// it goes there as soon as it's back on the screen.
     private var owedToOwnPlayer = false
-    #endif
     #if os(tvOS)
     /// Apple TV: what the player's title and info panel say about the film in words (`describe`), and its picture once
     /// that has come (`artwork`). Together they are `metadata`, whichever comes first.
@@ -952,7 +969,6 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
                 guard let self, self.player === p else { return }
                 self.stalls += 1
                 PhonePlayback.noteStall(play.title, at: p.currentTime().seconds, count: self.stalls, stream: self.stream)
-                #if os(iOS)
                 // Stopped to wait with everything it asked for already handed to it, on a connection that brings the
                 // film at twice the speed it plays or more: it isn't the connection, it's Apple's player that can't
                 // keep this film going. (An iPad: The Gorge, which needs 3 Mb/s, stopped 13 times in a viewing on a
@@ -965,10 +981,8 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
                     _ = self.toOwnPlayer(play, at: p.currentTime().seconds, asks: nil,
                                          why: "stopped to wait \(self.idleStalls) times with nothing owed to it")
                 }
-                #endif
             }
         }
-        #if os(iOS)
         // An item that gives up part-way: the player stops by itself, its item still open. Still a film that should
         // be playing (`lookForFreeze`), not one someone paused.
         if let w = gaveUpWatch { NotificationCenter.default.removeObserver(w) }
@@ -981,7 +995,6 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
                 Diagnostics.shared.notePlayback("\(play.title): the player gave up at \(PhonePlayback.clock(p.currentTime().seconds)), before the film’s end (\(PlayCrumb.trail(error)))")
             }
         }
-        #endif
     }
 
     /// The system pausing the film: written in the Macs' log with why, and when its sound was taken (a call, Siri, an
@@ -998,14 +1011,11 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
                 // Playing again (pressed, or played again here): nothing to bring back.
                 guard p.rate == 0 else {
                     self.pausedBySystem = false
-                    #if os(iOS)
                     self.stoppedItself = false
                     self.pausedBySomeone = false
-                    #endif
                     return
                 }
                 guard let why = PhonePlayback.systemPause(reason) else {
-                    #if os(iOS)
                     if reason == AVPlayer.RateDidChangeReason.setRateCalled { self.pausedBySomeone = true }
                     // Pressed, or stopped for a reason the system has no name for: written down too, so a film found
                     // stopped says how it came to be (its end is no stop worth a line).
@@ -1014,14 +1024,11 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
                         self.stopsNoted += 1
                         Diagnostics.shared.notePlayback("\(play.title): stopped at \(PhonePlayback.clock(at)) (\(reason?.rawValue ?? "no reason given"))")
                     }
-                    #endif
                     return
                 }
                 if reason == AVPlayer.RateDidChangeReason.audioSessionInterrupted { self.pausedBySystem = true }
-                #if os(iOS)
                 // Stopped by the player, not by anyone: looked at as a film that should be playing (`lookForFreeze`).
                 if reason == AVPlayer.RateDidChangeReason.setRateFailed { self.stoppedItself = true }
-                #endif
                 Diagnostics.shared.notePlayback("\(play.title): paused at \(PhonePlayback.clock(p.currentTime().seconds)) by the system: \(why)")
             }
         }
@@ -1076,7 +1083,6 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
                         self.overLimit(play, id: id, words: refusal ?? words)
                         return
                     }
-                    #if os(iOS)
                     // Not Google refusing the file: before anything is said, the app's own player has it from where
                     // it was (it reads and decodes the film itself). Where that can't be (not a film from Drive, in
                     // picture in picture, one the app's own player just gave up on), a film that had started is
@@ -1089,7 +1095,6 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
                            self.toOwnPlayer(play, at: at, asks: nil, why: "couldn’t play, \(code)") { return }
                         if self.begun { return }
                     }
-                    #endif
                     self.failed(refusal ?? heard.map { PhonePlayback.failure($0, play) } ?? words)
                 } else {
                     // What the film's picture and sound are, once for each film played.
@@ -1197,9 +1202,7 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         startAnyway?.cancel()
         startAnyway = nil
         begun = true
-        #if os(iOS)
         watchForFreeze(p, play)
-        #endif
         #if os(tvOS)
         let c = controller
         #endif
@@ -1254,7 +1257,6 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
     }
     #endif
 
-    #if os(iOS)
     // MARK: A frozen film
 
     /// From the film's start to its close, a look every second (`lookForFreeze`).
@@ -1421,8 +1423,6 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
             if let old { await PhonePlayback.carryChoices(from: old, to: next) }
         }
     }
-
-    #endif
 
     /// Shows the player once the screen it goes over is still: the title's page that asked has closed (presenting
     /// while it's closing does nothing, and the film would never show).
@@ -1666,7 +1666,6 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         pausedBySystem = false
         roomBack?.cancel()
         roomBack = nil
-        #if os(iOS)
         freezeWatch?.cancel()
         freezeWatch = nil
         stoppedItself = false
@@ -1676,7 +1675,6 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         owedToOwnPlayer = false
         if let w = gaveUpWatch { NotificationCenter.default.removeObserver(w) }
         gaveUpWatch = nil
-        #endif
         statusWatch?.invalidate()
         statusWatch = nil
         displayWatch?.invalidate()
@@ -1717,7 +1715,6 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
             inPictureInPicture = false
             // Closed from its small window (not brought back full screen): done.
             if controller?.presentingViewController == nil { finish(); return }
-            #if os(iOS)
             // Back on the screen, and the app's own player's film since it went small: over to it, once the player
             // has finished coming back.
             guard owedToOwnPlayer, let p = player else { return }
@@ -1729,7 +1726,6 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
                 let at = p.currentTime().seconds
                 _ = self.toOwnPlayer(play, at: at.isFinite && at > 0 ? at : self.lastPlace, asks: nil, why: "back from picture in picture")
             }
-            #endif
         }
     }
 

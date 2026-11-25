@@ -293,7 +293,7 @@ final class PhoneOwnPlayer {
         } catch {
             guard current?.id == play.id, self.screen === screen else { return }
             // The connection or Google failed while the film was being read: said on the film's screen.
-            if stream.recentFailure != nil || stream.refusalNow() != nil || error is URLError {
+            if stream.recentFailure != nil || stream.refusalNow() != nil || error is URLError || error is GoogleDrive.Failure {
                 let words = why(error)
                 Task { @MainActor [weak self, weak screen] in
                     // Said once the screen is up: an alert put up while it's still coming is refused without a word.
@@ -414,7 +414,7 @@ final class PhoneOwnPlayer {
             let error = player.failure
             // The connection or Google: said. Anything else (Apple's decoder gave up, the file isn't as its index says)
             // is this player's trouble with the film: opened again here, or Apple's player has it.
-            if stream?.recentFailure != nil || stream?.refusalNow() != nil || error is URLError {
+            if stream?.recentFailure != nil || stream?.refusalNow() != nil || error is URLError || error is GoogleDrive.Failure {
                 failed(why(error))
             } else {
                 openAgainOrGive(play, player, "couldn’t go on", error)
@@ -517,11 +517,14 @@ final class PhoneOwnPlayer {
             // The picture's decoder is given the film again from where it is: what it held went with the app.
             MainActor.assumeIsolated {
                 guard let self, let player = self.player else { return }
+                // (Only when its picture had been away: back from picture in picture the decoder never lost the film,
+                // and giving it the film again stopped picture and sound for a moment every time.)
+                let was = self.wasAway
                 self.wasAway = false
                 // (The system doesn't always say when it gives the sound back.)
                 self.soundTaken = false
                 player.pictureAway(false)
-                player.renewPicture()
+                if was { player.renewPicture() }
             }
         })
         watches.append(center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in

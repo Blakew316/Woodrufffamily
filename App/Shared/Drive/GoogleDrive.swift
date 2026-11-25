@@ -53,9 +53,15 @@ enum GoogleDrive {
         memo.set(nil, expires: 0)
     }
 
-    struct Failure: LocalizedError {
+    struct Failure: LocalizedError, FilmReadFailure {
         let message: String
-        init(_ m: String) { message = m }
+        /// Google was busy or in trouble for a moment (not a refusal of the file or the sign-in): asking again may
+        /// get it.
+        var mayPass = false
+        init(_ m: String, mayPass: Bool = false) {
+            message = m
+            self.mayPass = mayPass
+        }
         var errorDescription: String? { message }
     }
 
@@ -138,7 +144,7 @@ enum GoogleDrive {
         switch j["error"] as? String {
         case "invalid_grant": throw Failure(GoogleDrive.endedMessage)
         case "invalid_client", "unauthorized_client": throw Failure("Google didn’t accept the sign-in keys.")
-        default: throw Failure("Google answered \(code). Try again shortly.")
+        default: throw Failure("Google answered \(code). Try again shortly.", mayPass: code == 429 || code == 408 || code >= 500)
         }
     }
 
