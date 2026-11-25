@@ -102,6 +102,50 @@ final class PhonePlayback {
         }
     }
 
+    /// What someone has chosen in Apple's player for a film, for a player that takes the film over part-way: the
+    /// language of its sound, its subtitles' (or that they're off), and how fast it plays.
+    struct Choices {
+        var sound: String?
+        var words: String?
+        var wordsOff = false
+        var speed = 1.0
+    }
+
+    /// What's chosen for [item] now. (Asked of the item's own tracks, which are read already for a film that has
+    /// played; a second and a half at most all the same, for an item that has stopped answering.)
+    static func choices(of item: AVPlayerItem?, speed: Double) async -> Choices {
+        guard let item else { return Choices(speed: speed) }
+        let read = Task { () -> Choices in
+            var c = Choices(speed: speed)
+            if let group = try? await item.asset.loadMediaSelectionGroup(for: .audible),
+               let picked = item.currentMediaSelection.selectedMediaOption(in: group) {
+                c.sound = picked.extendedLanguageTag
+            }
+            if let group = try? await item.asset.loadMediaSelectionGroup(for: .legible) {
+                if let picked = item.currentMediaSelection.selectedMediaOption(in: group) {
+                    c.words = picked.extendedLanguageTag ?? "und"
+                } else {
+                    c.wordsOff = true
+                }
+            }
+            return c
+        }
+        let limit = Task { try? await Task.sleep(nanoseconds: 1_500_000_000); read.cancel() }
+        let found = await read.value
+        limit.cancel()
+        return found
+    }
+
+    /// Whether two language codes, as a film's tracks carry them ("eng", "en", "en-US"), are the same language.
+    nonisolated static func sameLanguage(_ a: String?, _ b: String?) -> Bool {
+        guard let a, let b, !a.isEmpty, !b.isEmpty else { return false }
+        func three(_ code: String) -> String {
+            let base = String(code.prefix { $0 != "-" && $0 != "_" }).lowercased()
+            return Locale.LanguageCode(base).identifier(.alpha3) ?? base
+        }
+        return three(a) == three(b)
+    }
+
     /// Plays, letting the player wait until it can keep up (playImmediately started big films with almost nothing
     /// buffered, so they stuttered for the first seconds).
     static func startPlaying(_ p: AVPlayer) {
@@ -622,14 +666,18 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         let place = seconds.isFinite && seconds > 0 ? seconds : play.start
         let on = PhonePlay(source: play.source, key: play.key, title: play.title, start: place, art: play.art, copyOf: play.copyOf)
         Diagnostics.shared.notePlayback("\(play.title): Apple’s player \(what) (\(why) at \(PhonePlayback.clock(place))); it goes on in the app’s own player, and starts there from now on; the stream: \(stream?.askedNow() ?? "none")")
-        // Once this look at the film is over (it's made from inside Apple's player's own watching of it).
+        // Once this look at the film is over (it's made from inside Apple's player's own watching of it). On an
+        // iPhone or iPad with the sound, the subtitles and the speed chosen here, as far as the film has them there.
+        #if os(iOS)
+        let item = player?.currentItem
+        let speed = player.map { Double($0.rate > 0 ? $0.rate : $0.defaultRate) } ?? 1
         Task { @MainActor in
-            #if os(iOS)
-            PhoneOwnPlayer.handOver(on)
-            #else
-            OwnPlayer.start(on)
-            #endif
+            let chosen = await PhonePlayback.choices(of: item, speed: speed > 0 ? speed : 1)
+            PhoneOwnPlayer.handOver(on, chosen)
         }
+        #else
+        Task { @MainActor in OwnPlayer.start(on) }
+        #endif
         return true
     }
     private var player: AVPlayer?

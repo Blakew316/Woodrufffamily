@@ -134,10 +134,11 @@ final class PhoneOwnPlayer {
     }
 
     /// A film handed over by Apple's player part-way (`NativePlayer.toOwnPlayer`, which has made sure this player
-    /// hasn't just given it up): goes on here.
-    static func handOver(_ play: PhonePlay) {
+    /// hasn't just given it up): goes on here, with what was [chosen] there (its sound's language, its subtitles,
+    /// its speed) as far as the film has them here.
+    static func handOver(_ play: PhonePlay, _ chosen: PhonePlayback.Choices? = nil) {
         NativePlayer.shared.closeForAnother()
-        shared.present(play)
+        shared.present(play, chosen: chosen)
     }
 
     private var screen: PhoneFilmScreen?
@@ -170,6 +171,8 @@ final class PhoneOwnPlayer {
     /// been moving (`tick`).
     private var lastTime = 0.0
     private var stoodStill = 0
+    /// What was chosen in Apple's player for a film handed over from it (`handOver`), taken up as the film opens.
+    private var chosen: PhonePlayback.Choices?
     /// Seconds the film has played here this time (`proved`).
     private var playedFor = 0
     /// The system has the sound (a call, Siri, an alarm), whether or not the film was playing as it was taken: no
@@ -185,12 +188,13 @@ final class PhoneOwnPlayer {
 
     // MARK: Starting
 
-    func present(_ play: PhonePlay) {
+    func present(_ play: PhonePlay, chosen: PhonePlayback.Choices? = nil) {
         guard case .drive(let id) = play.source else {
             NativePlayer.shared.present(play)
             return
         }
         closeForAnother()
+        self.chosen = chosen
         let audio = AVAudioSession.sharedInstance()
         try? audio.setCategory(.playback, mode: .moviePlayback)
         // Activating can take a moment; not on the main thread, where the screen is being shown.
@@ -268,6 +272,21 @@ final class PhoneOwnPlayer {
             self.index = index
             self.player = player
             screen.attach(player)
+            // What was chosen in Apple's player, for a film handed over from it.
+            if let chosen {
+                let film = player.film
+                if let same = film.sounds.first(where: { $0.playable && PhonePlayback.sameLanguage($0.language, chosen.sound) }), same.id != film.sound {
+                    player.choose(sound: same.id)
+                }
+                if chosen.wordsOff {
+                    player.choose(words: nil)
+                } else if chosen.words != nil,
+                          let same = film.words.first(where: { PhonePlayback.sameLanguage($0.language, chosen.words) }) ?? film.words.first {
+                    player.choose(words: same.id)
+                }
+                if chosen.speed != 1, chosen.speed >= 0.5, chosen.speed <= 2 { screen.take(speed: chosen.speed) }
+                self.chosen = nil
+            }
             player.seek(to: play.start > 5 ? play.start : 0)
             // (Opened with the app already put away, the iPad locked as Play was pressed: it's there, stopped, on the
             // way back, instead of playing unseen to its end and being marked watched.)
@@ -444,7 +463,8 @@ final class PhoneOwnPlayer {
             if !FilmIndex.stillRight(index, stream), case .drive(let id) = play.source {
                 Diagnostics.shared.notePlayback("\(play.title): the film has changed since its index was kept; read again")
                 FilmIndex.forget(id)
-                present(PhonePlay(source: play.source, key: play.key, title: play.title, start: player.time, art: play.art, copyOf: play.copyOf))
+                present(PhonePlay(source: play.source, key: play.key, title: play.title, start: player.time, art: play.art, copyOf: play.copyOf),
+                        chosen: choicesNow())
             }
         }
     }
@@ -462,7 +482,17 @@ final class PhoneOwnPlayer {
         let from = max(0, at - 3)
         Diagnostics.shared.notePlayback("\(play.title), the app’s own player: \(what) at \(PhonePlayback.clock(at)) (\(PlayCrumb.trail(error))); let go of and opened again from \(PhonePlayback.clock(from)) [\(PlayCrumb.resources)]")
         report()
-        present(PhonePlay(source: play.source, key: play.key, title: play.title, start: from, art: play.art, copyOf: play.copyOf))
+        present(PhonePlay(source: play.source, key: play.key, title: play.title, start: from, art: play.art, copyOf: play.copyOf),
+                chosen: choicesNow())
+    }
+
+    /// The sound track, the subtitles and the speed chosen here now, for the film opened again.
+    private func choicesNow() -> PhonePlayback.Choices? {
+        guard let player else { return nil }
+        let film = player.film
+        let words = film.words.first { $0.id == film.showing }
+        return PhonePlayback.Choices(sound: film.sounds.first { $0.id == film.sound }?.language,
+                                     words: words.map { $0.language ?? "und" }, wordsOff: words == nil, speed: screen?.speed ?? 1)
     }
 
     /// Where it got to, once it has played (one that never started would only stamp its old place as the newest).
@@ -949,6 +979,13 @@ final class PhoneFilmScreen: UIViewController {
         if let pip, pip.isPictureInPictureActive { pip.stopPictureInPicture() }
         pip = nil
         inPicture = false
+    }
+
+    /// Plays at [times] the speed from here on (what was chosen in the player the film came from).
+    func take(speed times: Double) {
+        speed = times
+        player?.speed(times)
+        tracksMenu()
     }
 
     func setPoster(_ image: UIImage) {
