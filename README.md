@@ -261,6 +261,9 @@ summary of what was installed where, and names the temporary folder its logs are
     with its next part in hand, it's told to play; with nothing moving or arriving for 20 seconds it's opened again at
     the same place, three times at most, then it's said why (`NativePlayer.lookForFreeze` in `App/Shared/PhonePlayer.swift`).
     Each step is a "Playback" line in `diagnostics.log`, as are memory warnings during a film.
+    A film Apple's player reads from two places far apart (its sound stored far from its picture) is what froze: on an
+    iPhone or iPad it's handed to the app's own player as soon as that's seen, and starts there from then on
+    (`App/iOS/PhoneFilmPlayer.swift`: `PhoneOwnPlayer` and its touch screen, `PhoneFilmScreen`).
   - `FilmRuns.swift`, `FilmTrack.swift`, `FilmPlayer.swift`, `FilmIndexFile.swift`: the app's own film player (Apple TV).
     Apple's player can't play a film whose sound and picture are stored far apart: it hops between the two hundreds of
     times a second and stops every twenty seconds or so. This one has Apple's reader say where each sample is, reads each

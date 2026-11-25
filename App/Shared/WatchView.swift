@@ -1888,7 +1888,8 @@ enum PlayRouter {
             #elseif os(iOS)
             // The film starts loading at once; Apple's player shows over the topmost screen as soon as the title page
             // that asked has closed.
-            NativePlayer.shared.present(p)
+            // (In the app's own player when it's a film Apple's player has been seen reading from two places.)
+            PhoneOwnPlayer.start(p)
             #else
             // In a player window of its own, straight away (it opens over the title's page).
             MacPlayer.shared.present(p)

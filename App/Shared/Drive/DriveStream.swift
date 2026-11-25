@@ -74,6 +74,11 @@ final class DriveStream: NSObject {
     /// 3.1 GB to the player, 130 MB kept at most"), for the Macs' log.
     func askedNow() -> String { loader.notes.tally }
 
+    /// Whether Apple's player has been reading this film from two places far apart: at least [asks] of its requests
+    /// made while it read from both, the two at least 64 MB apart. (Its sound and its picture, stored apart: it is
+    /// handed the same parts over and over, and on an iPhone or iPad stops for good a few minutes in.)
+    func twoPlacesNow(asks: Int) -> Bool { loader.notes.twoPlaces(asks: asks) }
+
     /// How much of the film has been sent by Google and handed to the player so far (bytes; only ever more): while a
     /// film stands still, this going up says it's waiting for a slow connection, not frozen (`FilmFreeze`).
     func broughtNow() -> Int64 { loader.notes.brought }
@@ -405,6 +410,9 @@ private final class StreamNotes: @unchecked Sendable {
     func gave(_ bytes: Int64) { lock.lock(); handed += bytes; lock.unlock() }
     func keeping(_ bytes: Int64) { lock.lock(); most = max(most, bytes); lock.unlock() }
     func refuse(_ why: String, limit isLimit: Bool) { lock.lock(); refused = why; limit = isLimit; lock.unlock() }
+
+    /// The player has asked [asks] times or more while reading two places, the two at least 64 MB apart.
+    func twoPlaces(asks: Int) -> Bool { lock.lock(); defer { lock.unlock() }; return apart >= asks && widest >= (64 << 20) }
 
     /// Everything Google has sent and everything handed to the player, together: only ever more.
     var brought: Int64 { lock.lock(); defer { lock.unlock() }; return sent + handed }

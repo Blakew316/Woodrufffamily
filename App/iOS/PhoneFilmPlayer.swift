@@ -1,0 +1,830 @@
+#if os(iOS)
+import UIKit
+import AVFoundation
+import MediaPlayer
+import WoodruffKit
+
+/// A Drive film played on this iPhone or iPad by the app's own player (`FilmPlayer`) on its own screen
+/// (`PhoneFilmScreen`), in place of Apple's player (`NativePlayer`).
+///
+/// Apple's player can't play a film whose sound and picture are stored far apart: it reads from both places by
+/// turns, is handed the same parts of the film over and over, and after a few minutes stops for good with nothing
+/// said (The Hunger Games on an iPad: 822 MB handed to it for 286 MB of film, 410 requests made while it read two
+/// places 542 MB apart, no stall, no pause and no error). The app's own player reads each track straight on from
+/// its own place, as it does on the Apple TV and as the Android TVs' player does.
+///
+/// It has the films Apple's player has been seen reading that way on this device (`remember`): Apple's player hands
+/// such a film over as soon as it's seen (`NativePlayer.toOwnPlayer`), from where it is, and the film starts here from
+/// then on. A film it can't open, or can't go on with, goes back to Apple's player.
+@MainActor
+final class PhoneOwnPlayer {
+    static let shared = PhoneOwnPlayer()
+
+    /// The films to play here (their library keys), kept on this device.
+    private static let filmsKey = "watch.twoPlaceFilms"
+    /// Films the app's own player couldn't open or go on with since the app started: Apple's player has them.
+    private static var gaveUp: Set<String> = []
+
+    static func hasGivenUp(on key: String) -> Bool { gaveUp.contains(key) }
+
+    /// Whether [key] is a film that's been seen read from two places by Apple's player.
+    static func knows(_ key: String) -> Bool {
+        (UserDefaults.standard.stringArray(forKey: filmsKey) ?? []).contains(key)
+    }
+
+    static func remember(_ key: String) {
+        var all = UserDefaults.standard.stringArray(forKey: filmsKey) ?? []
+        guard !all.contains(key) else { return }
+        all.append(key)
+        // The last few hundred: a list that only grows is read every time Play is pressed.
+        if all.count > 400 { all.removeFirst(all.count - 400) }
+        UserDefaults.standard.set(all, forKey: filmsKey)
+    }
+
+    /// Whether [play] is one for the app's own player.
+    static func plays(_ play: PhonePlay) -> Bool {
+        guard case .drive = play.source, !gaveUp.contains(play.key) else { return false }
+        return knows(play.key)
+    }
+
+    /// Plays [play] on this device: in the app's own player when it's one of its films, else in Apple's. Whichever
+    /// was showing a film closes first.
+    static func start(_ play: PhonePlay) {
+        if plays(play) {
+            NativePlayer.shared.closeForAnother()
+            shared.present(play)
+        } else {
+            shared.closeForAnother()
+            NativePlayer.shared.present(play)
+        }
+    }
+
+    private var screen: PhoneFilmScreen?
+    private var player: FilmPlayer?
+    private var stream: DriveStream?
+    private var index: FilmIndex.Opened?
+    private var current: PhonePlay?
+    private var ticker: Timer?
+    private var opening: Task<Void, Never>?
+    private var watchdog: Task<Void, Never>?
+    /// The film has been told to play; it has played (its first frame moved).
+    private var begun = false
+    private var started = false
+    private var ticks = 0
+    /// Why it can't go on has been said.
+    private var said = false
+    private var presentAttempts = 0
+    private var memoryWarnings = 0
+    private var watches: [NSObjectProtocol] = []
+    private var commands: [(command: MPRemoteCommand, target: Any)] = []
+    private var artwork: MPMediaItemArtwork?
+    /// Its sound was taken while it played (a call, Siri, an alarm): it plays again when the sound comes back.
+    private var pausedBySystem = false
+    private var lastState: FilmPlayer.State?
+
+    // MARK: Starting
+
+    func present(_ play: PhonePlay) {
+        guard case .drive(let id) = play.source else {
+            NativePlayer.shared.present(play)
+            return
+        }
+        closeForAnother()
+        let audio = AVAudioSession.sharedInstance()
+        try? audio.setCategory(.playback, mode: .moviePlayback)
+        // Activating can take a moment; not on the main thread, where the screen is being shown.
+        DispatchQueue.global(qos: .userInitiated).async { try? audio.setActive(true) }
+
+        let stream = DriveStream(fileID: id, name: play.title)
+        let screen = PhoneFilmScreen()
+        screen.modalPresentationStyle = .fullScreen
+        screen.titleText = play.title
+        screen.onGone = { [weak self, weak screen] in
+            guard let self, let screen, self.screen === screen else { return }
+            self.finish()
+        }
+        self.screen = screen
+        self.stream = stream
+        current = play
+        begun = false
+        started = false
+        ticks = 0
+        said = false
+        presentAttempts = 0
+        memoryWarnings = 0
+        artwork = nil
+        pausedBySystem = false
+        lastState = nil
+        PlayCrumb.note(play.title, "opening", detail: PlayCrumb.memoryLeft)
+        if let art = play.art { poster(art, on: screen, play: play) }
+        // An episode's season, listed as it starts, as Apple's player's start does (`DriveLibrary.listSeason`).
+        Task { await DriveLibrary.shared.listSeason(of: play.key) }
+        watch()
+        show(screen, tries: 0)
+        opening = Task { @MainActor [weak self] in
+            await self?.open(play, id: id, stream: stream, screen: screen)
+        }
+        watchdog = Task { @MainActor [weak self] in
+            // Until it's playing, or said why not. Seconds it spends stopped, or with the app put away, don't count.
+            var waited = 0
+            while true {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard let self, !Task.isCancelled, self.current?.id == play.id, !self.started, !self.said else { return }
+                if self.player?.state != .paused, UIApplication.shared.applicationState == .active { waited += 1 }
+                if waited >= PhonePlayback.startLimit {
+                    self.failed(PhonePlayback.tooSlow)
+                    return
+                }
+            }
+        }
+    }
+
+    /// The film's index (kept on this device, or read from Google and kept), then the film from where it was left off.
+    private func open(_ play: PhonePlay, id: String, stream: DriveStream, screen: PhoneFilmScreen) async {
+        do {
+            let index = try await FilmIndex.open(stream, id: id)
+            guard current?.id == play.id, self.screen === screen else { return }
+            let player = FilmPlayer(asset: index.asset, bytes: stream)
+            try await player.open()
+            guard current?.id == play.id, self.screen === screen, !said else {
+                player.close()
+                return
+            }
+            self.index = index
+            self.player = player
+            screen.attach(player)
+            player.seek(to: play.start > 5 ? play.start : 0)
+            player.play()
+            begun = true
+            commandsOn()
+            ticker?.invalidate()
+            ticker = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.tick() }
+            }
+            let film = player.film
+            var words: [String] = []
+            if let p = film.picture { words.append("picture \(p.codec) \(p.width)×\(p.height)") }
+            for s in film.sounds {
+                words.append("sound \(s.codec) \(s.channels) channels" + (s.playable ? "" : ", can’t be played here") + (s.id == film.sound ? ", playing" : ""))
+            }
+            Diagnostics.shared.notePlayback("\(play.title), the app’s own player on \(PhonePlayback.deviceName): " + words.joined(separator: "; "))
+        } catch {
+            guard current?.id == play.id, self.screen === screen else { return }
+            // The connection or Google failed while the film was being read: said on the film's screen.
+            if stream.recentFailure != nil || stream.refusalNow() != nil || error is URLError {
+                let words = why(error)
+                Task { @MainActor [weak self, weak screen] in
+                    // Said once the screen is up: an alert put up while it's still coming is refused without a word.
+                    for _ in 0..<50 {
+                        guard let screen, screen.presentingViewController == nil || screen.isBeingPresented else { break }
+                        try? await Task.sleep(nanoseconds: 100_000_000)
+                    }
+                    guard let self, let screen, self.current?.id == play.id, self.screen === screen else { return }
+                    self.failed(words)
+                }
+                return
+            }
+            giveToApple(play, at: play.start, "couldn’t open it", error)
+        }
+    }
+
+    /// The app's own player can't open this film or can't go on with it: Apple's player has it for the rest of the
+    /// session, from [seconds] in, and says why if it can't play it either.
+    private func giveToApple(_ play: PhonePlay, at seconds: Double, _ what: String, _ error: Error?) {
+        Self.gaveUp.insert(play.key)
+        Diagnostics.shared.notePlayback("\(play.title): the app’s own player \(what) (\(PlayCrumb.trail(error))); Apple’s player has it")
+        let on = PhonePlay(source: play.source, key: play.key, title: play.title, start: seconds.isFinite ? max(0, seconds) : play.start,
+                           art: play.art, copyOf: play.copyOf)
+        closeForAnother()
+        NativePlayer.shared.present(on)
+    }
+
+    /// Closes the film showing here, without a word (another player, or another film, takes over).
+    func closeForAnother() {
+        let old = screen
+        old?.onGone = nil
+        finish()
+        if let old, old.presentingViewController != nil { old.dismiss(animated: false) }
+    }
+
+    /// Shows the screen once what it goes over is still (the title's page that asked has closed).
+    private func show(_ c: PhoneFilmScreen, tries: Int) {
+        guard screen === c, c.presentingViewController == nil else { return }
+        let top = NativePlayer.top()
+        let busy = top.map { $0.transitionCoordinator != nil || $0.presentedViewController != nil || $0.isBeingPresented || $0.isBeingDismissed } ?? true
+        if tries == 0 || (busy && tries < 40) {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: tries == 0 ? 120_000_000 : 50_000_000)
+                self?.show(c, tries: tries + 1)
+            }
+            return
+        }
+        guard let top else { return }
+        presentAttempts += 1
+        let attempt = presentAttempts
+        // UIKit refuses a presentation silently (the screen under it still changing): looked at a second later, and
+        // put up again over whatever is on top then (a few times at most).
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard let self, self.screen === c, c.presentingViewController == nil, self.presentAttempts == attempt, attempt < 4 else { return }
+            self.show(c, tries: 40)
+        }
+        top.present(c, animated: true)
+    }
+
+    /// The title's picture behind the spinner until the first frame shows, and in Now Playing.
+    private func poster(_ url: URL, on screen: PhoneFilmScreen, play: PhonePlay) {
+        if let image = ImageStore.shared.cached(url) {
+            screen.setPoster(image)
+            artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+            return
+        }
+        Task { @MainActor [weak self, weak screen] in
+            guard let image = await ImageStore.shared.image(url), let self, self.current?.id == play.id else { return }
+            screen?.setPoster(image)
+            self.artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+        }
+    }
+
+    // MARK: While it plays
+
+    private func tick() {
+        guard let player, let play = current, let screen else { return }
+        ticks += 1
+        let state = player.state
+        if state == .playing, !started { started = true }
+        // The screen stays on while the film plays (this player's picture doesn't hold it on by itself).
+        UIApplication.shared.isIdleTimerDisabled = state == .playing || state == .waiting
+        if state != lastState {
+            lastState = state
+            nowPlaying()
+        }
+        if ticks % 10 == 0 {
+            report()
+            crumb()
+            nowPlaying()
+        }
+        if state == .ended {
+            // Played to its end: closed, where it got to kept (a film that got to its end is marked watched by that).
+            report()
+            if screen.presentingViewController != nil, !screen.isBeingDismissed { screen.dismiss(animated: true) }
+            return
+        }
+        if state == .failed, !said {
+            let error = player.failure
+            // The connection or Google: said. Anything else (Apple's decoder gave up, the file isn't as its index says)
+            // is this player's trouble with the film: Apple's player has it from where it stopped.
+            if stream?.recentFailure != nil || stream?.refusalNow() != nil || error is URLError {
+                failed(why(error))
+            } else {
+                giveToApple(play, at: player.time, "couldn’t go on at \(PhonePlayback.clock(player.time))", error)
+            }
+        }
+    }
+
+    /// Where it got to, once it has played (one that never started would only stamp its old place as the newest).
+    private func report() {
+        guard started, let player, let play = current else { return }
+        let pos = player.time, length = player.length
+        guard pos > 0 else { return }
+        DriveLibrary.shared.played(play.key, title: play.title, pos: pos * 1000, dur: length * 1000)
+    }
+
+    /// Where the film has got to and how the memory stands, kept in case the app is ended in the middle (`PlayCrumb`).
+    private func crumb() {
+        guard let player, let play = current else { return }
+        var bits = [String(format: "%.0f s in (the app’s own player)", player.time), PlayCrumb.memoryLeft]
+        if memoryWarnings > 0 { bits.append(memoryWarnings == 1 ? "1 memory warning" : "\(memoryWarnings) memory warnings") }
+        if let s = stream { bits.append("asked Google for \(s.askedNow())") }
+        PlayCrumb.note(play.title, started ? "playing" : "opening", detail: bits.filter { !$0.isEmpty }.joined(separator: ", "))
+    }
+
+    /// Memory warnings (less of the film is kept); the app put away (the film stops: its picture can't be shown
+    /// there, and it's there, stopped, on the way back); its sound taken by the system and given back; headphones
+    /// taken out (it stops, as Apple's player does).
+    private func watch() {
+        guard watches.isEmpty else { return }
+        let center = NotificationCenter.default
+        watches.append(center.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.current != nil else { return }
+                self.memoryWarnings += 1
+                self.stream?.shrink()
+                self.crumb()
+            }
+        })
+        watches.append(center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.current != nil else { return }
+                self.report()
+                DriveLibrary.shared.flush()
+                self.player?.pause()
+            }
+        })
+        watches.append(center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+            // The picture's decoder is given the film again from where it is: what it held went with the app.
+            MainActor.assumeIsolated { self?.player?.renewPicture() }
+        })
+        watches.append(center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+            let kind = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt).flatMap { AVAudioSession.InterruptionType(rawValue: $0) }
+            let options = (note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt).map { AVAudioSession.InterruptionOptions(rawValue: $0) } ?? []
+            MainActor.assumeIsolated { self?.interrupted(kind, mayResume: options.contains(.shouldResume)) }
+        })
+        watches.append(center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] note in
+            let reason = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt).flatMap { AVAudioSession.RouteChangeReason(rawValue: $0) }
+            MainActor.assumeIsolated {
+                guard let self, reason == .oldDeviceUnavailable else { return }
+                self.player?.pause()
+            }
+        })
+    }
+
+    private func interrupted(_ kind: AVAudioSession.InterruptionType?, mayResume: Bool) {
+        guard let player, begun, let kind else { return }
+        switch kind {
+        case .began:
+            if player.state == .playing || player.state == .waiting {
+                pausedBySystem = true
+                player.pause()
+            }
+        case .ended:
+            guard pausedBySystem else { return }
+            pausedBySystem = false
+            if mayResume { player.play() }
+        @unknown default:
+            break
+        }
+    }
+
+    // MARK: Saying why not
+
+    private func why(_ error: Error?) -> String {
+        guard let play = current else { return PhonePlayback.tooSlow }
+        return stream?.refusalNow() ?? PhonePlayback.failure(stream?.recentFailure ?? error, play)
+    }
+
+    private func failed(_ words: String) {
+        guard let screen, let play = current, !said else { return }
+        said = true
+        player?.pause()
+        Diagnostics.shared.notePlayback("\(play.title), the app’s own player: couldn’t go on: \(words) [the player: \(PlayCrumb.trail(player?.failure)); the stream: \(PlayCrumb.trail(stream?.recentFailure)); \(PlayCrumb.resources)]")
+        screen.fail("Can’t Play This Here", words)
+    }
+
+    // MARK: The Lock Screen's controls
+
+    private func nowPlaying() {
+        guard let player, let play = current else { return }
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: play.title,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: player.time,
+            MPMediaItemPropertyPlaybackDuration: player.length,
+            MPNowPlayingInfoPropertyPlaybackRate: player.state == .playing ? 1.0 : 0.0,
+        ]
+        if let artwork { info[MPMediaItemPropertyArtwork] = artwork }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
+    private func commandsOn() {
+        commandsOff()
+        let center = MPRemoteCommandCenter.shared()
+        func on(_ command: MPRemoteCommand, _ act: @escaping (FilmPlayer, MPRemoteCommandEvent) -> Void) {
+            command.isEnabled = true
+            let target = command.addTarget { [weak self] event in
+                guard let player = self?.player else { return .commandFailed }
+                act(player, event)
+                return .success
+            }
+            commands.append((command, target))
+        }
+        on(center.playCommand) { player, _ in player.play() }
+        on(center.pauseCommand) { player, _ in player.pause() }
+        on(center.togglePlayPauseCommand) { player, _ in
+            if player.state == .paused || player.state == .ended { player.play() } else { player.pause() }
+        }
+        on(center.changePlaybackPositionCommand) { player, event in
+            if let to = (event as? MPChangePlaybackPositionCommandEvent)?.positionTime { player.seek(to: to) }
+        }
+    }
+
+    private func commandsOff() {
+        for c in commands { c.command.removeTarget(c.target) }
+        commands = []
+    }
+
+    // MARK: Ending
+
+    /// How it went, for the Macs' log.
+    private func notePlayback() {
+        guard let player, let play = current, let stream else { return }
+        let n = player.notes
+        let waits = n.waits == 1 ? "1 stop to wait" : "\(n.waits) stops to wait"
+        Diagnostics.shared.notePlayback("\(play.title) via the app’s own player on \(PhonePlayback.deviceName): \(waits) (\(String(format: "%.1f", n.waited)) s), asked Google for \(stream.askedNow())")
+    }
+
+    private func finish() {
+        guard current != nil else { return }
+        report()
+        if begun { notePlayback() }
+        // Queued, not waited for: the page the film closes back to froze while the whole library was written.
+        DriveLibrary.shared.flush(wait: false)
+        // Watch shows where it was left off at once.
+        DriveLibrary.shared.playStopped()
+        Task { await DriveLibrary.shared.sync() }
+        ticker?.invalidate()
+        ticker = nil
+        opening?.cancel()
+        opening = nil
+        watchdog?.cancel()
+        watchdog = nil
+        commandsOff()
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        UIApplication.shared.isIdleTimerDisabled = false
+        screen?.detach()
+        player?.close()
+        player = nil
+        stream = nil
+        index = nil
+        current = nil
+        screen = nil
+        artwork = nil
+        pausedBySystem = false
+        PlayCrumb.clear()
+    }
+}
+
+/// The view the film's picture is drawn in: Apple's display layer for frames handed to it one at a time.
+private final class PhoneFilmPictureView: UIView {
+    override class var layerClass: AnyClass { AVSampleBufferDisplayLayer.self }
+    var display: AVSampleBufferDisplayLayer { layer as! AVSampleBufferDisplayLayer }
+}
+
+/// The app's own player's screen on an iPhone or iPad: the film's picture, its subtitles, and controls that come
+/// with a tap and go again by themselves: Close, the film's name, ten seconds back, Play or Pause, ten seconds on, a
+/// bar to move through the film, and the sound tracks and subtitles to choose from.
+final class PhoneFilmScreen: UIViewController {
+    var onGone: (() -> Void)?
+    var titleText = "" { didSet { if isViewLoaded { titleLabel.text = titleText } } }
+
+    private var player: FilmPlayer?
+    private let picture = PhoneFilmPictureView()
+    private let posterView = UIImageView()
+    private let spinner = UIActivityIndicatorView(style: .large)
+    private let wordsLabel = UILabel()
+    private let controls = UIView()
+    private let titleLabel = UILabel()
+    private let closeButton = UIButton(type: .system)
+    private let tracksButton = UIButton(type: .system)
+    private let backButton = UIButton(type: .system)
+    private let playButton = UIButton(type: .system)
+    private let forwardButton = UIButton(type: .system)
+    private let slider = UISlider()
+    private let elapsedLabel = UILabel()
+    private let leftLabel = UILabel()
+    private var refresher: Timer?
+    private var hider: Timer?
+    private var scrubbing = false
+    /// The film's first frame has shown: the title's picture is gone for good.
+    private var shown = false
+    private var poster: UIImage?
+
+    override var prefersStatusBarHidden: Bool { true }
+    override var prefersHomeIndicatorAutoHidden: Bool { controls.alpha == 0 }
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .allButUpsideDown }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+
+        picture.frame = view.bounds
+        picture.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        picture.display.videoGravity = .resizeAspect
+        picture.display.backgroundColor = UIColor.black.cgColor
+        view.addSubview(picture)
+
+        posterView.frame = view.bounds
+        posterView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        posterView.contentMode = .scaleAspectFill
+        posterView.clipsToBounds = true
+        posterView.alpha = 0.6
+        posterView.image = poster
+        view.addSubview(posterView)
+
+        spinner.color = .white
+        spinner.hidesWhenStopped = true
+        spinner.translatesAutoresizingMaskIntoConstraints = false
+        spinner.startAnimating()
+        view.addSubview(spinner)
+
+        wordsLabel.numberOfLines = 0
+        wordsLabel.textAlignment = .center
+        wordsLabel.textColor = .white
+        wordsLabel.font = .systemFont(ofSize: UIDevice.current.userInterfaceIdiom == .pad ? 28 : 19, weight: .semibold)
+        wordsLabel.layer.shadowColor = UIColor.black.cgColor
+        wordsLabel.layer.shadowOpacity = 1
+        wordsLabel.layer.shadowRadius = 3
+        wordsLabel.layer.shadowOffset = .zero
+        wordsLabel.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(wordsLabel)
+
+        controls.frame = view.bounds
+        controls.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        controls.backgroundColor = UIColor.black.withAlphaComponent(0.4)
+        view.addSubview(controls)
+
+        titleLabel.text = titleText
+        titleLabel.textColor = .white
+        titleLabel.font = .preferredFont(forTextStyle: .headline)
+        titleLabel.textAlignment = .center
+        titleLabel.lineBreakMode = .byTruncatingTail
+
+        closeButton.setImage(UIImage(systemName: "xmark"), for: .normal)
+        closeButton.accessibilityLabel = "Close"
+        closeButton.addTarget(self, action: #selector(close), for: .touchUpInside)
+
+        tracksButton.setImage(UIImage(systemName: "captions.bubble"), for: .normal)
+        tracksButton.accessibilityLabel = "Audio and Subtitles"
+        tracksButton.showsMenuAsPrimaryAction = true
+        tracksButton.isHidden = true
+
+        let big = UIImage.SymbolConfiguration(pointSize: 34, weight: .semibold)
+        let huge = UIImage.SymbolConfiguration(pointSize: 46, weight: .semibold)
+        backButton.setImage(UIImage(systemName: "gobackward.10", withConfiguration: big), for: .normal)
+        backButton.accessibilityLabel = "Back 10 Seconds"
+        backButton.addTarget(self, action: #selector(back), for: .touchUpInside)
+        playButton.setImage(UIImage(systemName: "pause.fill", withConfiguration: huge), for: .normal)
+        playButton.accessibilityLabel = "Pause"
+        playButton.addTarget(self, action: #selector(playPause), for: .touchUpInside)
+        forwardButton.setImage(UIImage(systemName: "goforward.10", withConfiguration: big), for: .normal)
+        forwardButton.accessibilityLabel = "Forward 10 Seconds"
+        forwardButton.addTarget(self, action: #selector(forward), for: .touchUpInside)
+
+        slider.minimumTrackTintColor = .white
+        slider.maximumTrackTintColor = UIColor.white.withAlphaComponent(0.3)
+        slider.addTarget(self, action: #selector(scrubBegan), for: .touchDown)
+        slider.addTarget(self, action: #selector(scrubMoved), for: .valueChanged)
+        slider.addTarget(self, action: #selector(scrubEnded), for: [.touchUpInside, .touchUpOutside, .touchCancel])
+
+        for label in [elapsedLabel, leftLabel] {
+            label.textColor = .white
+            label.font = .monospacedDigitSystemFont(ofSize: 13, weight: .medium)
+        }
+        leftLabel.textAlignment = .right
+
+        for v in [titleLabel, closeButton, tracksButton, backButton, playButton, forwardButton, slider, elapsedLabel, leftLabel] as [UIView] {
+            v.tintColor = .white
+            v.translatesAutoresizingMaskIntoConstraints = false
+            controls.addSubview(v)
+        }
+
+        let safe = view.safeAreaLayoutGuide
+        NSLayoutConstraint.activate([
+            spinner.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            spinner.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+
+            wordsLabel.leadingAnchor.constraint(greaterThanOrEqualTo: safe.leadingAnchor, constant: 24),
+            wordsLabel.trailingAnchor.constraint(lessThanOrEqualTo: safe.trailingAnchor, constant: -24),
+            wordsLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            wordsLabel.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -28),
+
+            closeButton.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 12),
+            closeButton.topAnchor.constraint(equalTo: safe.topAnchor, constant: 8),
+            closeButton.widthAnchor.constraint(equalToConstant: 44),
+            closeButton.heightAnchor.constraint(equalToConstant: 44),
+
+            tracksButton.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -12),
+            tracksButton.centerYAnchor.constraint(equalTo: closeButton.centerYAnchor),
+            tracksButton.widthAnchor.constraint(equalToConstant: 44),
+            tracksButton.heightAnchor.constraint(equalToConstant: 44),
+
+            titleLabel.centerYAnchor.constraint(equalTo: closeButton.centerYAnchor),
+            titleLabel.leadingAnchor.constraint(equalTo: closeButton.trailingAnchor, constant: 8),
+            titleLabel.trailingAnchor.constraint(equalTo: tracksButton.leadingAnchor, constant: -8),
+
+            playButton.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            playButton.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            playButton.widthAnchor.constraint(equalToConstant: 80),
+            playButton.heightAnchor.constraint(equalToConstant: 80),
+            backButton.centerYAnchor.constraint(equalTo: playButton.centerYAnchor),
+            backButton.trailingAnchor.constraint(equalTo: playButton.leadingAnchor, constant: -44),
+            backButton.widthAnchor.constraint(equalToConstant: 64),
+            backButton.heightAnchor.constraint(equalToConstant: 64),
+            forwardButton.centerYAnchor.constraint(equalTo: playButton.centerYAnchor),
+            forwardButton.leadingAnchor.constraint(equalTo: playButton.trailingAnchor, constant: 44),
+            forwardButton.widthAnchor.constraint(equalToConstant: 64),
+            forwardButton.heightAnchor.constraint(equalToConstant: 64),
+
+            slider.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 20),
+            slider.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -20),
+            slider.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -34),
+            elapsedLabel.leadingAnchor.constraint(equalTo: slider.leadingAnchor),
+            elapsedLabel.topAnchor.constraint(equalTo: slider.bottomAnchor, constant: 2),
+            leftLabel.trailingAnchor.constraint(equalTo: slider.trailingAnchor),
+            leftLabel.topAnchor.constraint(equalTo: slider.bottomAnchor, constant: 2),
+        ])
+
+        let tap = UITapGestureRecognizer(target: self, action: #selector(tapped))
+        tap.delegate = self
+        view.addGestureRecognizer(tap)
+        showControls(true, animated: false)
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        if isBeingDismissed || presentingViewController == nil { onGone?() }
+    }
+
+    // MARK: The film
+
+    /// The film's picture goes to this screen, and its state and subtitles are followed.
+    func attach(_ player: FilmPlayer) {
+        self.player = player
+        loadViewIfNeeded()
+        player.show(on: picture.display.sampleBufferRenderer)
+        player.onChange = { [weak self] in self?.changed() }
+        player.onWords = { [weak self] line in self?.wordsLabel.text = line }
+        refresher?.invalidate()
+        refresher = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refresh() }
+        }
+        changed()
+    }
+
+    /// The film is over for this screen.
+    func detach() {
+        refresher?.invalidate()
+        refresher = nil
+        hider?.invalidate()
+        hider = nil
+        player?.onChange = nil
+        player?.onWords = nil
+        player = nil
+    }
+
+    func setPoster(_ image: UIImage) {
+        poster = image
+        if isViewLoaded, !shown { posterView.image = image }
+    }
+
+    /// Says why the film can't play, over the screen; OK closes it.
+    func fail(_ title: String, _ words: String) {
+        guard presentedViewController == nil else { return }
+        let alert = UIAlertController(title: title, message: words, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { [weak self] _ in self?.dismiss(animated: true) })
+        present(alert, animated: true)
+    }
+
+    /// The film's state or its tracks changed.
+    private func changed() {
+        tracksMenu()
+        refresh()
+    }
+
+    private func refresh() {
+        guard let player, isViewLoaded else { return }
+        let state = player.state
+        let waiting = state == .waiting || state == .idle
+        if waiting != spinner.isAnimating { waiting ? spinner.startAnimating() : spinner.stopAnimating() }
+        if state == .playing, !shown {
+            shown = true
+            UIView.animate(withDuration: 0.25, animations: { self.posterView.alpha = 0 }, completion: { _ in self.posterView.removeFromSuperview() })
+            hideSoon()
+        }
+        let playing = state == .playing || state == .waiting
+        let symbol = playing ? "pause.fill" : "play.fill"
+        if playButton.accessibilityIdentifier != symbol {
+            playButton.accessibilityIdentifier = symbol
+            playButton.accessibilityLabel = playing ? "Pause" : "Play"
+            playButton.setImage(UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 46, weight: .semibold)), for: .normal)
+        }
+        let length = player.length
+        guard !scrubbing else { return }
+        let time = min(player.time, length > 0 ? length : player.time)
+        slider.maximumValue = Float(max(length, 1))
+        slider.value = Float(time)
+        labels(time, length)
+    }
+
+    private func labels(_ time: Double, _ length: Double) {
+        elapsedLabel.text = Self.clock(time)
+        leftLabel.text = length > 0 ? "-" + Self.clock(max(0, length - time)) : ""
+    }
+
+    /// "1:02:03" or "2:03".
+    private static func clock(_ seconds: Double) -> String {
+        let s = seconds.isFinite ? max(0, Int(seconds)) : 0
+        return s >= 3600 ? String(format: "%d:%02d:%02d", s / 3600, s % 3600 / 60, s % 60) : String(format: "%d:%02d", s / 60, s % 60)
+    }
+
+    // MARK: Sound tracks and subtitles
+
+    /// A track's language in words ("English"), or [other] when the file doesn't say.
+    private static func language(_ code: String?, else other: String) -> String {
+        guard let code, !code.isEmpty, code != "und" else { return other }
+        return Locale.current.localizedString(forIdentifier: code) ?? code
+    }
+
+    private func tracksMenu() {
+        guard let player, isViewLoaded else { return }
+        let film = player.film
+        let sounds = film.sounds.filter { $0.playable }
+        var sections: [UIMenu] = []
+        if sounds.count > 1 {
+            let actions = sounds.enumerated().map { i, s in
+                UIAction(title: Self.language(s.language, else: "Track \(i + 1)") + " · \(s.channels) channels",
+                         state: s.id == film.sound ? .on : .off) { [weak self] _ in self?.player?.choose(sound: s.id) }
+            }
+            sections.append(UIMenu(title: "Audio", options: .displayInline, children: actions))
+        }
+        if !film.words.isEmpty {
+            var actions = [UIAction(title: "Off", state: film.showing == nil ? .on : .off) { [weak self] _ in
+                self?.player?.choose(words: nil)
+                self?.wordsLabel.text = nil
+            }]
+            actions += film.words.enumerated().map { i, w in
+                UIAction(title: Self.language(w.language, else: "Track \(i + 1)"), state: w.id == film.showing ? .on : .off) { [weak self] _ in
+                    self?.player?.choose(words: w.id)
+                }
+            }
+            sections.append(UIMenu(title: "Subtitles", options: .displayInline, children: actions))
+        }
+        tracksButton.isHidden = sections.isEmpty
+        tracksButton.menu = sections.isEmpty ? nil : UIMenu(children: sections)
+    }
+
+    // MARK: The controls
+
+    private func showControls(_ on: Bool, animated: Bool = true) {
+        hider?.invalidate()
+        hider = nil
+        let change = {
+            self.controls.alpha = on ? 1 : 0
+            self.setNeedsUpdateOfHomeIndicatorAutoHidden()
+        }
+        if animated { UIView.animate(withDuration: 0.2, animations: change) } else { change() }
+        if on { hideSoon() }
+    }
+
+    /// The controls go by themselves four seconds on, while the film plays and nothing is being moved.
+    private func hideSoon() {
+        hider?.invalidate()
+        hider = Timer.scheduledTimer(withTimeInterval: 4, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, let player = self.player, player.state == .playing, !self.scrubbing,
+                      self.tracksButton.isHeld == false else { return }
+                self.showControls(false)
+            }
+        }
+    }
+
+    @objc private func tapped() { showControls(controls.alpha == 0) }
+
+    @objc private func close() { dismiss(animated: true) }
+
+    @objc private func playPause() {
+        guard let player else { return }
+        if player.state == .paused || player.state == .ended { player.play() } else { player.pause() }
+        hideSoon()
+    }
+
+    @objc private func back() { step(-10) }
+    @objc private func forward() { step(10) }
+
+    private func step(_ seconds: Double) {
+        guard let player else { return }
+        let length = player.length
+        let to = max(0, player.time + seconds)
+        player.seek(to: length > 0 ? min(to, max(0, length - 1)) : to)
+        hideSoon()
+    }
+
+    @objc private func scrubBegan() {
+        scrubbing = true
+        hider?.invalidate()
+    }
+
+    @objc private func scrubMoved() {
+        guard let player else { return }
+        labels(Double(slider.value), player.length)
+    }
+
+    @objc private func scrubEnded() {
+        guard scrubbing else { return }
+        scrubbing = false
+        player?.seek(to: Double(slider.value))
+        hideSoon()
+    }
+}
+
+extension PhoneFilmScreen: UIGestureRecognizerDelegate {
+    /// A tap on a control is the control's, not one that hides them all.
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        !(touch.view is UIControl)
+    }
+}
+
+private extension UIButton {
+    /// Its menu is open, or it's being pressed.
+    var isHeld: Bool { isHighlighted || isTracking }
+}
+#endif
