@@ -173,6 +173,14 @@ final class PhoneOwnPlayer {
     /// been moving (`tick`).
     private var lastTime = 0.0
     private var stoodStill = 0
+    /// How many times the engine had found its sound's clock stopped when the film last moved (`tick`).
+    private var clockStopsAtMove = 0
+    /// The film has been seen moving here since it was opened: playing, with its time further on at the next look.
+    private var seenMoving = false
+    /// For how many looks running the app has been put away with the film not in picture in picture (`tick`).
+    private var awayLooks = 0
+    /// The place last kept for this film (`report`): the same place isn't stamped again as the family's newest.
+    private var reported: Double?
     /// What was chosen in Apple's player for a film handed over from it (`handOver`), taken up as the film opens.
     private var chosen: PhonePlayback.Choices?
     /// Seconds the film has played here this time (`proved`).
@@ -231,6 +239,10 @@ final class PhoneOwnPlayer {
         wasAway = false
         lastTime = 0
         stoodStill = 0
+        clockStopsAtMove = 0
+        seenMoving = false
+        awayLooks = 0
+        reported = nil
         playedFor = 0
         soundTaken = false
         PlayCrumb.note(play.title, "opening", detail: PlayCrumb.memoryLeft)
@@ -280,18 +292,9 @@ final class PhoneOwnPlayer {
             self.index = index
             self.player = player
             screen.attach(player)
-            // What was chosen in Apple's player, for a film handed over from it.
+            // What was chosen in Apple's player, for a film handed over from it; or here, for one opened again.
             if let chosen {
-                let film = player.film
-                if let same = film.sounds.first(where: { $0.playable && PhonePlayback.sameLanguage($0.language, chosen.sound) }), same.id != film.sound {
-                    player.choose(sound: same.id)
-                }
-                if chosen.wordsOff {
-                    player.choose(words: nil)
-                } else if chosen.words != nil,
-                          let same = film.words.first(where: { PhonePlayback.sameLanguage($0.language, chosen.words) }) ?? film.words.first {
-                    player.choose(words: same.id)
-                }
+                PhonePlayback.take(chosen, in: player)
                 if chosen.speed != 1, chosen.speed >= 0.5, chosen.speed <= 2 { screen.take(speed: chosen.speed) }
                 self.chosen = nil
             }
@@ -343,10 +346,15 @@ final class PhoneOwnPlayer {
         Self.gaveUp[play.key] = Date()
         Self.gaveUpTimes[play.key, default: 0] += 1
         Diagnostics.shared.notePlayback("\(play.title): the app’s own player \(what) (\(PlayCrumb.trail(error))); Apple’s player has it for now")
-        let on = PhonePlay(source: play.source, key: play.key, title: play.title, start: seconds.isFinite ? max(0, seconds) : play.start,
-                           art: play.art, copyOf: play.copyOf)
+        // (The same play, from there: a catch-up with the family's place that is still asking after it finds it in
+        // the other player, `PhonePlayback.catchUp`.)
+        var on = play
+        on.start = seconds.isFinite ? max(0, seconds) : play.start
+        // With the sound, the subtitles and the speed chosen here (or in Apple's player before, for a film that never
+        // opened here), as far as Apple's player has them.
+        let carried = choicesNow() ?? chosen
         closeForAnother()
-        NativePlayer.shared.present(on)
+        NativePlayer.shared.present(on, chosen: carried)
     }
 
     /// Closes the film showing here, without a word (another player, or another film, takes over).
@@ -402,10 +410,7 @@ final class PhoneOwnPlayer {
         guard let player, let play = current, let screen else { return }
         ticks += 1
         let state = player.state
-        if state == .playing, !started {
-            started = true
-            Self.gaveUpTimes[play.key] = nil
-        }
+        if state == .playing, !started { started = true }
         if state == .playing {
             playedFor += 1
             if playedFor == 60 { Self.proved(play.key) }
@@ -413,7 +418,10 @@ final class PhoneOwnPlayer {
         // The app put away with no picture in picture: the film stops, and its picture's decoder is left alone until
         // it's back (`FilmPlayer.pictureAway`). Looked at here every second, whichever way it came to be so: the app
         // left, picture in picture closed or never started, Play pressed from outside the app.
-        let away = isAway
+        // (Put away at two looks running, or already known to be: picture in picture starts as the app is put away,
+        // and a look in that moment must not stop a film on its way into its small window.)
+        awayLooks = isAway ? awayLooks + 1 : 0
+        let away = awayLooks >= 2 || (wasAway && awayLooks > 0)
         if away != wasAway {
             wasAway = away
             player.pictureAway(away)
@@ -423,6 +431,7 @@ final class PhoneOwnPlayer {
         // The screen stays on while the film plays (this player's picture doesn't hold it on by itself).
         UIApplication.shared.isIdleTimerDisabled = state == .playing || state == .waiting
         if state != lastState {
+            if lastState == .paused, state == .playing || state == .waiting { PhoneOwnPlayer.wakeSound() }
             lastState = state
             nowPlaying()
         }
@@ -444,8 +453,9 @@ final class PhoneOwnPlayer {
             if !FilmIndex.stillRight(index, stream), case .drive(let id) = play.source {
                 Diagnostics.shared.notePlayback("\(play.title): the film has changed since its index was kept; read again")
                 FilmIndex.forget(id)
-                present(PhonePlay(source: play.source, key: play.key, title: play.title, start: player.time, art: play.art, copyOf: play.copyOf),
-                        chosen: choicesNow())
+                var again = play
+                again.start = player.time
+                present(again, chosen: choicesNow())
                 return
             }
         }
@@ -467,14 +477,29 @@ final class PhoneOwnPlayer {
         // seconds, or waiting half a minute with nothing owed to it by the stream (the connection isn't what it
         // waits for). Nothing is known to leave it so; if something does, it doesn't stay so.
         let time = player.time
+        let moved = abs(time - lastTime) >= 0.05
+        let clockStops = player.notes.clockStops
+        if moved { clockStopsAtMove = clockStops }
+        // Seen moving: playing, and a little further on than at the last look (not the first look of a film taken up
+        // part-way, nor a skip). Only that says the film plays here: the state alone said so of one whose time never
+        // moved, and the count of times it was given up running started afresh with every Play.
+        if state == .playing, !seenMoving, time - lastTime >= 0.05, time - lastTime < 3, ticks > 1 {
+            seenMoving = true
+            Self.gaveUpTimes[play.key] = nil
+        }
         let idle = state == .waiting && stream?.owingNow() == false && stream?.recentFailure == nil
-        if !away, !said, !soundTaken, state == .playing || idle, abs(time - lastTime) < 0.05 {
+        if !away, !said, !soundTaken, state == .playing || idle, !moved {
             stoodStill += 1
         } else {
             stoodStill = 0
         }
         lastTime = time
-        if stoodStill >= (state == .playing ? 10 : 30) {
+        // The engine has found its sound's clock stopped since the film last moved, and is starting it again itself
+        // with more patience each time (`FilmPlayer.watchSoundClock`: an output slow to start, speakers over the
+        // network, a headset): left to that for as long as four of its tries take. Opened again at ten seconds, the
+        // new engine began with its shortest patience again, and such an output never got the film started.
+        let limit = state == .playing ? (clockStops > clockStopsAtMove ? 35 : 10) : 30
+        if stoodStill >= limit {
             stoodStill = 0
             openAgainOrGive(play, player, state == .playing ? "stood still while playing" : "waited with nothing to wait for", nil)
             return
@@ -498,17 +523,15 @@ final class PhoneOwnPlayer {
         let from = max(0, at - 3)
         Diagnostics.shared.notePlayback("\(play.title), the app’s own player: \(what) at \(PhonePlayback.clock(at)) (\(PlayCrumb.trail(error))); let go of and opened again from \(PhonePlayback.clock(from)) [\(PlayCrumb.resources)]")
         report()
-        present(PhonePlay(source: play.source, key: play.key, title: play.title, start: from, art: play.art, copyOf: play.copyOf),
-                chosen: choicesNow())
+        var again = play
+        again.start = from
+        present(again, chosen: choicesNow())
     }
 
     /// The sound track, the subtitles and the speed chosen here now, for the film opened again.
     private func choicesNow() -> PhonePlayback.Choices? {
         guard let player else { return nil }
-        let film = player.film
-        let words = film.words.first { $0.id == film.showing }
-        return PhonePlayback.Choices(sound: film.sounds.first { $0.id == film.sound }?.language,
-                                     words: words.map { $0.language ?? "und" }, wordsOff: words == nil, speed: screen?.speed ?? 1)
+        return PhonePlayback.choices(of: player, speed: screen?.speed ?? 1)
     }
 
     /// Where the film has got to, kept on this device and shared with the family's others now, as the app is put away
@@ -517,20 +540,7 @@ final class PhoneOwnPlayer {
     /// Held open by the system for as long as the sharing takes.
     private func keepAndShare() {
         report()
-        DriveLibrary.shared.flush()
-        let app = UIApplication.shared
-        var held = UIBackgroundTaskIdentifier.invalid
-        let done = {
-            if held != .invalid {
-                app.endBackgroundTask(held)
-                held = .invalid
-            }
-        }
-        held = app.beginBackgroundTask(withName: "Sharing where the film got to") { done() }
-        Task { @MainActor in
-            await DriveLibrary.shared.sync()
-            done()
-        }
+        PhonePlayback.shareAsPutAway()
     }
 
     /// Another device had got to [seconds] in the film just started here (`PhonePlayback.catchUp`): moved there, if
@@ -539,7 +549,8 @@ final class PhoneOwnPlayer {
         guard current?.id == play.id else { return .no }
         // (Still being opened, or not playing yet: asked again in a moment.)
         guard let player, started else { return .opening }
-        if let not = PhonePlayback.awayFromStart(play, now: player.time) { return not }
+        // (Its first seek has landed by the time it has played: one before its start was put there by someone.)
+        if let not = PhonePlayback.awayFromStart(play, now: player.time, placed: true) { return not }
         player.seek(to: seconds)
         return .moved
     }
@@ -555,6 +566,10 @@ final class PhoneOwnPlayer {
             guard abs(pos - play.start) >= 3 else { return }
             leftStart = true
         }
+        // Not the place it has already kept: a film left paused here stamped the same place as the family's newest
+        // every ten seconds, over wherever a TV had got to with it since.
+        if let reported, abs(pos - reported) < 0.5 { return }
+        reported = pos
         DriveLibrary.shared.played(play.key, title: play.title, pos: pos * 1000, dur: length * 1000)
     }
 
@@ -605,6 +620,7 @@ final class PhoneOwnPlayer {
                 // and giving it the film again stopped picture and sound for a moment every time.)
                 let was = self.wasAway
                 self.wasAway = false
+                self.awayLooks = 0
                 // (The system doesn't always say when it gives the sound back.)
                 self.soundTaken = false
                 player.pictureAway(false)
@@ -623,6 +639,14 @@ final class PhoneOwnPlayer {
                 self.player?.pause()
             }
         })
+    }
+
+    /// Asks for the sound's session again (as `present` does), as a film that was paused plays: after the app was
+    /// suspended, or the system took the sound and gave it back, nothing says the session is still this app's, and
+    /// this player's sound has no clock without it. Asked for while it's still held, it changes nothing. (Only as
+    /// the film plays: asked for on the way back to the app, it would stop another app's music under a paused film.)
+    private static func wakeSound() {
+        DispatchQueue.global(qos: .userInitiated).async { try? AVAudioSession.sharedInstance().setActive(true) }
     }
 
     private func interrupted(_ kind: AVAudioSession.InterruptionType?, mayResume: Bool) {
@@ -1063,9 +1087,17 @@ final class PhoneFilmScreen: UIViewController {
         }
     }
 
-    /// Says why the film can't play, over the screen; OK closes it.
+    /// Says why the film can't play, over the screen; OK closes it. With something up over the screen (its menu, a
+    /// camera opened from an alert), said once that has gone: unsaid, the film stood still for good with no word.
     func fail(_ title: String, _ words: String) {
-        guard presentedViewController == nil else { return }
+        guard presentedViewController == nil else {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard let self, self.presentingViewController != nil, !self.isBeingDismissed else { return }
+                self.fail(title, words)
+            }
+            return
+        }
         let alert = UIAlertController(title: title, message: words, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "OK", style: .default) { [weak self] _ in self?.dismiss(animated: true) })
         present(alert, animated: true)

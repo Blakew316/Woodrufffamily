@@ -63,6 +63,40 @@ final class FilmFreezeTests: XCTestCase {
         XCTAssertTrue(steps.isEmpty)
     }
 
+    /// A connection that brings a fifth of what the film needs: the player holds a little more each second, less
+    /// than counts in one look. Those gains add up: it's waiting, however long it takes.
+    func testAFilmArrivingSlowlyIsNotFrozen() {
+        var watch = FilmFreeze()
+        let steps = run(&watch, from: 0, to: 700) { at in
+            self.look(at, position: min(at, 180), loaded: at < 180 ? at : 180 + 0.2 * (at - 180), bytes: Int64(at) * 50_000)
+        }
+        // (Told to play once it has two seconds in hand; never opened again.)
+        XCTAssertEqual(steps.map { $0.1 }, [.nudge])
+    }
+
+    /// The player has stopped, and drops a part of the film and takes the same part again, over and over: what it
+    /// holds goes back and forth and never further. With nothing new arriving that's frozen after twenty seconds.
+    func testAFilmThePlayerDropsAndTakesAgainIsOpenedAgain() {
+        var watch = FilmFreeze()
+        let steps = run(&watch, from: 0, to: 205) { at in
+            self.look(at, position: min(at, 180), loaded: at < 180 ? at : (Int(at) % 2 == 0 ? 185 : 190),
+                      bytes: Int64(min(at, 180)) * 400_000)
+        }
+        XCTAssertEqual(steps.map { $0.1 }, [.nudge, .reopen])
+        // (The first rise, at 181 s, is more of the film; nothing after it is.)
+        XCTAssertEqual(steps.last?.0, 201)
+    }
+
+    /// The same while parts of the film keep arriving: two minutes of holding nothing further is frozen.
+    func testAFilmHeldBackAndForthWhileMoreArrivesIsOpenedAgain() {
+        var watch = FilmFreeze()
+        let steps = run(&watch, from: 0, to: 305) { at in
+            self.look(at, position: min(at, 180), loaded: at < 180 ? at : (Int(at) % 2 == 0 ? 185 : 190), bytes: Int64(at) * 50_000)
+        }
+        XCTAssertEqual(steps.map { $0.1 }, [.nudge, .reopen])
+        XCTAssertEqual(steps.last?.0, 301)
+    }
+
     /// The player has stopped but goes on asking, and parts of the film keep arriving that it takes none of in (the
     /// iPad's films: 822 MB handed to the player for 286 MB of film). Two minutes of that is frozen, not waiting.
     func testAFilmThePlayerTakesNothingMoreOfIsOpenedAgain() {

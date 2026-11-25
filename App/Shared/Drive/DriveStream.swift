@@ -94,7 +94,12 @@ final class DriveStream: NSObject {
     /// player while this is true wasn't stopped by the connection: it's the player's trouble with the film. (A stream
     /// that has brought nothing yet, one just made for a film opened again, can't be called sound.)
     func soundNow() -> Bool {
-        recentFailure == nil && refusalNow() == nil && !waitingOnGoogleNow() && sizeNow() != nil && broughtNow() > 0
+        // A failure stands until something has arrived after it, however long ago it was: a film whose connection
+        // failed while nobody was looking (the iPad locked, a call) had no request open and no failure "in the last
+        // seconds" when it was looked at again, and was handed to the app's own player, and kept for it, for a
+        // failure that was the connection's.
+        if let then = loader.failure.broughtAtLast, broughtNow() <= then { return false }
+        return recentFailure == nil && refusalNow() == nil && !waitingOnGoogleNow() && sizeNow() != nil && broughtNow() > 0
     }
 
     /// How much of the film Google has sent so far (bytes; only ever more): while a film stands still, this going up
@@ -199,10 +204,15 @@ private final class LastFailure: @unchecked Sendable {
     private let lock = NSLock()
     private var error: Error?
     private var at = Date.distantPast
+    private var brought: Int64?
 
-    func set(_ e: Error) {
-        lock.lock(); error = e; at = Date(); lock.unlock()
+    /// [e], with how much Google had sent of the film by then ([brought]).
+    func set(_ e: Error, brought: Int64) {
+        lock.lock(); error = e; at = Date(); self.brought = brought; lock.unlock()
     }
+
+    /// How much Google had sent when the last failure came; nil when nothing has failed.
+    var broughtAtLast: Int64? { lock.lock(); defer { lock.unlock() }; return brought }
 
     /// The last one, if it was within [within] seconds.
     func recent(within: TimeInterval) -> Error? {
@@ -1036,7 +1046,7 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
     private func fail(_ read: Read, _ error: Error) {
         guard reads.contains(where: { $0 === read }) else { return }
         reads.removeAll { $0 === read }
-        failure.set(error)
+        failure.set(error, brought: notes.brought)
         settle()
         read.then(.failure(error))
     }
@@ -1198,7 +1208,7 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
     /// Tells the player its request can't be had, keeping why.
     private func fail(_ want: Want, _ error: Error) {
         forget(want)
-        failure.set(error)
+        failure.set(error, brought: notes.brought)
         if !want.request.isCancelled && !want.request.isFinished { want.request.finishLoading(with: error) }
     }
 
@@ -1316,7 +1326,7 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
             answer(.cancel)
             let all = wants, waiting = reads, f = GoogleDrive.Failure(why)
             cancelAll()
-            failure.set(f)
+            failure.set(f, brought: notes.brought)
             for want in all where !want.request.isCancelled && !want.request.isFinished { want.request.finishLoading(with: f) }
             for read in waiting { read.then(.failure(f)) }
             return

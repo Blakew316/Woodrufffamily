@@ -78,6 +78,10 @@ public struct FilmFreeze: Equatable, Sendable {
     private var movedAt = 0.0
     private var progressAt = 0.0
     private var loadedAt = 0.0
+    /// The furthest the player has held the film since it last moved (the second it was loaded up to). What it takes
+    /// in is judged against this, not against the look before: a player that has stopped can drop a part and take
+    /// the same part again, over and over, and that isn't more of the film.
+    private var loadedMost = 0.0
     private var reopenedAt = 0.0
     private var nudged = false
     private var gaveUp = false
@@ -111,6 +115,7 @@ public struct FilmFreeze: Equatable, Sendable {
             movedAt = now.at
             progressAt = now.at
             loadedAt = now.at
+            loadedMost = now.loaded
             nudged = false
             still = 0
             return .none
@@ -120,6 +125,7 @@ public struct FilmFreeze: Equatable, Sendable {
             movedAt = now.at
             progressAt = now.at
             loadedAt = now.at
+            loadedMost = now.loaded
             nudged = false
             still = 0
             // Playing on a while after it was last opened again: that worked, and a later freeze gets its full
@@ -130,8 +136,10 @@ public struct FilmFreeze: Equatable, Sendable {
             }
             return .none
         }
-        // More of it has come: waiting, not frozen.
-        if now.loaded > before.loaded + Self.moved {
+        // More of it has come: waiting, not frozen. Further than it has held since it last moved, so that a slow
+        // connection's small gains add up, and a part dropped and taken again doesn't count.
+        if now.loaded > loadedMost + Self.moved {
+            loadedMost = now.loaded
             progressAt = now.at
             loadedAt = now.at
         } else if now.bytes > before.bytes {
@@ -154,6 +162,8 @@ public struct FilmFreeze: Equatable, Sendable {
             movedAt = now.at
             progressAt = now.at
             loadedAt = now.at
+            // The item it's opened in again holds nothing yet: its first part counts.
+            loadedMost = now.position
             nudged = false
             return .reopen
         }

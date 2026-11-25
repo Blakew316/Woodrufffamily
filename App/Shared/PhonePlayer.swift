@@ -109,6 +109,54 @@ final class PhonePlayback {
         var words: String?
         var wordsOff = false
         var speed = 1.0
+        /// The very tracks, when the choice was made in the app's own player: a film opened again there comes back
+        /// on them, not on the first track in the same language (a film and its commentary, two mixes in one
+        /// language, tracks the file gives no language for).
+        var soundTrack: FilmPlayer.Sound? = nil
+        var wordsTrack: FilmPlayer.Words? = nil
+    }
+
+    /// What's chosen in the app's own player now ([player], playing at [speed] times).
+    static func choices(of player: FilmPlayer, speed: Double) -> Choices {
+        let film = player.film
+        let sound = film.sounds.first { $0.id == film.sound }
+        let words = film.words.first { $0.id == film.showing }
+        return Choices(sound: sound?.language, words: words.map { $0.language ?? "und" }, wordsOff: words == nil, speed: speed,
+                       soundTrack: sound, wordsTrack: words)
+    }
+
+    /// Takes up [chosen] in the app's own player as its film opens: the very track where the film still has it as it
+    /// was (the same file opened again), else the first one in its language. The speed is the screen's to take.
+    static func take(_ chosen: Choices, in player: FilmPlayer) {
+        let film = player.film
+        let sound = chosen.soundTrack.flatMap { had in film.sounds.first { $0 == had && $0.playable } }
+            ?? film.sounds.first { $0.playable && sameLanguage($0.language, chosen.sound) }
+        if let sound, sound.id != film.sound { player.choose(sound: sound.id) }
+        if chosen.wordsOff {
+            player.choose(words: nil)
+        } else if let very = chosen.wordsTrack.flatMap({ had in film.words.first { $0 == had } }) {
+            player.choose(words: very.id)
+        } else if chosen.words != nil,
+                  let same = film.words.first(where: { sameLanguage($0.language, chosen.words) }) ?? film.words.first {
+            player.choose(words: same.id)
+        }
+    }
+
+    /// What was chosen in the app's own player ([chosen]), picked on [item] in Apple's, for a film handed back to it
+    /// part-way: its sound and its subtitles in the same language, as far as the item has them. Subtitles turned off
+    /// stay off.
+    nonisolated static func apply(_ chosen: Choices, to item: AVPlayerItem) async {
+        if let want = chosen.sound, let group = try? await item.asset.loadMediaSelectionGroup(for: .audible),
+           let same = group.options.first(where: { sameLanguage($0.extendedLanguageTag, want) }) {
+            item.select(same, in: group)
+        }
+        if let group = try? await item.asset.loadMediaSelectionGroup(for: .legible) {
+            if chosen.wordsOff {
+                if group.allowsEmptySelection { item.select(nil, in: group) }
+            } else if let want = chosen.words, let same = group.options.first(where: { sameLanguage($0.extendedLanguageTag, want) }) {
+                item.select(same, in: group)
+            }
+        }
     }
 
     /// What's chosen for [item] now. (Asked of the item's own tracks, which are read already for a film that has
@@ -195,12 +243,38 @@ final class PhonePlayback {
     }
 
     /// How a film just started, now at [now], stands to the place it was started from ([play]'s): not there yet
-    /// (`.opening`: its first seek still on its way), moved on from it (`.no`: one someone has already moved along
-    /// is left where they put it), or still there, give or take what it has played since (nil: it can be moved).
-    static func awayFromStart(_ play: PhonePlay, now: Double) -> CaughtUp? {
-        guard now.isFinite, now >= play.start - 3 else { return .opening }
+    /// (`.opening`: its first seek still on its way), moved from it (`.no`: one someone has already moved along, or
+    /// back, is left where they put it), or still there, give or take what it has played since (nil: it can be
+    /// moved). [placed]: its first seek has landed, so a film before its start was put there by someone (skipped
+    /// back ten seconds as it started, it was taken for one still on its way and thrown forward a few seconds later).
+    static func awayFromStart(_ play: PhonePlay, now: Double, placed: Bool) -> CaughtUp? {
+        guard now.isFinite else { return .opening }
+        guard now >= play.start - 3 else { return placed ? .no : .opening }
         return now <= play.start + 25 ? nil : .no
     }
+
+    #if os(iOS) || os(tvOS)
+    /// The app is put away with a film open (the film stays open under the app, which the system then suspends):
+    /// where the family's films have got to is written and shared with the other devices now, held open by the
+    /// system for as long as that takes. (Nothing was shared at that moment, and a TV went on with the film from up
+    /// to ten minutes back.) Whoever plays the film keeps its place first.
+    static func shareAsPutAway() {
+        DriveLibrary.shared.flush()
+        let app = UIApplication.shared
+        var held = UIBackgroundTaskIdentifier.invalid
+        let done = {
+            if held != .invalid {
+                app.endBackgroundTask(held)
+                held = .invalid
+            }
+        }
+        held = app.beginBackgroundTask(withName: "Sharing where the film got to") { done() }
+        Task { @MainActor in
+            await DriveLibrary.shared.sync()
+            done()
+        }
+    }
+    #endif
 
     /// Waits for [task], [seconds] at most: it goes on by itself after that, and whoever asked goes on without it.
     /// (For what's asked of Apple's player and may never be answered: a seek on an item that has stopped, the tracks
@@ -780,7 +854,10 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         TVHandOff.remember(play.key)
         #endif
         let place = seconds.isFinite && seconds > 0 ? seconds : play.start
-        let on = PhonePlay(source: play.source, key: play.key, title: play.title, start: place, art: play.art, copyOf: play.copyOf)
+        // (The same play, from here: a catch-up with the family's place that is still asking after it finds it in
+        // the other player, `PhonePlayback.catchUp`.)
+        var on = play
+        on.start = place
         Diagnostics.shared.notePlayback("\(play.title): Apple’s player \(what) (\(why) at \(PhonePlayback.clock(place))); it goes on in the app’s own player, and starts there from now on; the stream: \(stream?.askedNow() ?? "none")")
         // Once this look at the film is over (it's made from inside Apple's player's own watching of it). On an
         // iPhone or iPad with the sound, the subtitles and the speed chosen here, as far as the film has them there.
@@ -811,6 +888,12 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
     private var displayWatch: NSKeyValueObservation?
     /// Started playing (the resume point found, Play pressed on the player).
     private var begun = false
+    /// The film has been taken to the place it starts from (its first seek has landed, `ready`).
+    private var placedAtStart = false
+    /// What was chosen in the app's own player for a film it handed back (`present`), taken up as the film starts.
+    private var chosenElsewhere: PhonePlayback.Choices?
+    /// Hears the app being put away (kept from the first film on, as `memoryWatch` is).
+    private var awayWatch: NSObjectProtocol?
     /// The file is open, waiting for the player to be on screen.
     private var fileReady = false
     /// The player has finished coming on screen (on Apple TV, the TV has switched to the film's picture mode).
@@ -1030,13 +1113,17 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
     }
     #endif
 
-    func present(_ play: PhonePlay) {
+    /// [chosen]: the sound, the subtitles and the speed chosen in the app's own player, for a film it hands back
+    /// part-way (`PhoneOwnPlayer.giveToApple`).
+    func present(_ play: PhonePlay, chosen: PhonePlayback.Choices? = nil) {
         // One still showing (another Play while it's up, or one in picture in picture): closed first, without it
         // telling this one it has gone when it finishes going (that would stop the new one).
         let old = controller
         old?.onGone = nil
         old?.delegate = nil
         finish()
+        chosenElsewhere = chosen
+        placedAtStart = false
         // (From below, so that anything up over the old player goes with it.)
         if let old, let under = old.presentingViewController { under.dismiss(animated: false) }
         // One in picture in picture: its small window goes too (it stayed up, black, with nothing in it).
@@ -1097,6 +1184,12 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
             memoryWatch = NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification,
                                                                  object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.memoryShort() }
+            }
+        }
+        if awayWatch == nil {
+            awayWatch = NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification,
+                                                               object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.putAway() }
             }
         }
         #if os(tvOS)
@@ -1460,9 +1553,19 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
             if let c { waited = await Self.displaySettled(c) }
             #endif
             guard let self, self.player === p else { return }
+            self.placedAtStart = true
             #if os(tvOS)
             self.switchWait = waited
             #endif
+            // What was chosen in the app's own player, for a film it handed back: waited for two seconds at most
+            // (an item that never answers must not keep the film from starting).
+            if let chosen = self.chosenElsewhere, let item = p.currentItem {
+                self.chosenElsewhere = nil
+                let picked = Task { await PhonePlayback.apply(chosen, to: item) }
+                await PhonePlayback.wait(for: picked, atMost: 2)
+                guard self.player === p else { return }
+                if chosen.speed != 1, chosen.speed >= 0.5, chosen.speed <= 2 { p.defaultRate = Float(chosen.speed) }
+            }
             PhonePlayback.startPlaying(p)
         }
     }
@@ -1862,6 +1965,15 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         return vc
     }
 
+    /// The app is put away with a film open here (the film stays open under the app, which the system then
+    /// suspends; in picture in picture it plays on): where it got to is kept and shared with the family's other
+    /// devices now. Nothing was shared at that moment, and a TV went on with the film from minutes back.
+    private func putAway() {
+        guard player != nil, begun else { return }
+        report()
+        PhonePlayback.shareAsPutAway()
+    }
+
     /// Where it got to, once it has started (one that never started would only stamp its old place as the newest,
     /// over a TV's newer one).
     private func report() {
@@ -1885,7 +1997,7 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         guard let p = player, current?.id == play.id else { return .no }
         // (Not begun, or an item just opened again still finding its place: asked again in a moment.)
         guard begun, reopenPlace == nil else { return .opening }
-        if let not = PhonePlayback.awayFromStart(play, now: p.currentTime().seconds) { return not }
+        if let not = PhonePlayback.awayFromStart(play, now: p.currentTime().seconds, placed: placedAtStart) { return not }
         p.seek(to: CMTime(seconds: seconds, preferredTimescale: 600), toleranceBefore: PhonePlayback.nearEnough, toleranceAfter: PhonePlayback.nearEnough)
         lastPlace = seconds
         return .moved
