@@ -121,6 +121,8 @@ public final class FilmPlayer: @unchecked Sendable {
         /// Times it stopped for want of data once it had started (not counting being moved), and the seconds that took.
         public var waits = 0
         public var waited = 0.0
+        /// Times the sound's clock was found stopped while the film should have been playing (`watchSoundClock`).
+        public var clockStops = 0
         /// Times it was moved to another place.
         public var jumps = 0
         /// Runs read for the picture, the sound and the subtitles, their bytes, and the longest one took to arrive.
@@ -288,6 +290,8 @@ public final class FilmPlayer: @unchecked Sendable {
     private var startPending: Date?
     /// When the picture's clock was last held up against the sound's, and how far apart they've been lately.
     private var stepCheckedAt = Date.distantPast
+    /// When the sound's clock was last running while the film played, or wasn't meant to be (`watchSoundClock`).
+    private var soundClockSeen = Date()
     private var pictureOffAverage = 0.0
     private let soundRenderer = AVSampleBufferAudioRenderer()
     private var pictureRenderer: AVSampleBufferVideoRenderer?
@@ -1210,8 +1214,32 @@ public final class FilmPlayer: @unchecked Sendable {
         }
         judge()
         advanceStart()
+        watchSoundClock()
         keepPictureInStep()
         words()
+    }
+
+    /// The sound's clock is the film's time, and nothing else said whether it runs. When the system takes the sound
+    /// (a call, Siri, an alarm) it stops that clock by itself, and with the sound still taken it won't start: the
+    /// picture's clock ran on alone through the seconds in hand, then the film stood still for good, said to be
+    /// playing, and Play did nothing (it was playing already). A second of that while the film should be playing, and
+    /// it waits instead: both clocks are put back together, the film shows as waiting, and the next look starts it
+    /// again, as often as it takes for the clock to run.
+    private func watchSoundClock() {
+        guard wanted, !waiting, startPending == nil, why == nil, !ended, !closed,
+              CMTimebaseGetRate(clock.timebase) == 0 else {
+            soundClockSeen = Date()
+            return
+        }
+        guard Date().timeIntervalSince(soundClockSeen) >= 1 else { return }
+        soundClockSeen = Date()
+        waiting = true
+        waitBegan = Date()
+        stopClocks()
+        lock.lock()
+        sharedNotes.clockStops += 1
+        lock.unlock()
+        publish()
     }
 
     // MARK: The two clocks

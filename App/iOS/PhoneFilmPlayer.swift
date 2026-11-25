@@ -79,7 +79,8 @@ final class PhoneOwnPlayer {
         guard let player else { return "the app’s own player: opening \(play.title)" }
         let n = player.notes
         return "the app’s own player at \(PhonePlayback.clock(player.time)) of \(PhonePlayback.clock(player.length)) (\(player.state)), "
-            + "\(n.waits) stops to wait (\(String(format: "%.1f", n.waited)) s), decoders started afresh \(n.mended) times; "
+            + "\(n.waits) stops to wait (\(String(format: "%.1f", n.waited)) s), decoders started afresh \(n.mended) times, "
+            + "its sound’s clock found stopped \(n.clockStops) times; "
             + "screen: \(screen?.checkLine ?? "none"); stream: \(stream?.askedNow() ?? "none")"
     }
 
@@ -152,6 +153,13 @@ final class PhoneOwnPlayer {
     private var checkedIndex = false
     /// The picture couldn't be shown at the last look (`isAway`).
     private var wasAway = false
+    /// Where the film was at the last look, and for how many looks running it has stood still while it should have
+    /// been moving (`tick`).
+    private var lastTime = 0.0
+    private var stoodStill = 0
+    /// The system has the sound (a call, Siri, an alarm), whether or not the film was playing as it was taken: no
+    /// film can move until it's given back.
+    private var soundTaken = false
 
     /// The app is put away and the film isn't in picture in picture: its picture can't be shown, and iOS doesn't let
     /// its decoder work. The film stays stopped there (Play on the Lock Screen or an AirPod does nothing), and is
@@ -195,6 +203,9 @@ final class PhoneOwnPlayer {
         lastState = nil
         checkedIndex = false
         wasAway = false
+        lastTime = 0
+        stoodStill = 0
+        soundTaken = false
         PlayCrumb.note(play.title, "opening", detail: PlayCrumb.memoryLeft)
         if let art = play.art { poster(art, on: screen, play: play) }
         // An episode's season, listed as it starts, as Apple's player's start does (`DriveLibrary.listSeason`).
@@ -382,21 +393,28 @@ final class PhoneOwnPlayer {
         if state == .failed, !said {
             let error = player.failure
             // The connection or Google: said. Anything else (Apple's decoder gave up, the file isn't as its index says)
-            // is this player's trouble with the film: Apple's player has it from where it stopped.
+            // is this player's trouble with the film: opened again here, or Apple's player has it.
             if stream?.recentFailure != nil || stream?.refusalNow() != nil || error is URLError {
                 failed(why(error))
-            } else if Self.openedAgain[play.key].map({ Date().timeIntervalSince($0) > 300 }) ?? true {
-                // Let go of and opened again here, from just before where it stopped, as the Apple TV's does: a decoder
-                // that gave up or a device with no room is put right by that. Once in five minutes for a film; a
-                // second time so soon, Apple's player has it.
-                Self.openedAgain[play.key] = Date()
-                let from = max(0, player.time - 3)
-                Diagnostics.shared.notePlayback("\(play.title), the app’s own player: couldn’t go on at \(PhonePlayback.clock(player.time)) (\(PlayCrumb.trail(error))); let go of and opened again from \(PhonePlayback.clock(from)) [\(PlayCrumb.resources)]")
-                report()
-                present(PhonePlay(source: play.source, key: play.key, title: play.title, start: from, art: play.art, copyOf: play.copyOf))
             } else {
-                giveToApple(play, at: player.time, "couldn’t go on at \(PhonePlayback.clock(player.time))", error)
+                openAgainOrGive(play, player, "couldn’t go on", error)
             }
+            return
+        }
+        // A film that should be moving and isn't, with nothing said: playing with its time standing still for ten
+        // seconds, or waiting half a minute with nothing owed to it by the stream (the connection isn't what it
+        // waits for). Nothing is known to leave it so; if something does, it doesn't stay so.
+        let time = player.time
+        let idle = state == .waiting && stream?.owingNow() == false && stream?.recentFailure == nil
+        if !away, !said, !soundTaken, state == .playing || idle, abs(time - lastTime) < 0.05 {
+            stoodStill += 1
+        } else {
+            stoodStill = 0
+        }
+        lastTime = time
+        if stoodStill >= (state == .playing ? 10 : 30) {
+            stoodStill = 0
+            openAgainOrGive(play, player, state == .playing ? "stood still while playing" : "waited with nothing to wait for", nil)
             return
         }
         // The film Google sends must be the one the kept index was read from: a file saved over in Drive under the
@@ -409,6 +427,22 @@ final class PhoneOwnPlayer {
                 present(PhonePlay(source: play.source, key: play.key, title: play.title, start: player.time, art: play.art, copyOf: play.copyOf))
             }
         }
+    }
+
+    /// The film can't go on here as it stands ([what]), and it isn't the connection: let go of and opened again here,
+    /// from just before where it stopped, as the Apple TV's is (a decoder that gave up or a device with no room is
+    /// put right by that). Once in five minutes for a film; a second time so soon, Apple's player has it.
+    private func openAgainOrGive(_ play: PhonePlay, _ player: FilmPlayer, _ what: String, _ error: Error?) {
+        let at = player.time
+        guard Self.openedAgain[play.key].map({ Date().timeIntervalSince($0) > 300 }) ?? true else {
+            giveToApple(play, at: at, "\(what) at \(PhonePlayback.clock(at))", error)
+            return
+        }
+        Self.openedAgain[play.key] = Date()
+        let from = max(0, at - 3)
+        Diagnostics.shared.notePlayback("\(play.title), the app’s own player: \(what) at \(PhonePlayback.clock(at)) (\(PlayCrumb.trail(error))); let go of and opened again from \(PhonePlayback.clock(from)) [\(PlayCrumb.resources)]")
+        report()
+        present(PhonePlay(source: play.source, key: play.key, title: play.title, start: from, art: play.art, copyOf: play.copyOf))
     }
 
     /// Where it got to, once it has played (one that never started would only stamp its old place as the newest).
@@ -464,6 +498,8 @@ final class PhoneOwnPlayer {
             MainActor.assumeIsolated {
                 guard let self, let player = self.player else { return }
                 self.wasAway = false
+                // (The system doesn't always say when it gives the sound back.)
+                self.soundTaken = false
                 player.pictureAway(false)
                 player.renewPicture()
             }
@@ -486,11 +522,13 @@ final class PhoneOwnPlayer {
         guard let player, begun, let kind else { return }
         switch kind {
         case .began:
+            soundTaken = true
             if player.state == .playing || player.state == .waiting {
                 pausedBySystem = true
                 player.pause()
             }
         case .ended:
+            soundTaken = false
             guard pausedBySystem else { return }
             pausedBySystem = false
             if mayResume, !isAway { player.play() }
