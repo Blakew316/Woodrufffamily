@@ -89,6 +89,14 @@ final class DriveStream: NSObject {
     /// stops to wait while this is false wasn't waiting for the connection.
     func owingNow() -> Bool { loader.notes.owedFor > 0 }
 
+    /// Whether the film is arriving soundly: Google has said how big it is and sent some of it, nothing asked for is
+    /// overdue, and neither Google nor the connection has failed in the last seconds. A film that stops in Apple's
+    /// player while this is true wasn't stopped by the connection: it's the player's trouble with the film. (A stream
+    /// that has brought nothing yet, one just made for a film opened again, can't be called sound.)
+    func soundNow() -> Bool {
+        recentFailure == nil && refusalNow() == nil && !waitingOnGoogleNow() && sizeNow() != nil && broughtNow() > 0
+    }
+
     /// How much of the film Google has sent so far (bytes; only ever more): while a film stands still, this going up
     /// says it's waiting for a slow connection, not frozen (`FilmFreeze`). Not what the player was handed: a player
     /// that has stopped can go on asking and be handed the same kept parts again, which brings the film no further.
@@ -1012,6 +1020,8 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
             guard let size = total else {
                 if !pieces.contains(where: { $0.fetching }), !ask(from: want.at, for: want) {
                     fail(want, URLError(.resourceUnavailable))
+                } else {
+                    notes.owing()
                 }
                 return
             }

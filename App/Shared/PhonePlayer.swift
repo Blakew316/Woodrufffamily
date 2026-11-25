@@ -592,7 +592,7 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         guard case .drive = play.source, play.key.hasPrefix("drive:") else { return false }
         let far = farBefore + (stream?.farAsksNow() ?? 0)
         let twoPlaces = far >= max(1, asks ?? 20)
-        let sound = stream?.recentFailure == nil && stream?.refusalNow() == nil && stream?.waitingOnGoogleNow() != true
+        let sound = stream?.soundNow() == true
         guard twoPlaces || (asks == nil && sound) else { return false }
         let what = twoPlaces ? "is reading it from two places at once" : "has stopped"
         guard !inPictureInPicture else {
@@ -1906,7 +1906,7 @@ final class MacPlayer: NSObject, NSWindowDelegate {
         guard case .drive = play.source, play.key.hasPrefix("drive:") else { return false }
         let far = farBefore + (stream?.farAsksNow() ?? 0)
         let twoPlaces = far >= max(1, asks ?? 20)
-        let sound = stream?.recentFailure == nil && stream?.refusalNow() == nil && stream?.waitingOnGoogleNow() != true
+        let sound = stream?.soundNow() == true
         guard twoPlaces || (asks == nil && sound), !MacOwnPlayer.hasGivenUp(on: play.key) else { return false }
         MacOwnPlayer.remember(play.key)
         var on = play

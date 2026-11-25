@@ -48,9 +48,19 @@ final class PhoneOwnPlayer {
     }
 
     /// Whether every Drive film starts in the app's own player on this device: Apple's player has had to hand over
-    /// two different films here.
+    /// two different films here, and the app's own player went on to play each for a minute or more (`proved`).
     static var startsHere: Bool {
-        (UserDefaults.standard.stringArray(forKey: filmsKey) ?? []).count >= 2
+        (UserDefaults.standard.stringArray(forKey: provenKey) ?? []).count >= 2
+    }
+    private static let provenKey = "watch.ownPlayerProven"
+
+    /// The app's own player has played [key], a film handed over to it, for a minute.
+    private static func proved(_ key: String) {
+        var all = UserDefaults.standard.stringArray(forKey: provenKey) ?? []
+        guard !all.contains(key), knows(key) else { return }
+        all.append(key)
+        if all.count > 20 { all.removeFirst(all.count - 20) }
+        UserDefaults.standard.set(all, forKey: provenKey)
     }
 
     /// [key] is one of its films from now on.
@@ -68,6 +78,9 @@ final class PhoneOwnPlayer {
         var all = UserDefaults.standard.stringArray(forKey: filmsKey) ?? []
         all.removeAll { $0 == key }
         UserDefaults.standard.set(all, forKey: filmsKey)
+        var proven = UserDefaults.standard.stringArray(forKey: provenKey) ?? []
+        proven.removeAll { $0 == key }
+        UserDefaults.standard.set(proven, forKey: provenKey)
         gaveUp[key] = nil
         gaveUpTimes[key] = nil
         openedAgain[key] = nil
@@ -157,6 +170,8 @@ final class PhoneOwnPlayer {
     /// been moving (`tick`).
     private var lastTime = 0.0
     private var stoodStill = 0
+    /// Seconds the film has played here this time (`proved`).
+    private var playedFor = 0
     /// The system has the sound (a call, Siri, an alarm), whether or not the film was playing as it was taken: no
     /// film can move until it's given back.
     private var soundTaken = false
@@ -205,6 +220,7 @@ final class PhoneOwnPlayer {
         wasAway = false
         lastTime = 0
         stoodStill = 0
+        playedFor = 0
         soundTaken = false
         PlayCrumb.note(play.title, "opening", detail: PlayCrumb.memoryLeft)
         if let art = play.art { poster(art, on: screen, play: play) }
@@ -362,6 +378,10 @@ final class PhoneOwnPlayer {
         if state == .playing, !started {
             started = true
             Self.gaveUpTimes[play.key] = nil
+        }
+        if state == .playing {
+            playedFor += 1
+            if playedFor == 60 { Self.proved(play.key) }
         }
         // The app put away with no picture in picture: the film stops, and its picture's decoder is left alone until
         // it's back (`FilmPlayer.pictureAway`). Looked at here every second, whichever way it came to be so: the app

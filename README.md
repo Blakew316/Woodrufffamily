@@ -266,11 +266,13 @@ summary of what was installed where, and names the temporary folder its logs are
     On an iPhone or iPad a film Apple's player can't be trusted with goes on in the app's own player, from where it
     was, and starts there from then on (`App/iOS/PhoneFilmPlayer.swift`: `PhoneOwnPlayer` and its touch screen,
     `PhoneFilmScreen`): one it reads from two places far apart, one that froze or failed with its stream sound, one
-    that stopped to wait three times on a connection twice as fast as the film. After two such films on a device,
-    every Drive film starts in the app's own player there. With the connection gone the film stays in Apple's player
-    and is opened again there.
+    that stopped to wait three times on a connection twice as fast as the film. After two such films on an iPhone
+    or iPad that the app's own player then played for a minute or more, every Drive film starts in the app's own
+    player there. With the connection gone the film stays in Apple's player and is opened again there. The Mac does
+    the same in a window of its own (`App/macOS/MacFilmPlayer.swift`: `MacOwnPlayer`, `MacFilmView`), film by film.
   - `App/iOS/PhoneFilmCheck.swift`: plays a film in the iPhone and iPad app with nobody watching, in the simulator
-    (launch arguments only), and prints how its players and stream get on.
+    (launch arguments only), and prints how its players and stream get on. `App/macOS/MacFilmCheck.swift` does the
+    same in the Mac's film window, in a second copy of the app that keeps nothing (`-demo YES -macFilmCheck …`).
   - `FilmRuns.swift`, `FilmTrack.swift`, `FilmPlayer.swift`, `FilmIndexFile.swift`: the app's own film player (Apple TV).
     Apple's player can't play a film whose sound and picture are stored far apart: it hops between the two hundreds of
     times a second and stops every twenty seconds or so. This one has Apple's reader say where each sample is, reads each
