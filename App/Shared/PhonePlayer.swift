@@ -548,23 +548,35 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         case "seek": if let value { p.seek(to: CMTime(seconds: value, preferredTimescale: 600)) }
         case "pause": p.pause()
         case "play": p.play()
+        case "handover": if let play = current { _ = toOwnPlayer(play, at: p.currentTime().seconds, asks: nil, why: "asked by the film check") }
         default: break
         }
     }
 
-    /// Apple's player is reading this film from two places far apart (its sound and its picture, stored apart): it
-    /// is handed the same parts over and over and, a few minutes in, stops for good with nothing said. The film is
-    /// remembered as one for the app's own player, which reads each track straight on, and goes on there from
-    /// [seconds] in. False (nothing done) for a film that isn't read that way, one the app's own player couldn't
-    /// play, or one in picture in picture (the app's own player has none). [asks]: how many requests made while
-    /// reading both places are enough to say so.
-    private func toOwnPlayer(_ play: PhonePlay, at seconds: Double, asks: Int, why: String) -> Bool {
+    /// The film goes on in the app's own player (`PhoneOwnPlayer`), from [seconds] in, when Apple's player can't be
+    /// trusted with it:
+    ///
+    /// - It is reading the film from two places at once ([asks] requests or more made while it did). On an iPad that
+    ///   went with being handed the same parts over and over and stopping for good a few minutes in, nothing said.
+    ///   The film is one of the app's own player's from now on.
+    /// - [asks] nil: it has frozen, whatever the reason. The app's own player reads the film its own way and doesn't
+    ///   share Apple's player's trouble; the film is its from now on when the stream was sound (it's Apple's player
+    ///   that stopped), and for this time only when the connection or Google had just failed.
+    ///
+    /// False (nothing done) for a film that isn't from Drive, one the app's own player couldn't play, or one in
+    /// picture in picture (brought back to the screen first).
+    private func toOwnPlayer(_ play: PhonePlay, at seconds: Double, asks: Int?, why: String) -> Bool {
         guard case .drive = play.source, play.key.hasPrefix("drive:"), !inPictureInPicture,
-              !PhoneOwnPlayer.hasGivenUp(on: play.key), stream?.twoPlacesNow(asks: asks) == true else { return false }
-        PhoneOwnPlayer.remember(play.key)
+              !PhoneOwnPlayer.hasGivenUp(on: play.key) else { return false }
+        let twoPlaces = stream?.twoPlacesNow(asks: asks ?? 20) == true
+        guard twoPlaces || asks == nil else { return false }
+        let lasting = twoPlaces || (stream?.recentFailure == nil && stream?.refusalNow() == nil)
+        PhoneOwnPlayer.remember(play.key, lasting: lasting)
         let place = seconds.isFinite && seconds > 0 ? seconds : play.start
         let on = PhonePlay(source: play.source, key: play.key, title: play.title, start: place, art: play.art, copyOf: play.copyOf)
-        Diagnostics.shared.notePlayback("\(play.title): Apple’s player is reading its sound and its picture from two places (\(why) at \(PhonePlayback.clock(place))); it goes on in the app’s own player, and starts there from now on")
+        let what = twoPlaces ? "is reading it from two places at once" : "has stopped"
+        Diagnostics.shared.notePlayback("\(play.title): Apple’s player \(what) (\(why) at \(PhonePlayback.clock(place))); it goes on in the app’s own player"
+                                        + (lasting ? ", and starts there from now on" : "") + "; the stream: \(stream?.askedNow() ?? "none")")
         // Once this look at the film is over (it's made from inside Apple's player's own clock).
         Task { @MainActor in PhoneOwnPlayer.start(on) }
         return true
@@ -1190,8 +1202,8 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
             Diagnostics.shared.notePlayback("\(play.title): still at \(place) with its next part in hand (\(Self.standing(p))): told to play")
             p.playImmediately(atRate: p.defaultRate > 0 ? p.defaultRate : 1)
         case .reopen:
-            // A film read from two places: the app's own player has it, rather than Apple's again.
-            if toOwnPlayer(play, at: position, asks: 20, why: "frozen") { return }
+            // The app's own player has it, rather than Apple's again (which opens it again only when that one can't).
+            if toOwnPlayer(play, at: position, asks: nil, why: "frozen, \(Self.standing(p))") { return }
             let head = "\(play.title): frozen at \(place) (\(Self.standing(p)); the player said \(PhonePlayback.errorTrail(item)))"
             let tail = "; opened again there (time \(freeze.reopens))"
             // What the stream was waiting for, asked before it's let go.

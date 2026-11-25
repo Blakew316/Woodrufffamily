@@ -25,6 +25,9 @@ final class PhoneOwnPlayer {
     private static let filmsKey = "watch.twoPlaceFilms"
     /// Films the app's own player couldn't open or go on with since the app started: Apple's player has them.
     private static var gaveUp: Set<String> = []
+    /// Films that are its for now (until the app is closed): Apple's player stopped on them while the connection or
+    /// Google was failing, which says nothing lasting about the film.
+    private static var forNow: Set<String> = []
 
     static func hasGivenUp(on key: String) -> Bool { gaveUp.contains(key) }
 
@@ -33,7 +36,9 @@ final class PhoneOwnPlayer {
         (UserDefaults.standard.stringArray(forKey: filmsKey) ?? []).contains(key)
     }
 
-    static func remember(_ key: String) {
+    /// [key] is one of its films: from now on ([lasting]), or until the app is closed.
+    static func remember(_ key: String, lasting: Bool = true) {
+        guard lasting else { forNow.insert(key); return }
         var all = UserDefaults.standard.stringArray(forKey: filmsKey) ?? []
         guard !all.contains(key) else { return }
         all.append(key)
@@ -48,6 +53,7 @@ final class PhoneOwnPlayer {
         all.removeAll { $0 == key }
         UserDefaults.standard.set(all, forKey: filmsKey)
         gaveUp.remove(key)
+        forNow.remove(key)
     }
 
     /// The film check's line (`PhoneFilmCheck`): where the film is and how the player, its screen and its stream stand.
@@ -76,7 +82,7 @@ final class PhoneOwnPlayer {
     /// Whether [play] is one for the app's own player.
     static func plays(_ play: PhonePlay) -> Bool {
         guard case .drive = play.source, !gaveUp.contains(play.key) else { return false }
-        return knows(play.key)
+        return knows(play.key) || forNow.contains(play.key)
     }
 
     /// Plays [play] on this device: in the app's own player when it's one of its films, else in Apple's. Whichever

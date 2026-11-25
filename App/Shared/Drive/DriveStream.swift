@@ -74,9 +74,10 @@ final class DriveStream: NSObject {
     /// 3.1 GB to the player, 130 MB kept at most"), for the Macs' log.
     func askedNow() -> String { loader.notes.tally }
 
-    /// Whether Apple's player has been reading this film from two places far apart: at least [asks] of its requests
-    /// made while it read from both, the two at least 64 MB apart. (Its sound and its picture, stored apart: it is
-    /// handed the same parts over and over, and on an iPhone or iPad stops for good a few minutes in.)
+    /// Whether Apple's player has been reading this film from two places at once: at least [asks] of its requests made
+    /// while it had requests open more than 16 MB apart. A film read the usual way makes none (The Hunger Games on a
+    /// Mac: 56 requests in six minutes, none of them; the same on an iPad simulator); on one iPad the same film made
+    /// 410 in a few minutes, was handed 822 MB for 286 MB of film, and stopped for good.
     func twoPlacesNow(asks: Int) -> Bool { loader.notes.twoPlaces(asks: asks) }
 
     /// How much of the film has been sent by Google and handed to the player so far (bytes; only ever more): while a
@@ -411,8 +412,8 @@ private final class StreamNotes: @unchecked Sendable {
     func keeping(_ bytes: Int64) { lock.lock(); most = max(most, bytes); lock.unlock() }
     func refuse(_ why: String, limit isLimit: Bool) { lock.lock(); refused = why; limit = isLimit; lock.unlock() }
 
-    /// The player has asked [asks] times or more while reading two places, the two at least 64 MB apart.
-    func twoPlaces(asks: Int) -> Bool { lock.lock(); defer { lock.unlock() }; return apart >= asks && widest >= (64 << 20) }
+    /// The player has asked [asks] times or more while reading two places.
+    func twoPlaces(asks: Int) -> Bool { lock.lock(); defer { lock.unlock() }; return apart >= max(1, asks) }
 
     /// Everything Google has sent and everything handed to the player, together: only ever more.
     var brought: Int64 { lock.lock(); defer { lock.unlock() }; return sent + handed }
