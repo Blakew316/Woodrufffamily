@@ -210,6 +210,10 @@ final class PhoneOwnPlayer {
             guard let self, let screen, self.screen === screen else { return }
             self.finish()
         }
+        screen.onPictureClosed = { [weak self, weak screen] in
+            guard let self, let screen, self.screen === screen else { return }
+            self.keepAndShare()
+        }
         self.screen = screen
         self.stream = stream
         current = play
@@ -507,11 +511,41 @@ final class PhoneOwnPlayer {
                                      words: words.map { $0.language ?? "und" }, wordsOff: words == nil, speed: screen?.speed ?? 1)
     }
 
+    /// Where the film has got to, kept on this device and shared with the family's others now, as the app is put away
+    /// or the film's small window is closed there (the film stays open under the app, which iOS then suspends:
+    /// nothing was written or shared at that moment, and a TV went on with the film from up to ten minutes back).
+    /// Held open by the system for as long as the sharing takes.
+    private func keepAndShare() {
+        report()
+        DriveLibrary.shared.flush()
+        let app = UIApplication.shared
+        var held = UIBackgroundTaskIdentifier.invalid
+        let done = {
+            if held != .invalid {
+                app.endBackgroundTask(held)
+                held = .invalid
+            }
+        }
+        held = app.beginBackgroundTask(withName: "Sharing where the film got to") { done() }
+        Task { @MainActor in
+            await DriveLibrary.shared.sync()
+            done()
+        }
+    }
+
+    /// Another device had got to [seconds] in the film just started here (`PhonePlayback.catchUp`): moved there, if
+    /// it's this film and still where it was started. True when it was.
+    func catchUp(_ play: PhonePlay, to seconds: Double) -> Bool {
+        guard let player, current?.id == play.id, PhonePlayback.stillAtStart(play, now: player.time) else { return false }
+        player.seek(to: seconds)
+        return true
+    }
+
     /// Where it got to, once it has played (one that never started would only stamp its old place as the newest).
     private func report() {
         guard started, let player, let play = current else { return }
         let pos = player.time, length = player.length
-        guard pos > 0 else { return }
+        guard pos > 0, !PhonePlayback.holdsPlace(play) else { return }
         // Only once it has moved from where it was started: opened and closed again, a film stamped the place this
         // device had for it (which another may have moved on from) as the family's newest.
         if !leftStart {
@@ -547,8 +581,7 @@ final class PhoneOwnPlayer {
         watches.append(center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.current != nil else { return }
-                self.report()
-                DriveLibrary.shared.flush()
+                self.keepAndShare()
                 // It stops, unless it has gone into picture in picture (which starts as the app is put away: looked
                 // at a moment later).
                 let film = self.current?.id
@@ -724,6 +757,8 @@ private final class PhoneFilmPictureView: UIView {
 /// bar to move through the film, and the sound tracks and subtitles to choose from.
 final class PhoneFilmScreen: UIViewController {
     var onGone: (() -> Void)?
+    /// Its small window (picture in picture) was closed with the app put away: the film has stopped there.
+    var onPictureClosed: (() -> Void)?
     var titleText = "" { didSet { if isViewLoaded { titleLabel.text = titleText } } }
 
     private var player: FilmPlayer?
@@ -1262,7 +1297,10 @@ extension PhoneFilmScreen: AVPictureInPictureControllerDelegate {
         MainActor.assumeIsolated {
             inPicture = false
             // Its small window closed with the app still put away: the film stops, its picture nowhere to be seen.
-            if UIApplication.shared.applicationState == .background { player?.pause() }
+            if UIApplication.shared.applicationState == .background {
+                player?.pause()
+                onPictureClosed?()
+            }
         }
     }
 

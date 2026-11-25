@@ -1895,6 +1895,8 @@ enum PlayRouter {
             // when it's a film Apple's player has handed over on this Mac.
             MacOwnPlayer.start(p)
             #endif
+            // The family's latest place for it, asked for as it starts (this device's can be minutes behind).
+            PhonePlayback.catchUp(p, fromStart: fromStart)
             return true
         }
         guard let c = fleet.hubClient(), let target = tv ?? fleet.selected, !target.isUnpaired else {
