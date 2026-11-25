@@ -23,13 +23,23 @@ final class PhoneOwnPlayer {
 
     /// The films to play here (their library keys), kept on this device.
     private static let filmsKey = "watch.twoPlaceFilms"
-    /// Films the app's own player couldn't open or go on with since the app started: Apple's player has them.
-    private static var gaveUp: Set<String> = []
+    /// Films the app's own player couldn't open or go on with, and when: Apple's player has each for the next ten
+    /// minutes (so the two never pass a film back and forth), then the app's own player is tried again. (For as long
+    /// as the app ran, one bad moment left a film with Apple's player for days on an iPad that's never closed.)
+    private static var gaveUp: [String: Date] = [:]
+    private static let gaveUpFor: TimeInterval = 600
+    /// When each film was last opened again here by itself after its player gave up (`tick`).
+    private static var openedAgain: [String: Date] = [:]
     /// Films that are its for now (until the app is closed): Apple's player stopped on them while the connection or
     /// Google was failing, which says nothing lasting about the film.
     private static var forNow: Set<String> = []
 
-    static func hasGivenUp(on key: String) -> Bool { gaveUp.contains(key) }
+    static func hasGivenUp(on key: String) -> Bool {
+        guard let at = gaveUp[key] else { return false }
+        if Date().timeIntervalSince(at) < gaveUpFor { return true }
+        gaveUp[key] = nil
+        return false
+    }
 
     /// Whether [key] is a film that's been seen read from two places by Apple's player.
     static func knows(_ key: String) -> Bool {
@@ -52,7 +62,8 @@ final class PhoneOwnPlayer {
         var all = UserDefaults.standard.stringArray(forKey: filmsKey) ?? []
         all.removeAll { $0 == key }
         UserDefaults.standard.set(all, forKey: filmsKey)
-        gaveUp.remove(key)
+        gaveUp[key] = nil
+        openedAgain[key] = nil
         forNow.remove(key)
     }
 
@@ -81,7 +92,7 @@ final class PhoneOwnPlayer {
 
     /// Whether [play] is one for the app's own player.
     static func plays(_ play: PhonePlay) -> Bool {
-        guard case .drive = play.source, !gaveUp.contains(play.key) else { return false }
+        guard case .drive = play.source, !hasGivenUp(on: play.key) else { return false }
         return knows(play.key) || forNow.contains(play.key)
     }
 
@@ -119,6 +130,17 @@ final class PhoneOwnPlayer {
     /// Its sound was taken while it played (a call, Siri, an alarm): it plays again when the sound comes back.
     private var pausedBySystem = false
     private var lastState: FilmPlayer.State?
+    /// The kept index has been checked against the film Google sends (`tick`).
+    private var checkedIndex = false
+    /// The picture couldn't be shown at the last look (`isAway`).
+    private var wasAway = false
+
+    /// The app is put away and the film isn't in picture in picture: its picture can't be shown, and iOS doesn't let
+    /// its decoder work. The film stays stopped there (Play on the Lock Screen or an AirPod does nothing), and is
+    /// there, stopped, with its controls, on the way back.
+    private var isAway: Bool {
+        UIApplication.shared.applicationState == .background && screen?.inPicture != true
+    }
 
     // MARK: Starting
 
@@ -153,6 +175,8 @@ final class PhoneOwnPlayer {
         artwork = nil
         pausedBySystem = false
         lastState = nil
+        checkedIndex = false
+        wasAway = false
         PlayCrumb.note(play.title, "opening", detail: PlayCrumb.memoryLeft)
         if let art = play.art { poster(art, on: screen, play: play) }
         // An episode's season, listed as it starts, as Apple's player's start does (`DriveLibrary.listSeason`).
@@ -168,6 +192,7 @@ final class PhoneOwnPlayer {
             while true {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 guard let self, !Task.isCancelled, self.current?.id == play.id, !self.started, !self.said else { return }
+                if self.player?.state == .playing { return }
                 if self.player?.state != .paused, UIApplication.shared.applicationState == .active { waited += 1 }
                 if waited >= PhonePlayback.startLimit {
                     // Not started in half a minute. Waiting on Google or the connection: said (Apple's player would
@@ -199,7 +224,14 @@ final class PhoneOwnPlayer {
             self.player = player
             screen.attach(player)
             player.seek(to: play.start > 5 ? play.start : 0)
-            player.play()
+            // (Opened with the app already put away, the iPad locked as Play was pressed: it's there, stopped, on the
+            // way back, instead of playing unseen to its end and being marked watched.)
+            if isAway {
+                wasAway = true
+                player.pictureAway(true)
+            } else {
+                player.play()
+            }
             begun = true
             commandsOn()
             ticker?.invalidate()
@@ -233,11 +265,11 @@ final class PhoneOwnPlayer {
         }
     }
 
-    /// The app's own player can't open this film or can't go on with it: Apple's player has it for the rest of the
-    /// session, from [seconds] in, and says why if it can't play it either.
+    /// The app's own player can't open this film or can't go on with it: Apple's player has it for the next ten
+    /// minutes (`gaveUp`), from [seconds] in, and says why if it can't play it either.
     private func giveToApple(_ play: PhonePlay, at seconds: Double, _ what: String, _ error: Error?) {
-        Self.gaveUp.insert(play.key)
-        Diagnostics.shared.notePlayback("\(play.title): the app’s own player \(what) (\(PlayCrumb.trail(error))); Apple’s player has it")
+        Self.gaveUp[play.key] = Date()
+        Diagnostics.shared.notePlayback("\(play.title): the app’s own player \(what) (\(PlayCrumb.trail(error))); Apple’s player has it for now")
         let on = PhonePlay(source: play.source, key: play.key, title: play.title, start: seconds.isFinite ? max(0, seconds) : play.start,
                            art: play.art, copyOf: play.copyOf)
         closeForAnother()
@@ -249,7 +281,7 @@ final class PhoneOwnPlayer {
         let old = screen
         old?.onGone = nil
         finish()
-        if let old, old.presentingViewController != nil { old.dismiss(animated: false) }
+        old?.closeQuietly()
     }
 
     /// Shows the screen once what it goes over is still (the title's page that asked has closed).
@@ -298,6 +330,16 @@ final class PhoneOwnPlayer {
         ticks += 1
         let state = player.state
         if state == .playing, !started { started = true }
+        // The app put away with no picture in picture: the film stops, and its picture's decoder is left alone until
+        // it's back (`FilmPlayer.pictureAway`). Looked at here every second, whichever way it came to be so: the app
+        // left, picture in picture closed or never started, Play pressed from outside the app.
+        let away = isAway
+        if away != wasAway {
+            wasAway = away
+            player.pictureAway(away)
+            if !away { player.renewPicture() }
+        }
+        if away, state == .playing || state == .waiting { player.pause() }
         // The screen stays on while the film plays (this player's picture doesn't hold it on by itself).
         UIApplication.shared.isIdleTimerDisabled = state == .playing || state == .waiting
         if state != lastState {
@@ -321,8 +363,28 @@ final class PhoneOwnPlayer {
             // is this player's trouble with the film: Apple's player has it from where it stopped.
             if stream?.recentFailure != nil || stream?.refusalNow() != nil || error is URLError {
                 failed(why(error))
+            } else if Self.openedAgain[play.key].map({ Date().timeIntervalSince($0) > 300 }) ?? true {
+                // Let go of and opened again here, from just before where it stopped, as the Apple TV's does: a decoder
+                // that gave up or a device with no room is put right by that. Once in five minutes for a film; a
+                // second time so soon, Apple's player has it.
+                Self.openedAgain[play.key] = Date()
+                let from = max(0, player.time - 3)
+                Diagnostics.shared.notePlayback("\(play.title), the app’s own player: couldn’t go on at \(PhonePlayback.clock(player.time)) (\(PlayCrumb.trail(error))); let go of and opened again from \(PhonePlayback.clock(from)) [\(PlayCrumb.resources)]")
+                report()
+                present(PhonePlay(source: play.source, key: play.key, title: play.title, start: from, art: play.art, copyOf: play.copyOf))
             } else {
                 giveToApple(play, at: player.time, "couldn’t go on at \(PhonePlayback.clock(player.time))", error)
+            }
+            return
+        }
+        // The film Google sends must be the one the kept index was read from: a file saved over in Drive under the
+        // same name plays as noise from the old index. It's forgotten, and the film opened again from where it is.
+        if !checkedIndex, let index, let stream, stream.sizeNow() != nil {
+            checkedIndex = true
+            if !FilmIndex.stillRight(index, stream), case .drive(let id) = play.source {
+                Diagnostics.shared.notePlayback("\(play.title): the film has changed since its index was kept; read again")
+                FilmIndex.forget(id)
+                present(PhonePlay(source: play.source, key: play.key, title: play.title, start: player.time, art: play.art, copyOf: play.copyOf))
             }
         }
     }
@@ -368,15 +430,21 @@ final class PhoneOwnPlayer {
                 let film = self.current?.id
                 Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: 800_000_000)
-                    guard let self, self.current?.id == film, self.screen?.inPicture != true,
-                          UIApplication.shared.applicationState == .background else { return }
+                    guard let self, self.current?.id == film, self.isAway else { return }
+                    self.wasAway = true
+                    self.player?.pictureAway(true)
                     self.player?.pause()
                 }
             }
         })
         watches.append(center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
             // The picture's decoder is given the film again from where it is: what it held went with the app.
-            MainActor.assumeIsolated { self?.player?.renewPicture() }
+            MainActor.assumeIsolated {
+                guard let self, let player = self.player else { return }
+                self.wasAway = false
+                player.pictureAway(false)
+                player.renewPicture()
+            }
         })
         watches.append(center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
             let kind = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt).flatMap { AVAudioSession.InterruptionType(rawValue: $0) }
@@ -403,7 +471,7 @@ final class PhoneOwnPlayer {
         case .ended:
             guard pausedBySystem else { return }
             pausedBySystem = false
-            if mayResume { player.play() }
+            if mayResume, !isAway { player.play() }
         @unknown default:
             break
         }
@@ -450,10 +518,18 @@ final class PhoneOwnPlayer {
             }
             commands.append((command, target))
         }
-        on(center.playCommand) { player, _ in player.play() }
+        // (Play from the Lock Screen or an AirPod with the app put away and no picture in picture does nothing: the
+        // picture can't be shown there.)
+        on(center.playCommand) { [weak self] player, _ in
+            if self?.isAway != true { player.play() }
+        }
         on(center.pauseCommand) { player, _ in player.pause() }
-        on(center.togglePlayPauseCommand) { player, _ in
-            if player.state == .paused || player.state == .ended { player.play() } else { player.pause() }
+        on(center.togglePlayPauseCommand) { [weak self] player, _ in
+            if player.state == .paused || player.state == .ended {
+                if self?.isAway != true { player.play() }
+            } else {
+                player.pause()
+            }
         }
         on(center.changePlaybackPositionCommand) { player, event in
             if let to = (event as? MPChangePlaybackPositionCommandEvent)?.positionTime { player.seek(to: to) }
@@ -797,6 +873,18 @@ final class PhoneFilmScreen: UIViewController {
         if isViewLoaded, !shown { posterView.image = image }
     }
 
+    /// Closes without a word (another player, or another film, takes over): once it has finished coming up, if it's
+    /// still on its way (a screen can't be taken down while it's being put up, and stayed behind the next player).
+    func closeQuietly() {
+        if isBeingPresented, let coming = transitionCoordinator {
+            coming.animate(alongsideTransition: nil) { [weak self] _ in
+                self?.dismiss(animated: false)
+            }
+        } else if presentingViewController != nil {
+            dismiss(animated: false)
+        }
+    }
+
     /// Says why the film can't play, over the screen; OK closes it.
     func fail(_ title: String, _ words: String) {
         guard presentedViewController == nil else { return }
@@ -829,6 +917,9 @@ final class PhoneFilmScreen: UIViewController {
             playButton.setImage(UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 46, weight: .semibold)), for: .normal)
             // The small window's own play button follows.
             pip?.invalidatePlaybackState()
+            // Stopped without anyone touching the screen (the iPad locked, headphones pulled out, a call): its controls
+            // show, and stay while it's stopped. A still picture with nothing over it looked like a film that had frozen.
+            if !playing, shown, controls.alpha == 0, state == .paused { showControls(true) }
         }
         let length = player.length
         guard !scrubbing else { return }
@@ -1033,7 +1124,11 @@ extension PhoneFilmScreen: AVPictureInPictureControllerDelegate {
 
     nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
                                                 failedToStartPictureInPictureWithError error: Error) {
-        MainActor.assumeIsolated { inPicture = false }
+        MainActor.assumeIsolated {
+            inPicture = false
+            // (It never started, with the app already put away: the film stops, as when its small window is closed.)
+            if UIApplication.shared.applicationState == .background { player?.pause() }
+        }
     }
 
     /// Brought back from its small window: the screen is still up under it.

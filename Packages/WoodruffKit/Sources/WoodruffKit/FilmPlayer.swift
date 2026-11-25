@@ -279,6 +279,8 @@ public final class FilmPlayer: @unchecked Sendable {
     private let pictureClock = AVSampleBufferRenderSynchronizer()
     /// How fast both clocks run while the film plays (`speed`): 1 unless asked otherwise.
     private var speedNow: Float = 1
+    /// The picture can't be shown just now (`pictureAway`).
+    private var pictureIsAway = false
     /// How far ahead of the sound the picture is shown (seconds; negative: behind), as the family set it (the Sound
     /// menu's Sound Timing, `soundTiming`): a TV that takes a moment over each picture puts it behind the sound.
     private var pictureLead = CMTime.zero
@@ -729,6 +731,13 @@ public final class FilmPlayer: @unchecked Sendable {
             self.stepCheckedAt = Date()
             self.pictureOffAverage = 0
         }
+    }
+
+    /// The picture can't be shown just now: an iPhone or iPad's app put away with no picture in picture, where its
+    /// decoder isn't let work. Its decoder isn't started afresh meanwhile: each try would fail and count against the
+    /// film, and six in a row end it. `renewPicture` gives it the film again once the picture is back.
+    public func pictureAway(_ away: Bool) {
+        queue.async { self.pictureIsAway = away }
     }
 
     /// The sound off, or on again (the Mac's film check plays in silence).
@@ -1361,7 +1370,7 @@ public final class FilmPlayer: @unchecked Sendable {
         var broken: [Pipe] = []
         var picture = 0, sound = 0
         var said: String?
-        if let renderer = pictureRenderer, let pipe = picturePipe,
+        if !pictureIsAway, let renderer = pictureRenderer, let pipe = picturePipe,
            renderer.requiresFlushToResumeDecoding || renderer.status == .failed {
             broken.append(pipe)
             picture = 1
