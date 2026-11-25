@@ -637,6 +637,7 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
     /// screen.
     private func toOwnPlayer(_ play: PhonePlay, at seconds: Double, asks: Int?, why: String) -> Bool {
         guard case .drive = play.source, play.key.hasPrefix("drive:") else { return false }
+        guard !handingOver else { return true }
         let far = farBefore + (stream?.farAsksNow() ?? 0)
         let twoPlaces = far >= max(1, asks ?? 20)
         let sound = stream?.soundNow() == true
@@ -668,11 +669,14 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         Diagnostics.shared.notePlayback("\(play.title): Apple’s player \(what) (\(why) at \(PhonePlayback.clock(place))); it goes on in the app’s own player, and starts there from now on; the stream: \(stream?.askedNow() ?? "none")")
         // Once this look at the film is over (it's made from inside Apple's player's own watching of it). On an
         // iPhone or iPad with the sound, the subtitles and the speed chosen here, as far as the film has them there.
+        handingOver = true
         #if os(iOS)
-        let item = player?.currentItem
+        let item = player?.currentItem, from = player
         let speed = player.map { Double($0.rate > 0 ? $0.rate : $0.defaultRate) } ?? 1
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
             let chosen = await PhonePlayback.choices(of: item, speed: speed > 0 ? speed : 1)
+            // (Closed by someone, or another film started, in that moment: nothing to hand over.)
+            guard let self, self.player === from, self.current?.id == play.id else { return }
             PhoneOwnPlayer.handOver(on, chosen)
         }
         #else
@@ -768,6 +772,8 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
     /// It became one of the app's own player's films while in picture in picture (where it can't change players):
     /// it goes there as soon as it's back on the screen.
     private var owedToOwnPlayer = false
+    /// The film is on its way to the app's own player (what's chosen here is being read for it): not sent twice.
+    private var handingOver = false
     #if os(tvOS)
     /// Apple TV: what the player's title and info panel say about the film in words (`describe`), and its picture once
     /// that has come (`artwork`). Together they are `metadata`, whichever comes first.
@@ -1364,6 +1370,7 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         lastPlace = play.start > 5 ? play.start : 0
         failedWords = nil
         owedToOwnPlayer = false
+        handingOver = false
         freezeWatch = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
@@ -1763,6 +1770,7 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         reopenPlace = nil
         failedWords = nil
         owedToOwnPlayer = false
+        handingOver = false
         if let w = gaveUpWatch { NotificationCenter.default.removeObserver(w) }
         gaveUpWatch = nil
         statusWatch?.invalidate()
