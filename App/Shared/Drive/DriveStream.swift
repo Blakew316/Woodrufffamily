@@ -427,6 +427,8 @@ private final class StreamNotes: @unchecked Sendable {
     func gave(_ bytes: Int64) { lock.lock(); handed += bytes; owedSince = nil; lock.unlock() }
     /// Something the player asked for isn't held: it waits for Google (from now, unless it already was).
     func owing() { lock.lock(); if owedSince == nil { owedSince = Date() }; lock.unlock() }
+    /// Nothing the player is asking for is waiting for Google any more (it let the request go, say).
+    func settled() { lock.lock(); owedSince = nil; lock.unlock() }
     /// How long the player has been waiting for Google with nothing handed to it (0: it isn't).
     var owedFor: Double { lock.lock(); defer { lock.unlock() }; return owedSince.map { Date().timeIntervalSince($0) } ?? 0 }
     func keeping(_ bytes: Int64) { lock.lock(); most = max(most, bytes); lock.unlock() }
@@ -754,6 +756,16 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         }
         wants.removeAll { $0.request === loadingRequest }
         rank()
+        settle()
+    }
+
+    /// Whether anything asked of the stream is waiting for a part that isn't held; when nothing is, the player is
+    /// owed nothing (`StreamNotes.owing`). Looked at whenever a request goes away without being answered: one the
+    /// player dropped while it waited left the film looking as if it waited on Google for ever, and a film Apple's
+    /// player had stopped on by itself was taken for one the connection had failed.
+    private func settle() {
+        let waiting = wants.contains { piece(holding: $0.at) == nil } || reads.contains { piece(holding: $0.at) == nil }
+        if !waiting { notes.settled() }
     }
 
     /// A request of the player's is over (dropped, answered in full or failed): where it had got to stays a place
@@ -858,6 +870,7 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
     func forgetReads() {
         reads = []
         lanes = [:]
+        settle()
     }
 
     /// The app's own player has stopped reading with [lane] (its subtitles turned off, say): what that reader asked
@@ -865,6 +878,7 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
     func done(lane: Int) {
         reads.removeAll { $0.lane == lane }
         lanes[lane] = nil
+        settle()
     }
 
     /// Apple's reader has done what it was for (it read the file's index, which the app's own player now keeps):
@@ -876,6 +890,7 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         for want in all where !want.request.isCancelled && !want.request.isFinished {
             want.request.finishLoading(with: URLError(.cancelled))
         }
+        settle()
     }
 
     /// What the player is waiting for, in words, for the Macs' log when the film stops to wait: where each of its
@@ -979,6 +994,7 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         guard reads.contains(where: { $0 === read }) else { return }
         reads.removeAll { $0 === read }
         failure.set(error)
+        settle()
         read.then(.failure(error))
     }
 
@@ -1142,6 +1158,7 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
     private func forget(_ want: Want) {
         if wants.contains(where: { $0 === want }) { remember(want.at) }
         wants.removeAll { $0 === want }
+        settle()
     }
 
     // MARK: Google
