@@ -237,6 +237,9 @@ struct WoodruffApp: App {
                     CameraShare.shared.start()
                     // A film played by the app itself, when it was opened with -filmCheck (see `FilmCheck`).
                     FilmCheck.startIfAsked()
+                    // A film played in the film window by the app itself, when it was opened with -macFilmCheck (see
+                    // `MacFilmCheck`).
+                    MacFilmCheck.startIfAsked()
                     // Pictures of its own window, when it was opened with -macSnapshot (see `MacSnapshot`).
                     MacSnapshot.startIfAsked()
                     #endif
@@ -1396,7 +1399,7 @@ enum SpaceKey {
                   !(window.firstResponder is NSText) else { return e }
             // A film playing here, and its window (or Apple's full screen for it) has the keyboard, not Woodruff's
             // own: Space goes on to the player, which pauses the film. (It paused the TV instead.)
-            if MacPlayer.shared.isOpen, window !== MainWindow.current { return e }
+            if MacPlayer.shared.isOpen || MacOwnPlayer.shared.isOpen, window !== MainWindow.current { return e }
             // In the middle of a name typed into a list: the list's.
             if window.firstResponder is NSTableView, Date().timeIntervalSince(typedInList) < 1 {
                 typedInList = Date()

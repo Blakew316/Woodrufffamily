@@ -97,6 +97,14 @@ enum MacSnapshot {
         }
     }
 
+    /// A picture of [window]: as the system draws it when that can be had, else its layers drawn by the app itself
+    /// (text, pictures and shapes; no glass, materials or film picture). And which of the two it is, in words.
+    static func picture(of window: NSWindow) -> (picture: CGImage, how: String)? {
+        if let served = serverPicture(window), !blank(served) { return (served, "as the system draws it") }
+        if let drawn = layerPicture(window) { return (drawn, "drawn in the app: no glass, materials or film picture") }
+        return nil
+    }
+
     /// What a picture drawn by the app can't show (its glass and some controls come out blank): the main window's
     /// toolbar items, the search fields in it, and every window the app is showing.
     private static func facts(_ name: String) -> [String] {

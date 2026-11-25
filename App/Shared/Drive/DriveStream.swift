@@ -542,7 +542,9 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
     /// pieces behind); nil when the device's cache folder can't be used.
     private static let filmsFolder: URL? = {
         guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
-        let dir = caches.appendingPathComponent("FilmPieces", isDirectory: true)
+        // (A film check's copy of the app has a folder of its own: emptying the family's would take the pieces from
+        // under a film playing in the app itself.)
+        let dir = caches.appendingPathComponent(GoogleDrive.checkURL == nil ? "FilmPieces" : "FilmPiecesCheck", isDirectory: true)
         try? FileManager.default.removeItem(at: dir)
         do { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) } catch { return nil }
         return dir

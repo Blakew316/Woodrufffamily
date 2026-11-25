@@ -1830,10 +1830,14 @@ final class MacPlayer: NSObject, NSWindowDelegate {
     private var stoppedItself = false
     /// Someone paused the film: it stays paused whatever is done for it meanwhile.
     private var pausedBySomeone = false
-    /// What the streams let go of when the film was opened again had brought (each new one counts from nothing).
+    /// What the streams let go of when the film was opened again had brought, and had counted of requests made while
+    /// the player read two places far apart (each new one counts from nothing).
     private var broughtBefore: Int64 = 0
+    private var farBefore = 0
     /// Where the film last was while it was open: where it's opened again from when its player can't say.
     private var lastPlace: Double = 0
+    /// Times the film has stopped to wait with nothing owed to it, on a connection well faster than the film.
+    private var idleStalls = 0
 
     /// The film stopping: by the system or by its player (written in the Macs' log with why,
     /// `PhonePlayback.systemPause`), or paused by someone.
@@ -1868,6 +1872,16 @@ final class MacPlayer: NSObject, NSWindowDelegate {
                 guard let self, self.player === p else { return }
                 self.stalls += 1
                 PhonePlayback.noteStall(play.title, at: p.currentTime().seconds, count: self.stalls, stream: self.stream)
+                // Stopped to wait with everything it asked for already handed to it, on a connection twice as fast
+                // as the film or more: it's Apple's player that can't keep this film going. The third such stop in
+                // a viewing, the app's own player has it (as on an iPhone or iPad).
+                guard self.begun, let s = self.stream, !s.owingNow(), s.recentFailure == nil,
+                      let r = PhonePlayback.rates(s, p.currentItem), r.fastest >= r.needs * 2 else { return }
+                self.idleStalls += 1
+                if self.idleStalls >= 3 {
+                    _ = self.toOwnPlayer(play, at: p.currentTime().seconds, asks: nil,
+                                         why: "stopped to wait \(self.idleStalls) times with nothing owed to it")
+                }
             }
         }
         if let w = gaveUpWatch { NotificationCenter.default.removeObserver(w) }
@@ -1882,11 +1896,38 @@ final class MacPlayer: NSObject, NSWindowDelegate {
         }
     }
 
+    /// The film goes on in the app's own player (`MacOwnPlayer`), from [seconds] in, when Apple's player can't be
+    /// trusted with it, and starts there from now on: it's reading the film from two places far apart at once
+    /// ([asks] requests or more made while it did, over every stream this viewing has had), or ([asks] nil) it has
+    /// frozen or failed with the stream sound. False (nothing done) for a film that isn't from Drive, for one the
+    /// app's own player couldn't play a moment ago, and for one that stopped while the connection or Google was
+    /// failing (opened again here instead).
+    private func toOwnPlayer(_ play: PhonePlay, at seconds: Double, asks: Int?, why: String) -> Bool {
+        guard case .drive = play.source, play.key.hasPrefix("drive:") else { return false }
+        let far = farBefore + (stream?.farAsksNow() ?? 0)
+        let twoPlaces = far >= max(1, asks ?? 20)
+        let sound = stream?.recentFailure == nil && stream?.refusalNow() == nil && stream?.waitingOnGoogleNow() != true
+        guard twoPlaces || (asks == nil && sound), !MacOwnPlayer.hasGivenUp(on: play.key) else { return false }
+        MacOwnPlayer.remember(play.key)
+        var on = play
+        on.start = seconds.isFinite && seconds > 0 ? seconds : play.start
+        let what = twoPlaces ? "is reading it from two places at once" : "has stopped"
+        Diagnostics.shared.notePlayback("\(play.title): Apple’s player \(what) (\(why) at \(PhonePlayback.clock(on.start))); it goes on in the app’s own player, and starts there from now on; the stream: \(stream?.askedNow() ?? "none")")
+        // Once this look at the film is over.
+        Task { @MainActor in MacOwnPlayer.handOver(on) }
+        return true
+    }
+
+    /// Closes the film showing here, without a word (the app's own player takes over).
+    func closeForAnother() {
+        window?.close()
+    }
+
     /// One look at a film that has started, and what to do about it (`FilmFreeze`): nothing, tell it to play (its
     /// next part is in hand and it stands still), open it again where it is (nothing has moved or arrived for
     /// twenty seconds, or its item has failed), or say why it can't go on. Not a film someone paused, one at its end
     /// or one playing on another screen. [opened]: the item is open and has been taken to its place.
-    private func look(_ p: AVPlayer, _ item: AVPlayerItem, opened: Bool) -> (step: FilmFreeze.Step, at: Double) {
+    private func look(_ p: AVPlayer, _ item: AVPlayerItem, opened: Bool) -> (step: FilmFreeze.Step, at: Double, wants: Bool) {
         let broken = item.status == .failed
         let at = p.currentTime().seconds
         let found = opened && !broken && at.isFinite
@@ -1905,7 +1946,7 @@ final class MacPlayer: NSObject, NSWindowDelegate {
         // (The Mac's uptime stands still while it sleeps: a film on a sleeping Mac isn't taken for a frozen one.)
         let now = FilmFreeze.Look(at: ProcessInfo.processInfo.systemUptime, position: position, loaded: loaded,
                                   bytes: broughtBefore + (stream?.broughtNow() ?? 0), wantsToPlay: wants, failed: broken)
-        return (freeze.look(now), position)
+        return (freeze.look(now), position, wants)
     }
 
     /// Opens the film again at [seconds] in the window that's up, [playing] (or paused there, for one someone had
@@ -1918,6 +1959,7 @@ final class MacPlayer: NSObject, NSWindowDelegate {
             next = AVPlayerItem(url: u)
         case .drive(let id):
             broughtBefore += stream?.broughtNow() ?? 0
+            farBefore += stream?.farAsksNow() ?? 0
             let s = DriveStream(fileID: id, name: play.title)
             stream = s
             next = AVPlayerItem(asset: s.asset())
@@ -1939,10 +1981,11 @@ final class MacPlayer: NSObject, NSWindowDelegate {
 
     func present(_ play: PhonePlay) {
         window?.close()
+        MacOwnPlayer.shared.closeForAnother()
         current = play
         // An episode's season, listed as it starts (from Continue Watching it plays without its show's page): the one
         // after it then goes in Continue Watching as this one ends, on every device (`DriveLibrary.listSeason`).
-        Task { await DriveLibrary.shared.listSeason(of: play.key) }
+        if !MacFilmCheck.on { Task { await DriveLibrary.shared.listSeason(of: play.key) } }
         let item: AVPlayerItem
         switch play.source {
         case .url(let u):
@@ -1958,9 +2001,12 @@ final class MacPlayer: NSObject, NSWindowDelegate {
         PhonePlayback.seekAhead(p, play)
         stalls = 0
         freeze = FilmFreeze(reopensAtMost: Self.reopensAtMost)
+        checkStuck = false
         stoppedItself = false
         pausedBySomeone = false
         broughtBefore = 0
+        farBefore = 0
+        idleStalls = 0
         lastPlace = play.start > 5 ? play.start : 0
         watchStalls(item, p, play)
         watchPauses(p, play)
@@ -2044,6 +2090,10 @@ final class MacPlayer: NSObject, NSWindowDelegate {
                         return
                     }
                     failedWords = words
+                    // With the stream sound it's the player that failed: the app's own player has the film from where
+                    // it was (not one someone has paused: it would start playing there).
+                    if !self.pausedBySomeone,
+                       self.toOwnPlayer(play, at: self.lastPlace, asks: nil, why: "couldn’t go on, \(PhonePlayback.errorTrail(item))") { return }
                 }
                 if !opened, item.status == .readyToPlay {
                     opened = true
@@ -2071,18 +2121,33 @@ final class MacPlayer: NSObject, NSWindowDelegate {
                 }
                 turn += 1
                 if self.begun, turn % 2 == 0 {
+                    if self.checkStuck, p.rate != 0 || !self.stoppedItself {
+                        p.pause()
+                        self.stoppedItself = true
+                    }
                     let broken = item.status == .failed
                     let seen = self.look(p, item, opened: opened)
                     let place = PhonePlayback.clock(seen.at)
+                    // Seen reading from two places far apart: to the app's own player before it stops, not after.
+                    if seen.wants, !broken, self.toOwnPlayer(play, at: seen.at, asks: 60, why: "seen as it played") { return }
                     switch seen.step {
                     case .none:
-                        break
+                        // Standing still a while: fewer requests made from two places are enough.
+                        if self.freeze.still >= self.freeze.nudgeAfter, !broken,
+                           self.toOwnPlayer(play, at: seen.at, asks: 20, why: "standing still") { return }
                     case .nudge:
+                        if self.toOwnPlayer(play, at: seen.at, asks: 20, why: "standing still") { return }
                         // Waiting until it has enough of the film to play without stopping, and it hasn't: left to.
                         if p.reasonForWaitingToPlay == .toMinimizeStalls, !item.isPlaybackLikelyToKeepUp, !item.isPlaybackBufferFull { break }
+                        if self.checkStuck { break }
                         Diagnostics.shared.notePlayback("\(play.title): still at \(place) with its next part in hand (\(Self.standing(p))): told to play")
                         p.playImmediately(atRate: p.defaultRate > 0 ? p.defaultRate : 1)
                     case .reopen:
+                        playWhenOpen = !(broken && self.pausedBySomeone)
+                        // The app's own player has it, rather than Apple's again (which opens it again only when
+                        // that one can't).
+                        if playWhenOpen, self.toOwnPlayer(play, at: seen.at, asks: nil,
+                                                          why: broken ? "couldn’t go on" : "frozen, \(Self.standing(p))") { return }
                         let head = "\(play.title): \(broken ? "couldn’t go on" : "frozen") at \(place) (\(Self.standing(p)); the player said \(PhonePlayback.errorTrail(item)))"
                         let tail = "; opened again there (time \(self.freeze.reopens))"
                         // What the stream was waiting for, asked before it's let go.
@@ -2091,7 +2156,6 @@ final class MacPlayer: NSObject, NSWindowDelegate {
                         } else {
                             Diagnostics.shared.notePlayback(head + ", from the TV" + tail)
                         }
-                        playWhenOpen = !(broken && self.pausedBySomeone)
                         old = item
                         play.start = seen.at.isFinite ? max(0, seen.at) : 0
                         item = self.reopen(p, play, at: play.start, playing: playWhenOpen)
@@ -2115,6 +2179,46 @@ final class MacPlayer: NSObject, NSWindowDelegate {
         case .playing: return "playing"
         case .paused: return "stopped by the player"
         default: return "waiting: " + (p.reasonForWaitingToPlay?.rawValue ?? "no reason given")
+        }
+    }
+
+    // MARK: The film check
+
+    /// The film check is holding the film still, as a player that has stopped by itself would (`checkDo`).
+    private var checkStuck = false
+
+    /// The film's window, for a picture of it (`MacFilmCheck`).
+    var checkWindow: NSWindow? { window }
+
+    /// The film check's line (`MacFilmCheck`): where the film is, how the player stands and what its stream has
+    /// asked for.
+    var checkLine: String? {
+        guard let p = player, current != nil else { return nil }
+        let item = p.currentItem
+        let at = p.currentTime().seconds
+        var loaded = at
+        for value in item?.loadedTimeRanges ?? [] {
+            let range = value.timeRangeValue
+            let from = range.start.seconds, to = range.end.seconds
+            if from.isFinite, to.isFinite, from <= at + 1, to > loaded { loaded = to }
+        }
+        let status = item.map { $0.status == .readyToPlay ? "open" : $0.status == .failed ? "failed" : "opening" } ?? "no item"
+        return "Apple’s player at \(PhonePlayback.clock(at)) (\(Self.standing(p)), \(status), loaded to \(PhonePlayback.clock(loaded))); "
+            + "opened again \(freeze.reopens) times; stream: " + (stream?.askedNow() ?? "none")
+    }
+
+    /// Something the film check does to the film, as someone watching would.
+    func checkDo(_ what: String, _ value: Double?) {
+        guard let p = player else { return }
+        switch what {
+        case "seek": if let value { p.seek(to: CMTime(seconds: value, preferredTimescale: 600)) }
+        case "pause": p.pause()
+        case "play": p.play()
+        case "close": window?.close()
+        case "handover": if let play = current { _ = toOwnPlayer(play, at: p.currentTime().seconds, asks: nil, why: "asked by the film check") }
+        // Held still from here on, the way a player that stopped by itself stands: its stream sound, nothing moving.
+        case "stick": checkStuck = true
+        default: break
         }
     }
 
@@ -2161,7 +2265,8 @@ final class MacPlayer: NSObject, NSWindowDelegate {
     }
 
     private func report() {
-        guard begun, let play = current, let p = player else { return }
+        // (Nothing of a film check's film is kept.)
+        guard begun, !MacFilmCheck.on, let play = current, let p = player else { return }
         let pos = p.currentTime().seconds, dur = p.currentItem?.duration.seconds ?? 0
         guard pos.isFinite, pos > 0 else { return }
         DriveLibrary.shared.played(play.key, title: play.title, pos: pos * 1000, dur: dur.isFinite ? dur * 1000 : 0)
@@ -2214,11 +2319,13 @@ final class MacPlayer: NSObject, NSWindowDelegate {
             let needs = PhonePlayback.rates(s, player?.currentItem).map { String(format: ", the film needs %.0f Mb/s", $0.needs) } ?? ""
             Diagnostics.shared.notePlayback("\(play.title) via request by request: asked Google for \(s.askedNow())\(needs)")
         }
-        // Queued, not waited for, as on iPhone: the window froze as it closed while the whole library was written.
-        DriveLibrary.shared.flush(wait: false)
-        // Watch shows where it was left off at once.
-        DriveLibrary.shared.playStopped()
-        Task { await DriveLibrary.shared.sync() }
+        if !MacFilmCheck.on {
+            // Queued, not waited for, as on iPhone: the window froze as it closed while the whole library was written.
+            DriveLibrary.shared.flush(wait: false)
+            // Watch shows where it was left off at once.
+            DriveLibrary.shared.playStopped()
+            Task { await DriveLibrary.shared.sync() }
+        }
         watch?.cancel(); watch = nil
         if let w = stallWatch { NotificationCenter.default.removeObserver(w) }
         stallWatch = nil

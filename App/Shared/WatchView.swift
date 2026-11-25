@@ -1891,8 +1891,9 @@ enum PlayRouter {
             // (In the app's own player when it's a film Apple's player has been seen reading from two places.)
             PhoneOwnPlayer.start(p)
             #else
-            // In a player window of its own, straight away (it opens over the title's page).
-            MacPlayer.shared.present(p)
+            // In a player window of its own, straight away (it opens over the title's page): the app's own player's
+            // when it's a film Apple's player has handed over on this Mac.
+            MacOwnPlayer.start(p)
             #endif
             return true
         }

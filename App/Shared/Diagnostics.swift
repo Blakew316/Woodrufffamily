@@ -120,6 +120,12 @@ final class Diagnostics: NSObject {
             return
         }
         #endif
+        #if os(macOS)
+        if MacFilmCheck.on {
+            MacFilmCheck.say("PLAYBACK " + detail)
+            return
+        }
+        #endif
         // (Not from a picture run's sample data: its lines went into the family's log under a made-up device.)
         guard !Demo.isOn else { return }
         add([Report(at: Date().timeIntervalSince1970, kind: "Playback", build: AppBuild.label, detail: detail)])
