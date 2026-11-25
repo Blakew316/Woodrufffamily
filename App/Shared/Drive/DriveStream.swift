@@ -710,7 +710,18 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
     /// Failures worth asking again for (the connection, not the file).
     private static let transient: Set<URLError.Code> = [.timedOut, .networkConnectionLost, .cannotConnectToHost,
                                                          .dnsLookupFailed, .cannotFindHost, .secureConnectionFailed,
-                                                         .notConnectedToInternet]
+                                                         .notConnectedToInternet, .badServerResponse, .cannotParseResponse,
+                                                         .dataNotAllowed]
+    /// Whether [error] is the connection's, worth asking again for, in whichever form it's reported: URLSession's own
+    /// kind, or the system's underneath handed up as it is (a socket that went away while the app or the device was
+    /// put away comes as NSPOSIXErrorDomain 53 or 57 on the first transfer after, a stream the server reset as 54 or
+    /// 100). Those got none of a piece's tries, and the app's own player stopped on them.
+    private static func passes(_ error: Error?) -> Bool {
+        guard let error else { return false }
+        if let e = error as? URLError { return transient.contains(e.code) }
+        let domain = (error as NSError).domain
+        return domain == NSPOSIXErrorDomain || domain == "kCFErrorDomainCFNetwork"
+    }
     /// Times a piece is asked for again after the connection failed, with nothing of it arriving in between: about half
     /// a minute in all (`again` waits 0.5, 1, 2, 4 s and then 5 s each time). Three, half a second apart, were over
     /// before an iPad waking with a film paused had its Wi‑Fi back, and the film stopped with "No connection".
@@ -1216,8 +1227,7 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
                     // three at most, a MacBook opened after an hour with a film paused had about six seconds for its
                     // Wi‑Fi to be back, and none if the transfer under way had already failed three times.
                     // (Or Google's sign-in service in trouble for a moment: the same.)
-                    let passing = (error as? URLError).map { Loader.transient.contains($0.code) || $0.code == .notConnectedToInternet }
-                        ?? ((error as? GoogleDrive.Failure)?.mayPass ?? false)
+                    let passing = (error as? GoogleDrive.Failure)?.mayPass ?? Loader.passes(error)
                     let again = passing && piece.tokenTries < Loader.connectionTries
                     // (Written down the first time and the last, not nine times over.)
                     if !again || piece.tokenTries == 0 {
@@ -1347,12 +1357,19 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         }
         // A slow or dropped connection (Google slow to start deep inside a big film, the Wi‑Fi hiccuping): what's
         // left of it is asked for again, instead of the film stopping with a timeout.
-        if let e = error as? URLError, Loader.transient.contains(e.code), piece.attempts < Loader.connectionTries {
+        if Loader.passes(error), piece.attempts < Loader.connectionTries {
             piece.attempts += 1
             again(piece, after: min(5, 0.5 * pow(2, Double(piece.attempts - 1))))
             return
         }
-        if let error { gaveUp(piece, error); return }
+        if let error {
+            // (Told on as the connection's, when it was but came in the system's own form: the app's own player asks
+            // again for those.)
+            let told: Error = error is URLError || !Loader.passes(error)
+                ? error : URLError(.networkConnectionLost, userInfo: [NSUnderlyingErrorKey: error])
+            gaveUp(piece, told)
+            return
+        }
         arrived(piece)
     }
 
