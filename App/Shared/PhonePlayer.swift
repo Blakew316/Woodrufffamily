@@ -515,6 +515,8 @@ final class PhonePlayback {
 @MainActor
 enum PlayCrumb {
     private static let key = "playing.crumb"
+    /// The last run's note has been looked for (`reportLast`).
+    private static var reported = false
 
     static func note(_ title: String, _ stage: String, detail: String = "") {
         let crumb: [String: Any] = ["title": title, "stage": stage, "detail": detail, "at": Date().timeIntervalSince1970,
@@ -564,7 +566,13 @@ enum PlayCrumb {
     #endif
 
     /// At launch: what the app was playing when it last ended without the film being closed, if it was.
+    /// Once for each time the app runs. The Apple TV asks from its first screen's start-up, which runs again each
+    /// time that screen comes back from under a player: a film handed from Apple's player to the app's own then had
+    /// its fresh note taken a second later for one left by a run that had ended. It was reported as that and removed,
+    /// and for up to ten seconds the Mac Studio's updater saw no film open on that Apple TV.
     static func reportLast() {
+        guard !reported else { return }
+        reported = true
         guard let c = UserDefaults.standard.dictionary(forKey: key) else { return }
         clear()
         let title = c["title"] as? String ?? "a film", stage = c["stage"] as? String ?? "playing"
