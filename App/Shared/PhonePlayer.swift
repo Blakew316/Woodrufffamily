@@ -943,6 +943,11 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         stream?.shrink()
         item?.preferredForwardBufferDuration = 15
         crumb()
+        // In the Macs' log (the first few): a film that stops soon after one of these, or as its minute ahead comes
+        // back two minutes on, shows it there.
+        if memoryWarnings <= 3, let play = current {
+            Diagnostics.shared.notePlayback("\(play.title): memory warning at \(PhonePlayback.clock(p.currentTime().seconds)) (\(PlayCrumb.memoryLeft)): a quarter of a minute kept ahead")
+        }
         // Two minutes with no more warnings: the minute ahead again. (Kept at a quarter of one for the rest of the
         // film, a passing warning left a big film stopping to wait whenever Google was slow for a moment.)
         roomBack?.cancel()
@@ -951,6 +956,9 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
             guard let self, !Task.isCancelled, self.player === p else { return }
             self.stream?.grow()
             if self.begun, let now = self.item { PhonePlayback.playing(now) }
+            if let play = self.current {
+                Diagnostics.shared.notePlayback("\(play.title): two minutes without a memory warning at \(PhonePlayback.clock(p.currentTime().seconds)): a minute kept ahead again")
+            }
         }
     }
 
@@ -1140,6 +1148,7 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
     /// new stream, so whatever the old ones were stuck on goes with them. If it can't be opened, that is said the way
     /// any film that can't be is (`watch`).
     private func reopen(_ p: AVPlayer, _ play: PhonePlay, at seconds: Double) {
+        let old = p.currentItem
         let next: AVPlayerItem
         switch play.source {
         case .url(let u):
@@ -1171,6 +1180,25 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
             guard let self, self.player === p, p.currentItem === next, next.status == .readyToPlay else { return }
             await PhonePlayback.toResumePoint(p, on)
             if self.reopenPlace == place { self.reopenPlace = nil }
+            // The sound and the subtitles chosen in the player, as they were (a new item starts with its own).
+            if let old { await Self.carryChoices(from: old, to: next) }
+        }
+    }
+
+    /// The sound track and the subtitles picked on [old], picked on [next]: the same language and name. Subtitles
+    /// turned off stay off.
+    private static func carryChoices(from old: AVPlayerItem, to next: AVPlayerItem) async {
+        for kind in [AVMediaCharacteristic.audible, AVMediaCharacteristic.legible] {
+            guard let before = try? await old.asset.loadMediaSelectionGroup(for: kind),
+                  let after = try? await next.asset.loadMediaSelectionGroup(for: kind) else { continue }
+            guard let had = old.currentMediaSelection.selectedMediaOption(in: before) else {
+                if kind == .legible, after.allowsEmptySelection { next.select(nil, in: after) }
+                continue
+            }
+            let same = after.options.first {
+                $0.mediaType == had.mediaType && $0.extendedLanguageTag == had.extendedLanguageTag && $0.displayName == had.displayName
+            }
+            if let same { next.select(same, in: after) }
         }
     }
     #endif
