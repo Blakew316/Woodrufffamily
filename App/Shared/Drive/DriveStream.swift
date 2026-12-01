@@ -573,10 +573,7 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         do { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) } catch { return nil }
         return dir
     }
-    /// How long a place the player has let go of still counts as one it reads from (it asks again from nearly the
-    /// same place a moment later), how far behind a place still counts as where it is, and how close together two
-    /// places are one.
-    private static let placeLife: TimeInterval = 30
+    /// How far behind a place still counts as where it is, and how close together two places are one.
     private static let behind: Int64 = 8 << 20
     private static let near: Int64 = 16 << 20
     /// How much of what's kept is handed to the player at a time.
@@ -720,8 +717,8 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
     /// in memory, as they did.
     private let folder: URL? = Loader.newFolder()
     private var filing = true
-    /// Where the player's requests had got to when it let go of them, lately.
-    private var lately: [(at: Int64, seen: Date)] = []
+    /// Where the player's requests had got to when it let go of them, lately (`StreamPlaces`: half a minute at most).
+    private var lately = StreamPlaces(life: 30, near: Loader.near)
     /// Nothing is asked ahead until then: Google refused a piece (`ahead`).
     private var quietUntil = Date.distantPast
 
@@ -764,7 +761,7 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         wants = []
         reads = []
         lanes = [:]
-        lately = []
+        lately.clear()
         // The film is over: its pieces' files go.
         filing = false
         if let gone = folder { Loader.disk.async { try? FileManager.default.removeItem(at: gone) } }
@@ -793,7 +790,7 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
     /// always asks again from the same place, or a little before it, a moment later.
     func resourceLoader(_ resourceLoader: AVAssetResourceLoader, didCancel loadingRequest: AVAssetResourceLoadingRequest) {
         if let want = wants.first(where: { $0.request === loadingRequest }) {
-            remember(want.at)
+            remember(want)
             notes.playerDropped()
         }
         wants.removeAll { $0.request === loadingRequest }
@@ -828,20 +825,15 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
     }
 
     /// A request of the player's is over (dropped, answered in full or failed): where it had got to stays a place
-    /// the film is read from for a while.
-    private func remember(_ at: Int64) {
-        let now = Date()
-        lately.removeAll { now.timeIntervalSince($0.seen) > Loader.placeLife || abs($0.at - at) <= Loader.near }
-        lately.append((at: at, seen: now))
-        if lately.count > 8 { lately.removeFirst(lately.count - 8) }
+    /// the film is read from for a while (not the places it read on past: `StreamPlaces`).
+    private func remember(_ want: Want) {
+        lately.letGo(from: want.request.dataRequest?.requestedOffset ?? want.at, at: want.at, now: Date().timeIntervalSince1970)
     }
 
     /// Every place the film is being read from: the player's requests, and where the ones it let go of lately had
     /// got to.
     private func readingAt() -> [Int64] {
-        let now = Date()
-        lately.removeAll { now.timeIntervalSince($0.seen) > Loader.placeLife }
-        return wants.map { $0.at } + Array(lanes.values) + lately.map { $0.at }
+        wants.map { $0.at } + Array(lanes.values) + lately.now(Date().timeIntervalSince1970)
     }
 
     /// Whether something is waiting for [piece], or reading in it: one of the player's requests, or one of the app's
@@ -871,6 +863,8 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         adopt()
         let d = req.dataRequest
         let want = Want(request: req, at: d?.requestedOffset ?? 0, end: d.flatMap(Loader.wantedEnd))
+        // It asks again from where it let go of a request, or near it: that place is this request's now.
+        lately.asked(at: want.at)
         wants.append(want)
         notes.playerAsked(at: wants.map { $0.at }, bounded: want.end != nil)
         pump(want)
@@ -989,6 +983,9 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         own = true
         let all = wants
         wants = []
+        // Nor are the places it let go of lately places the film is read from: kept for their half minute, they kept
+        // the pieces around them (its index, where it had played to) while the app's own player's next piece went.
+        lately.clear()
         for want in all where !want.request.isCancelled && !want.request.isFinished {
             want.request.finishLoading(with: URLError(.cancelled))
         }
@@ -1266,7 +1263,7 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
     }
 
     private func forget(_ want: Want) {
-        if wants.contains(where: { $0 === want }) { remember(want.at) }
+        if wants.contains(where: { $0 === want }) { remember(want) }
         wants.removeAll { $0 === want }
         settle()
     }
