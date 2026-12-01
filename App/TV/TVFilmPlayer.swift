@@ -296,6 +296,13 @@ final class OwnPlayer {
             screen.toldToPlay = true
             if screen.away || UIApplication.shared.applicationState == .background {
                 screen.left()
+            } else if screen.leftBeforePlay {
+                // Put away while it opened and back already (the app was suspended part-way, and came back before
+                // this): stopped all the same, with the controls up, unless Play has been pressed since.
+                if player.state == .paused {
+                    screen.left()
+                    screen.cameBack()
+                }
             } else {
                 player.play()
             }

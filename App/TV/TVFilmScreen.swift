@@ -247,6 +247,9 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
     private var gone = false
     /// The app has been put away with the film up (`left`): it was stopped without the controls coming up.
     private(set) var away = false
+    /// The app was put away before the film was told to play (`left` while it opened). Kept when the app comes back,
+    /// as `away` isn't: a film still opening then (the app suspended part-way) started by itself once it was ready.
+    private(set) var leftBeforePlay = false
     /// The film is held still by its player while the TV changes its picture mode (`OwnPlayer.holdThroughSwitch`).
     /// That stop is nobody's: the controls don't come up for it (they came up with a pause mark over the picture
     /// coming back), and Play/Pause meanwhile only says what's to happen once it's over (it started the film on the
@@ -838,6 +841,7 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
     /// press, it stood still for the second the leaving takes.
     func left() {
         away = true
+        if !toldToPlay { leftBeforePlay = true }
         // Held for the TV's picture mode, it stays stopped: nothing starts it again until someone does.
         holding = false
         pausedInHold = false
