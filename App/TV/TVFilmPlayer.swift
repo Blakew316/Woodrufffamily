@@ -529,8 +529,14 @@ final class OwnPlayer {
         if !heightsFollowed, player.notes.decodedChannels == 12 {
             heightsFollowed = true
             heightsKeeper.follow { [weak self] in
-                guard let state = self?.player?.state, self?.current != nil else { return nil }
-                return state == .playing || state == .waiting
+                guard let player = self?.player, self?.current != nil else { return nil }
+                let state = player.state
+                // Only while the track playing is one the app decodes with its overhead channels: with another chosen
+                // in the Audio menu (a commentary, a 5.1 mix), the output was kept in Atmos all the same, and a sound
+                // system then showed Atmos for sound with none and left its own upmix off.
+                let film = player.film
+                let decodedHere = film.sounds.first { $0.id == film.sound }?.decodedHere ?? false
+                return (state == .playing || state == .waiting) && decodedHere && player.notes.decodedChannels == 12
             }
             Diagnostics.shared.notePlayback("\(play.title): its sound is played with overhead channels; the output is kept in Dolby Atmos while it plays")
         } else if heightsFollowed {
