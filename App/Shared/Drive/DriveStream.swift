@@ -1080,9 +1080,11 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
     /// Apple's player looks at many places as it opens a film.) Sound read near the picture leaves that to the
     /// picture's reader, whose pieces hold both. Not for the subtitles or the chapters: read a little at a time, well
     /// before they're shown, they wait for a piece as well as anything (subtitles stored apart from the picture
-    /// fetched 8 MB ahead of them each time, where a few kilobytes of them were read).
+    /// fetched 8 MB ahead of them each time, where a few kilobytes of them were read). Not for a minute after Google
+    /// refused a piece, as for Apple's player (`ahead(of:)`): with Google's daily limit reached part-way, the next
+    /// piece was asked again at every read while the film played what it held, 34 times in 23 seconds.
     private func ahead(reading piece: Piece, lane: Int) {
-        guard lane == FilmLane.picture || lane == FilmLane.sound else { return }
+        guard lane == FilmLane.picture || lane == FilmLane.sound, Date() >= quietUntil else { return }
         let next = piece.limit
         guard next < (total ?? .max) else { return }
         if lane != 0, let picture = lanes[0], abs(picture - next) < Loader.nearPicture { return }
