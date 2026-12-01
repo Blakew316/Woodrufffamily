@@ -48,12 +48,40 @@ struct QRScannerView: UIViewControllerRepresentable {
         private static let notAllowed = "Woodruff isn't allowed to use the camera. Allow it in Settings → Apps → Woodruff → Camera, or paste the TV's link instead."
 
         /// Words in place of the camera.
-        private func say(_ text: String) {
+        @discardableResult
+        private func say(_ text: String) -> UILabel {
             let l = UILabel()
             l.text = text
             l.textColor = .white; l.numberOfLines = 0; l.textAlignment = .center
             l.frame = view.bounds.insetBy(dx: 24, dy: 24); l.autoresizingMask = [.flexibleWidth, .flexibleHeight]
             view.addSubview(l)
+            return l
+        }
+
+        private static let busy = "The camera is in use elsewhere just now (another app on the screen with Woodruff, or a call). Make Woodruff full screen, or paste the TV's link instead."
+        /// What's said while the camera is taken from the scanner (`cameraPaused`).
+        private var busyNote: UILabel?
+
+        /// The camera was taken from the scanner: said, in place of a picture that stood still or black and never read
+        /// anything (an iPad with another app beside Woodruff, the camera in use by another app). Not for the app put
+        /// away: nobody sees it then, and the camera comes back with the app. Told on whatever thread the camera tells.
+        @objc nonisolated private func cameraPaused(_ note: Notification) {
+            let raw = note.userInfo?[AVCaptureSessionInterruptionReasonKey] as? Int
+            guard raw.flatMap({ AVCaptureSession.InterruptionReason(rawValue: $0) }) != .videoDeviceNotAvailableInBackground else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.busyNote == nil, !self.done else { return }
+                let l = self.say(Self.busy)
+                l.backgroundColor = UIColor(white: 0, alpha: 0.6)
+                self.busyNote = l
+            }
+        }
+
+        /// The camera is the scanner's again.
+        @objc nonisolated private func cameraBack(_ note: Notification) {
+            DispatchQueue.main.async { [weak self] in
+                self?.busyNote?.removeFromSuperview()
+                self?.busyNote = nil
+            }
         }
 
         /// The camera and its picture, once it may be used.
@@ -71,6 +99,11 @@ struct QRScannerView: UIViewControllerRepresentable {
                 out.setMetadataObjectsDelegate(self, queue: .main)
                 out.metadataObjectTypes = [.qr]
             }
+            // On an iPad with another app beside Woodruff, the camera is only lent to an app that asks for it.
+            if session.isMultitaskingCameraAccessSupported { session.isMultitaskingCameraAccessEnabled = true }
+            let center = NotificationCenter.default
+            center.addObserver(self, selector: #selector(cameraPaused(_:)), name: AVCaptureSession.wasInterruptedNotification, object: session)
+            center.addObserver(self, selector: #selector(cameraBack(_:)), name: AVCaptureSession.interruptionEndedNotification, object: session)
             let p = AVCaptureVideoPreviewLayer(session: session)
             p.videoGravity = .resizeAspectFill
             view.layer.addSublayer(p)
