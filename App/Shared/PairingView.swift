@@ -47,7 +47,7 @@ struct FamilyCodePanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Join Your Family").font(.headline)
-            Text("Type the family code from another iPhone or the Mac: Settings → General → Sync Across Devices → Show Code. This device then gets the family’s TVs and settings.")
+            Text("Type the family code from another iPhone (Settings → General → Sync Across Devices) or the Mac (Settings → Sync Across Devices): choose Show Code. This device then gets the family’s TVs and settings.")
                 .font(.callout).foregroundStyle(.secondary)
             HStack {
                 TextField("Family Code", text: $codeText)
@@ -204,7 +204,16 @@ struct PairPanel: View {
     }
 
     private func pair(_ text: String) {
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        // An Apple TV's join code (its first screen): it's given the family's code, as when the iPhone's own camera
+        // opens it. Read here, it was turned away as "not a TV link".
+        if let u = URL(string: trimmed), u.scheme == "woodruff", u.host == "join" {
+            link = ""
+            note = nil
+            Task { await JoinTV.send(u, fleet: fleet) }
+            return
+        }
         guard let c = TVConnection.parse(text) else {
             note = "That isn’t a TV link. Use the link or QR code from the TV’s Phone screen; it ends in ?k=…"
             return
