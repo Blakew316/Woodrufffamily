@@ -249,7 +249,9 @@ struct ConnectPhoneCard: View {
             }
             VStack(alignment: .leading, spacing: 18) {
                 Text("Connect Your iPhone").font(.title2.bold()).foregroundStyle(.white)
-                Text("Point your iPhone’s camera at this code and open it in Woodruff. Or in Woodruff on your iPhone, go to Settings → TVs and choose Connect next to \(TVJoin.name).")
+                // (By the name the iPhone lists it under, this Apple TV's own: no setting here holds it, and "Apple TV"
+                // matched no row there.)
+                Text("Point your iPhone’s camera at this code and open it in Woodruff. Or in Woodruff on your iPhone, go to Settings → TVs and choose Connect next to this Apple TV’s name (here in Settings → General → About).")
                     .font(.headline.weight(.regular))
                     .foregroundStyle(.white.opacity(0.75))
                     .fixedSize(horizontal: false, vertical: true)
