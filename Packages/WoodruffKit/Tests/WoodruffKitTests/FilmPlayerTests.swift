@@ -876,7 +876,7 @@ extension FilmPlayerTests {
         XCTAssertEqual(shapes.filter { $0.channels == 12 }.reduce(0) { $0 + $1.frames }, 45 * 480)
         XCTAssertEqual(shapes.filter { $0.channels == 8 }.reduce(0) { $0 + $1.frames }, 55 * 480)
         // The larger shape all comes first.
-        XCTAssertEqual(shapes.map(\.channels), shapes.map(\.channels).sorted(by: >))
+        XCTAssertEqual(shapes.map { $0.channels }, shapes.map { $0.channels }.sorted(by: >))
         XCTAssertEqual(shrinking.frames, 100 * 480)
         XCTAssertEqual(shrinking.channels, 8)
     }
