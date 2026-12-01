@@ -153,4 +153,28 @@ final class FilmRunsTests: XCTestCase {
         XCTAssertEqual(FilmText.clock(-4, hours: false), "0:00")
         XCTAssertEqual(FilmText.clock(.nan, hours: false), "0:00")
     }
+
+    /// A film whose damaged index gives it a length (or a chapter a start) of billions of years: its clock is shown,
+    /// and the app doesn't stop on it, as it did.
+    func testAClockForATimeNoWholeNumberHolds() {
+        XCTAssertEqual(FilmText.clock(9.3e18, hours: true), "277777777777:46:40")
+        XCTAssertEqual(FilmText.clock(.greatestFiniteMagnitude, hours: false), "277777777777:46:40")
+        XCTAssertEqual(FilmText.clock(-.greatestFiniteMagnitude, hours: false), "0:00")
+        XCTAssertEqual(FilmText.clock(-1e19, hours: true), "0:00:00")
+        XCTAssertEqual(FilmText.clock(.infinity, hours: true), "0:00:00")
+    }
+
+    /// A damaged index can name a place at the very end of what a file's offsets count, or a sample that would end
+    /// past it: such a sample is no part of a run, and nothing overflows (it stopped the app).
+    func testADamagedIndexsPlacesNeverOverflow() {
+        let top = Int64.max
+        XCTAssertFalse(FilmRuns.joins(start: top - 10, end: top - 5, offset: top - 5, size: 100, gap: 0, most: 1000))
+        XCTAssertTrue(FilmRuns.joins(start: top - 10, end: top - 5, offset: top - 5, size: 5, gap: 0, most: 1000))
+        XCTAssertFalse(FilmRuns.joins(start: Int64.min, end: Int64.min + 1, offset: top, size: 0, gap: 256 << 10, most: 4 << 20))
+        XCTAssertFalse(FilmRuns.joins(start: 0, end: 10, offset: top, size: 1, gap: top, most: Int.max))
+        XCTAssertEqual(FilmRuns.count(offsets: [top - 1, top], sizes: [2, 1], gap: 0, most: 4 << 20), 1)
+        XCTAssertEqual(FilmRuns.count(offsets: [-16, top], sizes: [8, 8], gap: 256 << 10, most: 4 << 20), 1)
+        XCTAssertEqual(FilmRuns.count(offsets: [top - 30, top - 20, top - 10], sizes: [10, 10, 10], gap: 0, most: 4 << 20), 3)
+        XCTAssertEqual(FilmRuns.count(offsets: [top - 30, top - 20, top - 10], sizes: [10, 10, 11], gap: 0, most: 4 << 20), 2)
+    }
 }

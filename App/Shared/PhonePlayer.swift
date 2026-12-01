@@ -335,7 +335,7 @@ final class PhonePlayback {
 
     /// "41:22": where a film is, for the Macs' log.
     static func clock(_ seconds: Double) -> String {
-        guard seconds.isFinite, seconds >= 0 else { return "?" }
+        guard seconds.isFinite, seconds >= 0, seconds < 1e15 else { return "?" }
         return String(format: "%d:%02d", Int(seconds) / 60, Int(seconds) % 60)
     }
 

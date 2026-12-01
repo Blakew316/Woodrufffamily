@@ -865,7 +865,7 @@ final class MacFilmView: NSView {
 
     /// "1:02:03" or "2:03".
     private static func clock(_ seconds: Double) -> String {
-        let s = seconds.isFinite ? max(0, Int(seconds)) : 0
+        let s = seconds.isFinite ? Int(min(max(0, seconds), 1e15)) : 0   // (a damaged index's length stopped the app)
         return s >= 3600 ? String(format: "%d:%02d:%02d", s / 3600, s % 3600 / 60, s % 60) : String(format: "%d:%02d", s / 60, s % 60)
     }
 

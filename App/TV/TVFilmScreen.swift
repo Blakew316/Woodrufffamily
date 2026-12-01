@@ -527,7 +527,8 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
         var took: Double?
         // A TV not yet at the film's rate takes a moment to begin changing: up to two seconds for it, half a second
         // for a second change (the dynamic range after the rate) or for a TV that's at the rate already.
-        let already = view.window?.screen.maximumFramesPerSecond == Int(rate.rounded())
+        // (A rate no whole number holds, from a damaged index, is no screen's: the conversion stopped the app.)
+        let already = view.window?.screen.maximumFramesPerSecond == Int(exactly: rate.rounded())
         for round in 0..<2 {
             var looks = 0
             // (After a first change, up to a second and a half for the second, to Dolby Vision: begun later than half a
