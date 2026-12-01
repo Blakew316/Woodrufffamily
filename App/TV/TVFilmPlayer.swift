@@ -246,11 +246,13 @@ final class OwnPlayer {
             // DTS and Dolby TrueHD sound: the app's own decoder, for the index and the player to ask for.
             TVFilmSound.install()
             let index = try await FilmIndex.open(stream, id: id)
-            guard current?.id == play.id, self.screen === screen else { return }
+            // (Nor once it's been said that it didn't start in time: it went on opening under that alert, the TV
+            // changing its picture mode behind it, or Apple's player opening over it.)
+            guard current?.id == play.id, self.screen === screen, !said else { return }
             let player = FilmPlayer(asset: index.asset, bytes: stream)
             if PhoneFilmCheck.on, PhoneFilmCheck.mute { player.mute(true) }
             try await player.open()
-            guard current?.id == play.id, self.screen === screen else {
+            guard current?.id == play.id, self.screen === screen, !said else {
                 player.close()
                 return
             }
@@ -318,7 +320,7 @@ final class OwnPlayer {
                 MainActor.assumeIsolated { self?.tick() }
             }
         } catch {
-            guard current?.id == play.id, self.screen === screen else { return }
+            guard current?.id == play.id, self.screen === screen, !said else { return }
             // A picture this Apple TV can't show: said, rather than handed to Apple's player, which can't show it either
             // (it played the sound over a black screen).
             if case FilmPlayer.Failure.cantShow(let kind)? = error as? FilmPlayer.Failure {
