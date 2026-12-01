@@ -486,6 +486,21 @@ final class HardeningTests: XCTestCase {
         }
     }
 
+    /// A code pasted from a message or a note: a line break of the other kind, spaces that don't break, dashes made
+    /// longer. Each was turned away as "That isn't a family code."
+    func testFamilyCodePastedFromElsewhereIsTaken() {
+        let code = FamilyCode.generate()
+        let shown = FamilyCode.formatted(code)
+        for typed in [shown + "\r\n", "\r\n" + shown + "\r\n", shown.replacingOccurrences(of: "-", with: "\u{00A0}"),
+                      shown.replacingOccurrences(of: "-", with: "\u{2013}"), shown.replacingOccurrences(of: "-", with: "\u{2014}"),
+                      shown.replacingOccurrences(of: "-", with: "\u{2011}"),
+                      shown.lowercased().replacingOccurrences(of: "-", with: " \u{2010} ")] {
+            XCTAssertEqual(FamilyCode.normalize(typed), code, typed.debugDescription)
+        }
+        // Still no code: one character more.
+        XCTAssertNil(FamilyCode.normalize(shown + "\u{2013}0"))
+    }
+
     #if canImport(CryptoKit)
     func testFamilyKeysDependOnTheCode() {
         let a = FamilyCode.generate(), b = FamilyCode.generate()
