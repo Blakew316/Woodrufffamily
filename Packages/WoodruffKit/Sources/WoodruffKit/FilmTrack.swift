@@ -73,6 +73,12 @@ public final class FilmTrackReader {
         while samples.count < limit {
             let range = cursor.currentSampleStorageRange
             let offset = range.offset, size = Int(range.length)
+            // A damaged index can name a place no file has (before its start, or so far on that counting to its end
+            // overflows, which stopped the app): the track ends there.
+            guard offset >= 0, size >= 0, offset <= Int64.max - Int64(size) else {
+                ended = true
+                break
+            }
             let decoded = cursor.decodeTimeStamp
             if samples.isEmpty {
                 start = offset

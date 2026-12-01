@@ -340,7 +340,7 @@ final class PhonePlayback {
 
     /// "41:22": where a film is, for the Macs' log.
     static func clock(_ seconds: Double) -> String {
-        guard seconds.isFinite, seconds >= 0 else { return "?" }
+        guard seconds.isFinite, seconds >= 0, seconds < 1e15 else { return "?" }
         return String(format: "%d:%02d", Int(seconds) / 60, Int(seconds) % 60)
     }
 
@@ -1161,8 +1161,12 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         guard let next = nextUp, let play = PhonePlayback.play(next, fleet: Fleet.shared) else { return }
         // Asked once (a second press while it closes starts nothing more).
         nextUp = nil
-        // In the app's own player when it's one of its films (`OwnPlayer`), else here.
-        Task { @MainActor in OwnPlayer.start(play) }
+        // In the app's own player when it's one of its films (`OwnPlayer`), else here; with the family's latest place
+        // for it, as Play has (`PlayRouter.start`), so this device's older one isn't kept over another's.
+        Task { @MainActor in
+            OwnPlayer.start(play)
+            PhonePlayback.catchUp(play, fromStart: false)
+        }
     }
 
     /// Start Over, in the player's bar: from the beginning, playing.

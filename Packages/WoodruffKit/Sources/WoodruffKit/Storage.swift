@@ -245,8 +245,10 @@ public enum FamilyCode {
     public static func normalize(_ text: String) -> String? {
         var out = ""
         for ch in text.uppercased() {
+            // Spaces and line breaks of every kind, and dashes of every length (a code pasted from a message or a note
+            // can bring a "\r\n", a space that doesn't break, or a dash made longer), are left out.
+            if ch.isWhitespace || "-‐‑‒–—―−".contains(ch) { continue }
             switch ch {
-            case " ", "-", "\t", "\n": continue
             case "O": out.append("0")
             case "I", "L": out.append("1")
             case "U": out.append("V")

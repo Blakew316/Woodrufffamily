@@ -14,15 +14,23 @@ public enum FilmRuns {
     /// Whether the sample at [offset], [size] bytes long, belongs to the run that so far covers [start] up to (not
     /// including) [end]: it must come after the run, no further than [gap] bytes on, and the run with it must stay
     /// within [most] bytes.
+    /// (Worked out so that no place or size a damaged index gives can overflow: one that would is no part of the run.)
     public static func joins(start: Int64, end: Int64, offset: Int64, size: Int, gap: Int64, most: Int) -> Bool {
-        guard offset >= end, offset - end <= gap else { return false }
-        return offset + Int64(size) - start <= Int64(most)
+        guard offset >= end else { return false }
+        let apart = offset.subtractingReportingOverflow(end)
+        guard !apart.overflow, apart.partialValue <= gap else { return false }
+        let last = offset.addingReportingOverflow(Int64(size))
+        let span = last.partialValue.subtractingReportingOverflow(start)
+        return !last.overflow && !span.overflow && span.partialValue <= Int64(most)
     }
 
     /// How many of the samples at [offsets] with [sizes], from the first on, make one run.
     public static func count(offsets: [Int64], sizes: [Int], gap: Int64, most: Int) -> Int {
         guard let first = offsets.first, let firstSize = sizes.first else { return 0 }
-        var end = first + Int64(firstSize)
+        // A first sample that ends past where any file can is a run of its own.
+        let firstEnd = first.addingReportingOverflow(Int64(firstSize))
+        guard !firstEnd.overflow else { return 1 }
+        var end = firstEnd.partialValue
         var n = 1
         while n < offsets.count, n < sizes.count,
               joins(start: first, end: end, offset: offsets[n], size: sizes[n], gap: gap, most: most) {
@@ -124,7 +132,9 @@ public enum FilmText {
     /// A film's time as its player shows it: "1:02:03", "2:03", "0:07". Hours only when [hours] (the film is an hour
     /// or longer), so the time doesn't change width as it passes an hour.
     public static func clock(_ seconds: Double, hours: Bool) -> String {
-        let whole = seconds.isFinite ? max(0, Int(seconds.rounded(.down))) : 0
+        // (Held within what a whole number can count first: a damaged index can give a film a length of billions of
+        // years, and the conversion stopped the app.)
+        let whole = seconds.isFinite ? Int(min(max(0, seconds.rounded(.down)), 1e15)) : 0
         let h = whole / 3600, m = whole % 3600 / 60, s = whole % 60
         if hours || h > 0 {
             return "\(h):" + (m < 10 ? "0\(m)" : "\(m)") + ":" + (s < 10 ? "0\(s)" : "\(s)")

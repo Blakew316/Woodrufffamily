@@ -191,6 +191,9 @@ final class FilmSoundDecoding {
     private(set) var frames = 0
     /// Seconds of the film's sound that were decoded before any of it gave a frame.
     private(set) var silent = 0.0
+    /// Where the sound given so far ends, on the film's clock: the next is laid after it (`buffers`). Carried from one
+    /// run to the next; forgotten when the film is moved, and when the sound's shape grows (what came before is let go).
+    private var reach = CMTime.invalid
 
     /// The least a buffer holds, in seconds, unless its run ends first. TrueHD comes forty frames to a packet, 1,200
     /// packets a second: handed over one by one, that many buffers make the renderer let multichannel sound drop.
@@ -207,6 +210,7 @@ final class FilmSoundDecoding {
     /// The film was moved to another place.
     func flush() {
         decoder.flush()
+        reach = .invalid
     }
 
     /// [run]'s sound as plain samples ([data] is the run's bytes): its packets decoded in turn and gathered into
@@ -215,7 +219,12 @@ final class FilmSoundDecoding {
     ///
     /// The shape of the sound (its channels and rate) can grow while a track plays: a DTS-HD track gives a few
     /// frames of its plainer core before the whole sound when decoding starts part-way through. When it does, what
-    /// this run gave in the smaller shape is let go, a few hundredths of a second.
+    /// this run gave in the smaller shape is let go, a few hundredths of a second. When it shrinks (the overhead sound
+    /// given up on, and the plain decoder's taking over), what came before is real sound, and is kept: it was let go
+    /// too, up to a second and a half of it.
+    ///
+    /// Packets that gave nothing (damaged, or a TrueHD track giving nothing until its next sync after a damaged one)
+    /// leave their time as silence, so the sound after them stays where the file puts it against the picture.
     func buffers(of run: FilmRun, bytes data: Data, from: CMTime) throws -> [CMSampleBuffer] {
         var out: [CMSampleBuffer] = []
         var gathered: [Float] = []
@@ -229,6 +238,7 @@ final class FilmSoundDecoding {
             let count = gathered.count / channels
             out.append(try gathered.withUnsafeBytes { try FilmDecodedBuffers.buffer($0, frames: count, format: format, at: start) })
             came += count
+            reach = CMTimeAdd(start, CMTime(value: CMTimeValue(count), timescale: CMTimeScale(rate)))
         }
 
         try data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
@@ -242,9 +252,15 @@ final class FilmSoundDecoding {
                 }
                 guard sound.frames > 0, sound.channels > 0, sound.rate > 0, sound.samples.count >= sound.frames * sound.channels else { continue }
                 if sound.channels != channels || sound.rate != rate {
-                    out.removeAll()
-                    gathered.removeAll(keepingCapacity: true)
-                    came = 0
+                    if sound.channels < channels {
+                        // Smaller: what came before is kept, in its own shape (`close` makes it in that one).
+                        try close()
+                    } else {
+                        out.removeAll()
+                        gathered.removeAll(keepingCapacity: true)
+                        came = 0
+                        reach = .invalid
+                    }
                     channels = sound.channels
                     rate = sound.rate
                     format = FilmDecodedBuffers.format(channels: channels, rate: rate)
@@ -256,6 +272,20 @@ final class FilmSoundDecoding {
                     skip = Int((CMTimeSubtract(from, time).seconds * Double(rate)).rounded())
                     if skip >= sound.frames { continue }
                     time = CMTimeAdd(time, CMTime(value: CMTimeValue(skip), timescale: CMTimeScale(rate)))
+                }
+                // Packets before this one gave nothing: their time is silence. Played end to end instead, everything
+                // after came early by what was lost (a DTS packet's 10.7 ms each time) until the film was next moved,
+                // as the player sets pieces end to end (`FilmPlayer.joined`). Not a gap of less than half a packet (the
+                // file's own rounding of its times), nor a real break in the sound (`apart`: a buffer of its own starts
+                // at the file's time then).
+                let upTo = gathered.isEmpty ? reach
+                    : CMTimeAdd(start, CMTime(value: CMTimeValue(gathered.count / channels), timescale: CMTimeScale(rate)))
+                if upTo.isValid, time.isValid {
+                    let gap = CMTimeSubtract(time, upTo).seconds
+                    if gap.isFinite, gap > max(0.002, Double(sound.frames) / Double(rate) / 2), gap <= Self.apart {
+                        if gathered.isEmpty { start = upTo }
+                        gathered.append(contentsOf: repeatElement(Float(0), count: Int((gap * Double(rate)).rounded()) * channels))
+                    }
                 }
                 if !gathered.isEmpty {
                     let end = CMTimeAdd(start, CMTime(value: CMTimeValue(gathered.count / channels), timescale: CMTimeScale(rate)))

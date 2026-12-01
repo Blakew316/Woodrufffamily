@@ -234,6 +234,11 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
     /// A skip asked for and not yet gone to (several presses are one move).
     private var skipWork: Task<Void, Never>?
     private var panBase = 0.0
+    /// Where the playhead had been moved to before the swipe began (nil: nowhere), and how many times the film had
+    /// been gone to by then (`goes`, counted by `go`).
+    private var panBefore: Double?
+    private var panGoes = 0
+    private var goes = 0
     private var spinnerWork: Task<Void, Never>?
     /// The TV's picture mode was asked for through this (it's asked to go back when the film closes).
     private weak var display: AVDisplayManager?
@@ -241,7 +246,20 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
     private var hasPlayed = false
     private var gone = false
     /// The app has been put away with the film up (`left`): it was stopped without the controls coming up.
-    private var away = false
+    private(set) var away = false
+    /// The app was put away before the film was told to play (`left` while it opened). Kept when the app comes back,
+    /// as `away` isn't: a film still opening then (the app suspended part-way) started by itself once it was ready.
+    private(set) var leftBeforePlay = false
+    /// The film is held still by its player while the TV changes its picture mode (`OwnPlayer.holdThroughSwitch`).
+    /// That stop is nobody's: the controls don't come up for it (they came up with a pause mark over the picture
+    /// coming back), and Play/Pause meanwhile only says what's to happen once it's over (it started the film on the
+    /// dark screen, and a pause was undone when the hold ended).
+    private(set) var holding = false
+    private var pausedInHold = false
+    /// The film's player has been told to play (`OwnPlayer.open`), or it was decided it wouldn't be (the app put away):
+    /// before that, a film stopped short of its first frame is still coming (the spinner shows); after it, one stopped
+    /// there was stopped by someone, and the spinner went on over it until Play.
+    var toldToPlay = false
 
     // MARK: Making it
 
@@ -512,7 +530,8 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
         var took: Double?
         // A TV not yet at the film's rate takes a moment to begin changing: up to two seconds for it, half a second
         // for a second change (the dynamic range after the rate) or for a TV that's at the rate already.
-        let already = view.window?.screen.maximumFramesPerSecond == Int(rate.rounded())
+        // (A rate no whole number holds, from a damaged index, is no screen's: the conversion stopped the app.)
+        let already = view.window?.screen.maximumFramesPerSecond == Int(exactly: rate.rounded())
         for round in 0..<2 {
             var looks = 0
             // (After a first change, up to a second and a half for the second, to Dolby Vision: begun later than half a
@@ -569,6 +588,20 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
     /// for it while the film shows (`TVAlerts`' window too, made after the film started).
     static private(set) var filmCriteria: AVDisplayCriteria?
 
+    /// The TV goes back to the mode it was in, with no film's screen left to ask: a film let go of to be opened again
+    /// (`keepsDisplay`) that wasn't opened after all.
+    static func giveBackDisplay() {
+        guard filmCriteria != nil else { return }
+        filmCriteria = nil
+        for w in windows { w.avDisplayManager.preferredDisplayCriteria = nil }
+    }
+
+    /// The film's picture mode forgotten, the windows left asking for what they ask: for a film let go of to be opened
+    /// again when Apple's player has taken over meanwhile (it asks for its own film's mode on the app's window).
+    static func forgetFilmCriteria() {
+        filmCriteria = nil
+    }
+
     private static var windows: [UIWindow] {
         UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
     }
@@ -587,14 +620,15 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
         guard let player, isViewLoaded else { return }
         let state = player.state
         bar.length = player.length
-        bar.paused = state == .paused
+        // (Held for the TV's picture mode, it shows as stopped only when Pause was pressed meanwhile.)
+        bar.paused = state == .paused && (!holding || pausedInHold)
         if state == .playing, !hasPlayed {
             hasPlayed = true
             UIView.animate(withDuration: 0.3, animations: { self.poster.alpha = 0 }, completion: { _ in self.poster.isHidden = true })
         }
         // The spinner: until the film first plays, and after that while it waits for the film (after a moment: a
-        // short wait shows nothing).
-        let busy = state == .waiting || state == .idle || (!hasPlayed && state == .paused)
+        // short wait shows nothing). Not over a film stopped before its first frame by someone (`toldToPlay`).
+        let busy = state == .waiting || state == .idle || (!hasPlayed && state == .paused && (!toldToPlay || holding))
         spinnerWork?.cancel()
         if busy {
             let after: UInt64 = hasPlayed ? 600_000_000 : 0
@@ -610,7 +644,7 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
         if state != lastState {
             lastState = state
             if state == .paused {
-                if !away { showControls() }
+                if !away && !holding { showControls() }
             } else if state == .playing {
                 restartHiding()
             }
@@ -779,8 +813,23 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
     }
 
     private func playPause() {
-        guard let player else { return }
+        // (Not behind the words saying why it can't go on: the film played on under them, and OK closed it playing.)
+        guard let player, !(presentedViewController is UIAlertController) else { return }
         onPlayPause?()
+        if holding {
+            // Held for the TV's picture mode: Pause keeps it stopped once that's over, a second press undoes that, and
+            // a moved playhead is gone to now (it plays from there when the hold ends).
+            if let to = bar.moved {
+                go(to)
+                pausedInHold = false
+            } else {
+                pausedInHold.toggle()
+            }
+            bar.paused = pausedInHold
+            bar.setNeedsLayout()
+            showControls()
+            return
+        }
         if let to = bar.moved {
             // The playhead was moved: Play goes there and plays.
             go(to)
@@ -798,7 +847,13 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
     /// press, it stood still for the second the leaving takes.
     func left() {
         away = true
+        if !toldToPlay { leftBeforePlay = true }
+        // Held for the TV's picture mode, it stays stopped: nothing starts it again until someone does.
+        holding = false
+        pausedInHold = false
         player?.pause()
+        // (The spinner looked at again: a film stopped before it was told to play changes no state.)
+        changed()
     }
 
     /// The app is back with the film still up: it's where it was left, stopped, with the controls showing.
@@ -806,11 +861,41 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
         guard away else { return }
         away = false
         showControls()
+        changed()
+    }
+
+    /// The player holds the film still while the TV changes its picture mode (`OwnPlayer.holdThroughSwitch`): asked
+    /// before it pauses it.
+    func beginHold() {
+        holding = true
+        pausedInHold = false
+    }
+
+    /// The hold is over: whether the film goes on. Not when Pause was pressed meanwhile (it stays stopped, with the
+    /// controls up), nor with the app put away (it's there, stopped, when the app comes back).
+    func endHold() -> Bool {
+        guard holding else { return !away }
+        holding = false
+        let stays = pausedInHold
+        pausedInHold = false
+        guard !away else { return false }
+        if stays {
+            showControls()
+            changed()
+            return false
+        }
+        return true
     }
 
     /// Play and Pause from outside the remote (Siri, the iPhone's remote).
     func remote(play: Bool) {
-        guard let player else { return }
+        guard let player, !(presentedViewController is UIAlertController) else { return }
+        // (Held for the TV's picture mode: kept for when that's over, as Play/Pause on the remote is.)
+        if holding {
+            pausedInHold = !play
+            changed()
+            return
+        }
         if play { player.play() } else { player.pause() }
     }
 
@@ -845,6 +930,7 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
         guard let player else { return }
         skipWork?.cancel()
         skipWork = nil
+        goes += 1
         player.seek(to: seconds)
         bar.time = seconds
         bar.moved = nil
@@ -855,7 +941,8 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
         guard let player else { return }
         closePanel()
         go(0)
-        player.play()
+        // (Held for the TV's picture mode: it plays from the beginning once that's over, not on the dark screen.)
+        if holding { pausedInHold = false } else { player.play() }
         showControls()
     }
 
@@ -872,8 +959,9 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
             skipWork = nil
             bar.moved = nil
             bar.setNeedsLayout()
-        } else if shownControls, player?.state == .playing || (hasPlayed && player?.state == .waiting) {
-            // (Also while it loads again after a skip or a chapter: Back there closed the film.)
+        } else if shownControls, holding || player?.state == .playing || (hasPlayed && player?.state == .waiting) {
+            // (Also while it loads again after a skip or a chapter, or is held for the TV's picture mode: Back there
+            // closed the film.)
             hideControls()
         } else {
             close()
@@ -885,10 +973,28 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
         switch pan.state {
         case .began:
             panBase = bar.moved ?? player.time
+            panBefore = bar.moved
+            panGoes = goes
         case .changed, .ended:
+            // A click has gone somewhere since the swipe began: what the swipe does after it is left alone (it set
+            // the playhead again after the click had gone there, and the next click went there instead of playing).
+            guard goes == panGoes else { return }
+            let t = pan.translation(in: view)
+            // Only a swipe along the clickpad with the focus still on the bar moves it, and only past a small first
+            // stretch: a swipe up or down to the buttons moved it by its sideways drift (a minute and more of a long
+            // film), and a click's small wobble moved it too. Anything else leaves it where it was before the swipe.
+            let dead: CGFloat = 30
+            guard barFocused, abs(t.x) >= dead, abs(t.x) > abs(t.y) else {
+                if bar.moved != panBefore {
+                    bar.moved = panBefore
+                    bar.setNeedsLayout()
+                }
+                return
+            }
+            let along = t.x > 0 ? t.x - dead : t.x + dead
             // The clickpad's whole width is a third of the film (five minutes at least).
             let span = min(player.length, max(300, player.length / 3))
-            let to = panBase + Double(pan.translation(in: view).x / max(1, view.bounds.width)) * span
+            let to = panBase + Double(along / max(1, view.bounds.width)) * span
             bar.moved = max(0, min(player.length - 1, to))
             bar.setNeedsLayout()
             showControls()
@@ -899,9 +1005,12 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
 
     /// The playhead moves with a swipe only while the film is stopped with the controls showing and the focus on
     /// the bar: never while a swipe is moving the focus between buttons, or by a brush of the clickpad while it plays.
+    /// A swipe that begins mostly up or down is for the buttons, not the playhead.
     func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
-        guard recognizer is UIPanGestureRecognizer else { return true }
-        return barFocused && shownControls && panel == nil && player?.state == .paused
+        guard let pan = recognizer as? UIPanGestureRecognizer else { return true }
+        let v = pan.velocity(in: view)
+        if v != .zero, abs(v.x) <= abs(v.y) * 1.5 { return false }
+        return barFocused && shownControls && panel == nil && player?.state == .paused && !holding
     }
 
     func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {

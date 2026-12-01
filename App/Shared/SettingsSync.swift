@@ -132,6 +132,8 @@ final class SettingsSync {
     @ObservationIgnored private var lastKeychainLook = Date.distantPast
     /// When the loop last started a round with the TVs.
     @ObservationIgnored private var lastTVRound = Date.distantPast
+    /// When this device, joined to the family with no TVs yet, last asked the others for everything (`start`).
+    @ObservationIgnored private var lastAsk = Date.distantPast
     /// The stamps as last written to UserDefaults (written again only when they've changed).
     @ObservationIgnored private var savedStamps: [String: Double]?
     @ObservationIgnored private var savedEntryStamps: [String: [String: Double]]?
@@ -259,6 +261,15 @@ final class SettingsSync {
                 if self.tvRun == nil, Date().timeIntervalSince(self.lastTVRound) >= every - 0.1 {
                     self.lastTVRound = Date()
                     Task { await self.syncTVs() }
+                }
+                // Joined with the family's code and no TVs yet (a new Apple TV, iPhone or iPad): the others are asked
+                // for everything every 15 seconds until they come (`payload`'s "ask"). Its one ask as the code went in
+                // mostly went unanswered (a device answers only with something newer than what it's sent, and a new one
+                // sends next to nothing), and it waited on the QR card, with no TVs, for minutes or until reopened.
+                // (15, not 10: past the 10 seconds a device waits before answering this one again.)
+                if self.fleet?.hubs.isEmpty == true, Date().timeIntervalSince(self.lastAsk) >= 15 {
+                    self.lastAsk = Date()
+                    self.broadcast()
                 }
             }
         }
@@ -1447,7 +1458,8 @@ final class SettingsSync {
     /// Everything from here, sealed with the family code (nothing goes without one), and that code's fingerprint.
     private func payload() -> Data? {
         guard let fam = currentFamily().family,
-              let plain = try? JSONSerialization.data(withJSONObject: ["from": me, "items": items()]),
+              let plain = try? JSONSerialization.data(withJSONObject: ["from": me, "items": items(),
+                                                                         "ask": fleet?.hubs.isEmpty ?? false]),
               let sealed = try? AES.GCM.seal(plain, using: fam.peerKey).combined else { return nil }
         return try? JSONSerialization.data(withJSONObject: ["fp": fam.fp.base64EncodedString(), "box": sealed.base64EncodedString()])
     }
@@ -1550,7 +1562,10 @@ final class SettingsSync {
               let plain = Self.open(raw, fam.peerKey),
               let p = try? JSONSerialization.jsonObject(with: plain) as? [String: Any],
               let from = p["from"] as? String, from != me, let items = p["items"] as? [String: [String: Any]] else { return }
-        guard apply(items) else { return }
+        // Answered when this device has something newer, or when the other has asked for everything (it has joined
+        // with no TVs yet, and sends next to nothing that anything here could be newer than).
+        let oursNewer = apply(items)
+        guard oursNewer || p["ask"] as? Bool == true else { return }
         let now = Date()
         if let at = answered[from], now.timeIntervalSince(at) < 10 { return }
         answered[from] = now

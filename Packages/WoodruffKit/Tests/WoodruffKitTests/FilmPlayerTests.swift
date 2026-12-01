@@ -42,9 +42,13 @@ private final class TestLoader: NSObject, AVAssetResourceLoaderDelegate {
     }
 }
 
-/// The film's bytes as the app's stream would bring them to the player: after a moment, noting what was asked.
+/// The film's bytes as the app's stream would bring them to the player: after a moment, noting what was asked. A lane
+/// the player says reads no more has what it asked for and hasn't had dropped, never answered, as the app's stream
+/// does (`DriveStream`'s `done(lane:)`).
 private final class TestBytes: FilmBytes {
     struct Asked { let lane: Int; let offset: Int64; let count: Int }
+    /// What the player told it, in turn: a read on a lane, or that a lane reads no more.
+    enum Told: Equatable { case read(Int), done(Int) }
 
     let data: Data
     /// How long every read takes, and one read to hold back: the [holdAt]th on [holdLane], for [holdFor] seconds.
@@ -58,18 +62,28 @@ private final class TestBytes: FilmBytes {
     private let lock = NSLock()
     private var log: [Asked] = []
     private var forgot = 0
+    private var told: [Told] = []
+    /// The reads not yet answered (by their number), with their lanes.
+    private var unanswered: [Int: Int] = [:]
+    private var numbered = 0
 
     init(data: Data) { self.data = data }
 
     func read(from offset: Int64, count: Int, lane: Int, then: @escaping (Result<Data, Error>) -> Void) {
         lock.lock()
         log.append(Asked(lane: lane, offset: offset, count: count))
+        told.append(.read(lane))
+        numbered += 1
+        let number = numbered
+        unanswered[number] = lane
         let nth = log.filter { $0.lane == lane }.count
         let failure = failures.isEmpty ? nil : failures.removeFirst()
         lock.unlock()
         let wait = delay + (lane == holdLane && nth == holdAt ? holdFor : 0)
         let data = self.data
         DispatchQueue.global().asyncAfter(deadline: .now() + wait) {
+            // Dropped meanwhile (its lane said done): never answered.
+            guard self.answers(number) else { return }
             if let failure {
                 then(.failure(failure))
                 return
@@ -79,8 +93,27 @@ private final class TestBytes: FilmBytes {
         }
     }
 
+    /// Whether read [number] is still to be answered (it is then, and only once).
+    private func answers(_ number: Int) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return unanswered.removeValue(forKey: number) != nil
+    }
+
     func forgetReads() {
         lock.lock(); forgot += 1; lock.unlock()
+    }
+
+    func done(lane: Int) {
+        lock.lock()
+        told.append(.done(lane))
+        unanswered = unanswered.filter { $0.value != lane }
+        lock.unlock()
+    }
+
+    /// Everything the player told it so far, in turn.
+    var toldInTurn: [Told] {
+        lock.lock(); defer { lock.unlock() }
+        return told
     }
 
     func asked(lane: Int) -> [Asked] {
@@ -329,6 +362,30 @@ final class FilmPlayerTests: XCTestCase {
         withExtendedLifetime(r) {}
     }
 
+    /// A film placed and then played, as the app's players start one, says how long it took to start; paused and
+    /// played again, it still says how long its first start took.
+    func testAFilmPlacedThenPlayedSaysHowLongItTookToStart() async throws {
+        let r = try rig("h264-aac")
+        try await r.player.open()
+        r.player.show(on: r.layer.sampleBufferRenderer)
+        r.player.seek(to: 1)
+        r.player.play()
+        let playing = await wait(6) { r.player.state == .playing }
+        XCTAssertTrue(playing, "state \(r.player.state), failure \(String(describing: r.player.failure))")
+        let started = try XCTUnwrap(r.player.notes.started)
+        XCTAssertGreaterThan(started, 0)
+        XCTAssertLessThan(started, 6)
+        r.player.pause()
+        let paused = await wait(2) { r.player.state == .paused }
+        XCTAssertTrue(paused)
+        r.player.play()
+        let again = await wait(6) { r.player.state == .playing }
+        XCTAssertTrue(again, "state \(r.player.state), failure \(String(describing: r.player.failure))")
+        XCTAssertEqual(r.player.notes.started, started)
+        r.player.close()
+        withExtendedLifetime(r) {}
+    }
+
     /// The film arriving slower than it plays: the clock stops (once, not a stutter), and goes on when there's
     /// enough again.
     func testItWaitsWhenTheFilmHasntArrivedAndGoesOn() async throws {
@@ -431,14 +488,31 @@ final class FilmPlayerTests: XCTestCase {
         let said = await wait(3) { r.player.line == "First line" }
         XCTAssertTrue(said, "line \(String(describing: r.player.line)) at \(r.player.time)")
         XCTAssertEqual(r.player.film.showing, film.words.first?.id)
+        // A subtitle track chosen: the stream is told first that what any track before it asked for, and where it
+        // read, aren't wanted (which drops what that asked for), and only then asked for the new track's lines.
+        let told = r.bytes.toldInTurn
+        let wordsDone = try XCTUnwrap(told.firstIndex(of: .done(FilmLane.words)), "\(told)")
+        let wordsRead = try XCTUnwrap(told.firstIndex(of: .read(FilmLane.words)), "\(told)")
+        XCTAssertLessThan(wordsDone, wordsRead, "\(told)")
 
         // Another sound track, mid-film: it goes on from where it is.
         let spanish = try XCTUnwrap(film.sounds.first { $0.language == "spa" })
         if spanish.playable {
             let before = r.player.time
+            let mark = r.bytes.toldInTurn.count
             r.player.choose(sound: spanish.id)
             let chosen = await wait(2) { r.player.film.sound == spanish.id }
             XCTAssertTrue(chosen)
+            // What the track before asked for and hasn't had is dropped first (the stream never answers it), and only
+            // then is the new track's first run asked for. The other way round, the stream dropped that run with the
+            // old ones: it never came, and the film stood waiting for its sound.
+            func droppedThenAsked() -> Bool {
+                let since = Array(r.bytes.toldInTurn.dropFirst(mark))
+                guard let done = since.firstIndex(of: .done(FilmLane.sound)) else { return false }
+                return since[(done + 1)...].contains(.read(FilmLane.sound))
+            }
+            let inTurn = await wait(2) { droppedThenAsked() }
+            XCTAssertTrue(inTurn, "\(Array(r.bytes.toldInTurn.dropFirst(mark)))")
             let onAgain = await wait(6) { r.player.state == .playing && r.player.time > before + 0.3 }
             XCTAssertTrue(onAgain, "state \(r.player.state) at \(r.player.time), failure \(String(describing: r.player.failure))")
         }
@@ -546,6 +620,210 @@ final class FilmPlayerTests: XCTestCase {
         let left = urls.filter { FileManager.default.fileExists(atPath: $0.path) }.map { $0.lastPathComponent }
         XCTAssertEqual(left.sorted(), ["film1.mp4", "film3.mp4"])
     }
+
+    // MARK: The picture's clock and the sound's
+
+    /// How far the picture may be from the sound when they're together: a look (a tenth of a second) at most.
+    private static let aLook = 0.1
+
+    /// Waits for both clocks to run: they go together once both decoders say they're ready (two seconds on at most).
+    private func bothRun(_ r: Rig) async -> Bool {
+        await wait(4) {
+            let now = r.player.clocksNow
+            return now.soundRuns && now.pictureRuns
+        }
+    }
+
+    /// Played as it should be, the picture's clock runs with the sound's, within a look of it, through the start, a
+    /// pause, a move while paused, Play again and a change of Sound Timing, and is never held for the sound. The
+    /// sound's clock is the tests' stand-in for the sound output (`soundOffItsOutput`), which runs the moment it's told
+    /// to: this Mac's own output may take its time to start its clock (Bluetooth, AirPlay, HDMI, none on a build
+    /// machine), and the picture is rightly held for it then.
+    func testThePictureKeepsWithTheSoundThroughStartPauseMovesAndSoundTiming() async throws {
+        let r = try rig("h264-aac")
+        let output = r.player.soundOffItsOutput()
+        try await r.player.open()
+        r.player.show(on: r.layer.sampleBufferRenderer)
+        r.player.start(at: 0)
+        let playing = await wait(6) { r.player.state == .playing }
+        XCTAssertTrue(playing, "state \(r.player.state), failure \(String(describing: r.player.failure))")
+        let going = await bothRun(r)
+        XCTAssertTrue(going, "\(r.player.clocksNow)")
+        await pause(0.4)
+        var c = r.player.clocksNow
+        XCTAssertTrue(c.soundRuns)
+        XCTAssertTrue(c.pictureRuns)
+        XCTAssertFalse(c.held)
+        XCTAssertLessThan(abs(c.pictureAhead), Self.aLook, "playing")
+
+        r.player.pause()
+        let paused = await wait(2) { r.player.state == .paused }
+        XCTAssertTrue(paused)
+        await pause(0.2)
+        c = r.player.clocksNow
+        XCTAssertFalse(c.soundRuns)
+        XCTAssertFalse(c.pictureRuns)
+        XCTAssertLessThan(abs(c.pictureAhead), Self.aLook, "paused")
+
+        r.player.seek(to: 2)
+        await pause(0.3)
+        c = r.player.clocksNow
+        XCTAssertFalse(c.pictureRuns)
+        XCTAssertLessThan(abs(c.pictureAhead), Self.aLook, "moved while paused")
+
+        r.player.play()
+        let again = await wait(6) { r.player.state == .playing }
+        XCTAssertTrue(again, "state \(r.player.state), failure \(String(describing: r.player.failure))")
+        let goingAgain = await bothRun(r)
+        XCTAssertTrue(goingAgain, "\(r.player.clocksNow)")
+        await pause(0.2)
+        r.player.soundTiming(0.2)
+        await pause(0.3)
+        c = r.player.clocksNow
+        XCTAssertEqual(r.player.state, .playing)
+        XCTAssertTrue(c.pictureRuns)
+        XCTAssertLessThan(abs(c.pictureAhead), Self.aLook, "after Sound Timing")
+
+        let ended = await wait(8) { r.player.state == .ended }
+        XCTAssertTrue(ended, "state \(r.player.state) at \(r.player.time), failure \(String(describing: r.player.failure))")
+        XCTAssertNil(r.player.failure)
+        XCTAssertEqual(r.player.notes.pictureHolds, 0, "the picture was held for sound that never stood still")
+        r.player.close()
+        withExtendedLifetime(r) {}
+        withExtendedLifetime(output) {}
+    }
+
+    /// The sound's clock standing still while it says it runs (an output slow to start, the system taking the sound):
+    /// the picture's stops with it, at the same moment of the film, stays stopped through changes of Sound Timing, and
+    /// goes on with the sound's, at its time, once that moves again. A change of speed while it's held doesn't start it
+    /// either: it goes on at the new speed once the sound's is seen to move. The film plays to its end.
+    ///
+    /// The sound's clock is the tests' stand-in for the sound output (`soundOffItsOutput`), standing still with its rate
+    /// above 0 (`soundStandsStill`), as a real output's does: that rate is what Sound Timing and the speed look at
+    /// before they start the picture's clock. Each change is looked at with nothing else done by the player meanwhile
+    /// (`clocks(after:)`), so its own next look at the clocks (`holdPictureForSound`, which would stop a picture's clock
+    /// started by mistake a tenth of a second later) can't hide it.
+    func testThePictureWaitsForSoundThatStandsStillAndGoesOnWithIt() async throws {
+        let r = try rig("h264-aac")
+        let output = r.player.soundOffItsOutput()
+        try await r.player.open()
+        r.player.show(on: r.layer.sampleBufferRenderer)
+        r.player.start(at: 0)
+        let playing = await wait(6) { r.player.state == .playing }
+        XCTAssertTrue(playing, "state \(r.player.state), failure \(String(describing: r.player.failure))")
+        let going = await bothRun(r)
+        XCTAssertTrue(going, "\(r.player.clocksNow)")
+        await pause(0.4)
+        XCTAssertEqual(r.player.notes.pictureHolds, 0, "held for sound that never stood still")
+
+        r.player.soundStandsStill(true)
+        let held = await wait(2) {
+            let now = r.player.clocksNow
+            return now.held && !now.pictureRuns
+        }
+        XCTAssertTrue(held, "the picture ran on alone: \(r.player.clocksNow)")
+        var c = r.player.clocksNow
+        XCTAssertTrue(c.soundRuns, "the sound's clock says it runs")
+        XCTAssertEqual(r.player.notes.pictureHolds, 1)
+        // Held, not waiting: the film is still playing as far as anyone can tell.
+        XCTAssertEqual(r.player.state, .playing)
+        XCTAssertLessThan(abs(c.pictureAhead), 0.05, "held where the sound stood")
+
+        // Sound Timing changed meanwhile: still held, at the sound's time and the new lead.
+        for lead in [0.1, -0.1, 0.2] {
+            r.player.soundTiming(lead)
+            c = r.player.clocks(after: 0.05)
+            XCTAssertTrue(c.soundRuns)
+            XCTAssertTrue(c.held)
+            XCTAssertFalse(c.pictureRuns, "started again by Sound Timing (\(lead) s) while the sound stood still")
+            XCTAssertLessThan(abs(c.pictureAhead), 0.05, "Sound Timing \(lead) s")
+        }
+        XCTAssertEqual(r.player.notes.pictureHolds, 1)
+
+        // The sound's clock moves again: the picture's goes on with it, at its time.
+        r.player.soundStandsStill(false)
+        let goesOn = await wait(2) {
+            let now = r.player.clocksNow
+            return !now.held && now.pictureRuns
+        }
+        XCTAssertTrue(goesOn, "the picture stayed held: \(r.player.clocksNow)")
+        await pause(0.3)
+        c = r.player.clocksNow
+        XCTAssertTrue(c.soundRuns)
+        XCTAssertLessThan(abs(c.pictureAhead), Self.aLook, "back with the sound")
+        XCTAssertEqual(r.player.notes.pictureHolds, 1)
+
+        // Held again, and the speed changed: the sound's clock is set going at the new speed (the stand-in moves at
+        // once), and the picture's isn't started with it while it's held. It goes on once the sound's is seen to move.
+        var holds = 1
+        for times in [1.5, 0.75] {
+            r.player.soundStandsStill(true)
+            let heldAgain = await wait(2) {
+                let now = r.player.clocksNow
+                return now.held && !now.pictureRuns
+            }
+            XCTAssertTrue(heldAgain, "the picture ran on alone at \(times)×: \(r.player.clocksNow)")
+            holds += 1
+            XCTAssertEqual(r.player.notes.pictureHolds, holds)
+            r.player.speed(times)
+            c = r.player.clocks(after: 0.05)
+            XCTAssertFalse(c.held && c.pictureRuns, "started by the change of speed (\(times)×) while held for the sound: \(c)")
+            let onAgain = await wait(2) {
+                let now = r.player.clocksNow
+                return !now.held && now.pictureRuns
+            }
+            XCTAssertTrue(onAgain, "the picture stayed held at \(times)×: \(r.player.clocksNow)")
+            await pause(0.2)
+            c = r.player.clocksNow
+            XCTAssertTrue(c.soundRuns)
+            XCTAssertLessThan(abs(c.pictureAhead), Self.aLook, "at \(times)×")
+        }
+        XCTAssertEqual(r.player.notes.pictureHolds, 3)
+
+        let ended = await wait(8) { r.player.state == .ended }
+        XCTAssertTrue(ended, "state \(r.player.state) at \(r.player.time), failure \(String(describing: r.player.failure))")
+        XCTAssertNil(r.player.failure)
+        r.player.close()
+        withExtendedLifetime(r) {}
+        withExtendedLifetime(output) {}
+    }
+
+    /// A film with no sound plays to its end, its picture never held: there's no sound to wait for, even when the
+    /// clock the film keeps time by stands still for a moment while it says it runs. (On the tests' stand-in for the
+    /// sound output, `soundOffItsOutput`, which runs the moment it's told to.)
+    func testAFilmWithNoSoundPlaysAndItsPictureIsNeverHeld() async throws {
+        let r = try rig("h264")
+        let output = r.player.soundOffItsOutput()
+        try await r.player.open()
+        XCTAssertNotNil(r.player.film.picture)
+        XCTAssertTrue(r.player.film.sounds.isEmpty, "\(r.player.film.sounds)")
+        XCTAssertNil(r.player.film.sound)
+        r.player.show(on: r.layer.sampleBufferRenderer)
+        r.player.start(at: 0)
+        let playing = await wait(6) { r.player.state == .playing }
+        XCTAssertTrue(playing, "state \(r.player.state), failure \(String(describing: r.player.failure))")
+        let going = await bothRun(r)
+        XCTAssertTrue(going, "\(r.player.clocksNow)")
+        await pause(0.5)
+        XCTAssertGreaterThan(r.player.time, 0.3)
+
+        r.player.soundStandsStill(true)
+        await pause(0.5)
+        let c = r.player.clocksNow
+        XCTAssertTrue(c.soundRuns)
+        XCTAssertTrue(c.pictureRuns)
+        XCTAssertFalse(c.held)
+        XCTAssertEqual(r.player.notes.pictureHolds, 0)
+        r.player.soundStandsStill(false)
+
+        let ended = await wait(8) { r.player.state == .ended }
+        XCTAssertTrue(ended, "state \(r.player.state) at \(r.player.time), failure \(String(describing: r.player.failure))")
+        XCTAssertNil(r.player.failure)
+        XCTAssertEqual(r.player.notes.pictureHolds, 0)
+        r.player.close()
+        withExtendedLifetime(r) {}
+        withExtendedLifetime(output) {}
+    }
 }
 #endif
 
@@ -563,17 +841,21 @@ private final class FakeSound: FilmSoundDecoder {
     private let rate: Int
     /// The sound it gives belongs this many frames before the packet (a decoder that hands sound over late).
     private let early: Int
+    /// The packets (counted from one) nothing can be made of: damaged ones.
+    private let loses: Set<Int>
     private let samples: UnsafeMutableBufferPointer<Float>
     private let lock = NSLock()
     private var packets = 0
     private var starts: [Data] = []
     private var flushes = 0
 
-    init(frames: Int, channels: Int = 6, rate: Int = 48000, early: Int = 0, gives: Bool = true, growAfter: Int? = nil, growTo: Int = 6) {
+    init(frames: Int, channels: Int = 6, rate: Int = 48000, early: Int = 0, gives: Bool = true, growAfter: Int? = nil, growTo: Int = 6,
+         loses: Set<Int> = []) {
         self.frames = frames
         self.channels = channels
         self.rate = rate
         self.early = early
+        self.loses = loses
         self.gives = gives
         self.growAfter = growAfter
         self.growTo = growTo
@@ -591,7 +873,7 @@ private final class FakeSound: FilmSoundDecoder {
         let nth = packets
         if starts.count < 4 { starts.append(Data(packet.prefix(8))) }
         lock.unlock()
-        guard gives else { return nil }
+        guard gives, !loses.contains(nth) else { return nil }
         let now = growAfter.map { nth > $0 ? growTo : channels } ?? channels
         return FilmDecodedSound(samples: UnsafeBufferPointer(rebasing: samples[0..<(frames * now)]), frames: frames, channels: now, rate: rate,
                                 starts: early > 0 ? seconds - Double(early) / Double(rate) : nil)
@@ -743,6 +1025,98 @@ extension FilmPlayerTests {
         XCTAssertEqual(deaf.lost, 100)
         XCTAssertEqual(deaf.frames, 0)
         XCTAssertEqual(deaf.silent, 1.0, accuracy: 0.001)
+    }
+
+    /// Packets nothing could be made of (damaged) leave their time as silence: the sound after them stays where the
+    /// file puts it, in the middle of a run and at the start of the next, and the file's own rounding of its times
+    /// adds nothing. (Played end to end, the sound after each lost packet came that much early against the picture.)
+    func testLostSoundLeavesItsTimeAsSilence() throws {
+        // DTS: 512 frames to a packet at 48 kHz, 10.67 ms each.
+        func packet(_ i: Int, at time: CMTime) -> FilmSample {
+            FilmSample(offset: 1000 + Int64(i) * 4, size: 4, shown: time, decoded: time, lasts: CMTime(value: 512, timescale: 48000),
+                       sync: true, attachments: nil, format: nil)
+        }
+        func exact(_ i: Int) -> CMTime { CMTime(value: CMTimeValue(512 * i), timescale: 48000) }
+        func frames(_ buffers: [CMSampleBuffer]) -> Int { buffers.reduce(0) { $0 + CMSampleBufferGetNumSamples($1) } }
+        /// Each buffer starts where the one before it ended; where the last one ends.
+        func end(_ buffers: [CMSampleBuffer], after: CMTime = .invalid, _ what: String) -> CMTime {
+            var end = after
+            for (i, buffer) in buffers.enumerated() {
+                let starts = CMSampleBufferGetPresentationTimeStamp(buffer)
+                if end.isValid { XCTAssertEqual(starts.seconds, end.seconds, accuracy: 0.00001, "\(what): buffer \(i)") }
+                end = CMTimeAdd(starts, CMTime(value: CMTimeValue(CMSampleBufferGetNumSamples(buffer)), timescale: 48000))
+            }
+            return end
+        }
+
+        // The 31st packet of a hundred lost, in the middle of a run: 512 frames of silence in its place.
+        let run = FilmRun(offset: 1000, length: 400, samples: (0..<100).map { packet($0, at: exact($0)) })
+        let one = FilmSoundDecoding(kind: "dts", decoder: FakeSound(frames: 512, channels: 6, loses: [31]))
+        let mended = try one.buffers(of: run, bytes: Data(count: 400), from: .invalid)
+        XCTAssertEqual(one.lost, 1)
+        XCTAssertEqual(frames(mended), 100 * 512)
+        XCTAssertEqual(end(mended, "one lost").seconds, exact(100).seconds, accuracy: 0.00001)
+
+        // Four in a row: the same.
+        let four = FilmSoundDecoding(kind: "dts", decoder: FakeSound(frames: 512, channels: 6, loses: [40, 41, 42, 43]))
+        let fourMended = try four.buffers(of: run, bytes: Data(count: 400), from: .invalid)
+        XCTAssertEqual(frames(fourMended), 100 * 512)
+        XCTAssertEqual(end(fourMended, "four lost").seconds, exact(100).seconds, accuracy: 0.00001)
+
+        // The first packet of the next run lost: that run starts where the last one ended, with the silence.
+        let split = FilmSoundDecoding(kind: "dts", decoder: FakeSound(frames: 512, channels: 6, loses: [51]))
+        let first = FilmRun(offset: 1000, length: 200, samples: (0..<50).map { packet($0, at: exact($0)) })
+        let second = FilmRun(offset: 1200, length: 200, samples: (50..<100).map { packet($0, at: exact($0)) })
+        let a = try split.buffers(of: first, bytes: Data(count: 200), from: .invalid)
+        let b = try split.buffers(of: second, bytes: Data(count: 200), from: .invalid)
+        let aEnd = end(a, "first run")
+        XCTAssertEqual(aEnd.seconds, exact(50).seconds, accuracy: 0.00001)
+        XCTAssertEqual(frames(b), 50 * 512)
+        XCTAssertEqual(end(b, after: aEnd, "second run").seconds, exact(100).seconds, accuracy: 0.00001)
+
+        // Moved to another place: what was given before is forgotten, and nothing fills the time between.
+        split.flush()
+        let later = FilmRun(offset: 1000, length: 400, samples: (0..<100).map { packet($0, at: exact(1000 + $0)) })
+        let moved = try split.buffers(of: later, bytes: Data(count: 400), from: .invalid)
+        XCTAssertEqual(frames(moved), 100 * 512)
+        XCTAssertEqual(CMSampleBufferGetPresentationTimeStamp(try XCTUnwrap(moved.first)).seconds, exact(1000).seconds, accuracy: 0.00001)
+
+        // The file's times rounded to the millisecond (as many files have them), nothing lost: nothing added.
+        let rounded = FilmRun(offset: 1000, length: 400, samples: (0..<100).map {
+            packet($0, at: CMTime(value: CMTimeValue((Double(512 * $0) / 48).rounded()), timescale: 1000))
+        })
+        let plain = FilmSoundDecoding(kind: "dts", decoder: FakeSound(frames: 512, channels: 6))
+        XCTAssertEqual(frames(try plain.buffers(of: rounded, bytes: Data(count: 400), from: .invalid)), 100 * 512)
+    }
+
+    /// The sound's shape shrinking mid-run (the overhead sound given up on, the plain decoder's 7.1 taking over): what
+    /// came before in the larger shape is kept, in that shape, and the smaller follows straight on.
+    func testSoundThatShrinksKeepsWhatCameBefore() throws {
+        func packet(_ i: Int, at seconds: Double) -> FilmSample {
+            let time = CMTime(seconds: seconds, preferredTimescale: 48000)
+            return FilmSample(offset: 1000 + Int64(i) * 4, size: 4, shown: time, decoded: time, lasts: CMTime(value: 480, timescale: 48000),
+                              sync: true, attachments: nil, format: nil)
+        }
+        let run = FilmRun(offset: 1000, length: 400, samples: (0..<100).map { packet($0, at: Double($0) * 0.01) })
+        let shrinking = FilmSoundDecoding(kind: "truehd", decoder: FakeSound(frames: 480, channels: 12, growAfter: 45, growTo: 8))
+        let buffers = try shrinking.buffers(of: run, bytes: Data(count: 400), from: .invalid)
+        var shapes: [(channels: Int, frames: Int)] = []
+        var end = CMTime.invalid
+        for (i, buffer) in buffers.enumerated() {
+            let basic = try XCTUnwrap(CMSampleBufferGetFormatDescription(buffer).flatMap { CMAudioFormatDescriptionGetStreamBasicDescription($0)?.pointee })
+            shapes.append((Int(basic.mChannelsPerFrame), CMSampleBufferGetNumSamples(buffer)))
+            let starts = CMSampleBufferGetPresentationTimeStamp(buffer)
+            if end.isValid { XCTAssertEqual(starts.seconds, end.seconds, accuracy: 0.0001, "buffer \(i) starts where the one before ended") }
+            end = CMTimeAdd(starts, CMTime(value: CMTimeValue(CMSampleBufferGetNumSamples(buffer)), timescale: 48000))
+        }
+        XCTAssertEqual(CMSampleBufferGetPresentationTimeStamp(try XCTUnwrap(buffers.first)).seconds, 0, accuracy: 0.0001)
+        XCTAssertEqual(end.seconds, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(shapes.filter { $0.channels == 12 }.reduce(0) { $0 + $1.frames }, 45 * 480)
+        XCTAssertEqual(shapes.filter { $0.channels == 8 }.reduce(0) { $0 + $1.frames }, 55 * 480)
+        // The larger shape all comes first.
+        XCTAssertEqual(shapes.map { $0.channels }, shapes.map { $0.channels }.sorted(by: >))
+        XCTAssertEqual(shrinking.frames, 100 * 480)
+        XCTAssertEqual(shrinking.channels, 8)
     }
 
     /// The formats plain samples are handed to the renderer in: one for each shape a decoder gives.
@@ -1023,5 +1397,30 @@ extension FilmPlayerTests {
         XCTAssertFalse(fakes.starts.isEmpty)
         for start in fakes.starts { XCTAssertEqual(Array(start.prefix(4)), [0x7F, 0xFE, 0x80, 0x01]) }
         player.close()
+    }
+
+    /// After a move, the frames before where the film is wanted from are decoded and not shown; the frame showing at
+    /// that moment (begun a little before it) is shown, so a film moved while paused shows the picture at its new
+    /// place, not the one from before the move (or black) until it plays.
+    func testTheFrameShowingWhereAFilmIsMovedToIsShown() {
+        let frame = CMTime(value: 1001, timescale: 24000)
+        func at(_ n: Int64) -> CMTime { CMTime(value: 1001 * n, timescale: 24000) }
+        // Moved to 41:27.3 (to the 1/600 s), which falls inside frame 59,635 of a film at 24000/1001.
+        let to = CMTime(value: 1_492_380, timescale: 600)
+        let covering = Int64((to.seconds / frame.seconds).rounded(.down))
+        XCTAssertLessThan(CMTimeCompare(at(covering), to), 0)
+        XCTAssertGreaterThan(CMTimeCompare(CMTimeAdd(at(covering), frame), to), 0)
+        XCTAssertFalse(FilmPlayer.over(shown: at(covering), lasts: frame, by: to), "the frame showing then")
+        XCTAssertTrue(FilmPlayer.over(shown: at(covering - 1), lasts: frame, by: to), "the frame before it")
+        XCTAssertTrue(FilmPlayer.over(shown: at(covering - 24), lasts: frame, by: to))
+        XCTAssertFalse(FilmPlayer.over(shown: at(covering + 1), lasts: frame, by: to), "the frame after it")
+        // A frame ending just as the place begins is over; one beginning exactly there is shown.
+        XCTAssertTrue(FilmPlayer.over(shown: CMTimeSubtract(at(10), frame), lasts: frame, by: at(10)))
+        XCTAssertFalse(FilmPlayer.over(shown: at(10), lasts: frame, by: at(10)))
+        // A frame whose length isn't known: hidden when it begins before the place, as before.
+        XCTAssertTrue(FilmPlayer.over(shown: at(covering), lasts: .invalid, by: to))
+        XCTAssertTrue(FilmPlayer.over(shown: at(covering), lasts: .zero, by: to))
+        XCTAssertFalse(FilmPlayer.over(shown: at(covering + 1), lasts: .invalid, by: to))
+        XCTAssertFalse(FilmPlayer.over(shown: at(covering), lasts: frame, by: .zero))
     }
 }

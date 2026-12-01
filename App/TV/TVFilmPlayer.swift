@@ -71,6 +71,9 @@ final class OwnPlayer {
     private var settledSince: Date?
     private var opening: Task<Void, Never>?
     private var watchdog: Task<Void, Never>?
+    /// The film let go of to be opened again by itself a moment later (`openAgain`), and its key.
+    private var reopening: Task<Void, Never>?
+    private var reopeningKey: String?
     /// The film has been told to play; it has played (its first frame moved).
     private var begun = false
     private var started = false
@@ -246,11 +249,13 @@ final class OwnPlayer {
             // DTS and Dolby TrueHD sound: the app's own decoder, for the index and the player to ask for.
             TVFilmSound.install()
             let index = try await FilmIndex.open(stream, id: id)
-            guard current?.id == play.id, self.screen === screen else { return }
+            // (Nor once it's been said that it didn't start in time: it went on opening under that alert, the TV
+            // changing its picture mode behind it, or Apple's player opening over it.)
+            guard current?.id == play.id, self.screen === screen, !said else { return }
             let player = FilmPlayer(asset: index.asset, bytes: stream)
             if PhoneFilmCheck.on, PhoneFilmCheck.mute { player.mute(true) }
             try await player.open()
-            guard current?.id == play.id, self.screen === screen else {
+            guard current?.id == play.id, self.screen === screen, !said else {
                 player.close()
                 return
             }
@@ -287,7 +292,21 @@ final class OwnPlayer {
                 screen.showNote("For smooth films, turn on Match Frame Rate and Match Dynamic Range in the Apple TV’s Settings > Video and Audio > Match Content.",
                                 for: 10, once: "matchContent")
             }
-            player.play()
+            // Not with the app put away while it was opening (Home pressed while the TV changed its mode): it played on
+            // unseen, or started by itself as the app came back. It's there, stopped, when the app comes back.
+            screen.toldToPlay = true
+            if screen.away || UIApplication.shared.applicationState == .background {
+                screen.left()
+            } else if screen.leftBeforePlay {
+                // Put away while it opened and back already (the app was suspended part-way, and came back before
+                // this): stopped all the same, with the controls up, unless Play has been pressed since.
+                if player.state == .paused {
+                    screen.left()
+                    screen.cameBack()
+                }
+            } else {
+                player.play()
+            }
             // The TV changing its picture mode again in the film's first fifteen seconds (its second step, to Dolby
             // Vision, after the rate): the film holds on its picture until the TV is done, so none of it plays unseen.
             let began = Date()
@@ -311,7 +330,7 @@ final class OwnPlayer {
                 MainActor.assumeIsolated { self?.tick() }
             }
         } catch {
-            guard current?.id == play.id, self.screen === screen else { return }
+            guard current?.id == play.id, self.screen === screen, !said else { return }
             // A picture this Apple TV can't show: said, rather than handed to Apple's player, which can't show it either
             // (it played the sound over a black screen).
             if case FilmPlayer.Failure.cantShow(let kind)? = error as? FilmPlayer.Failure {
@@ -363,6 +382,15 @@ final class OwnPlayer {
     /// [next]: what's shown instead; the same film goes on there (handed over, or opened again), so it hasn't stopped
     /// (`DriveLibrary.playStopped`).
     func closeForAnother(keepDisplay: Bool = false, for next: PhonePlay? = nil) {
+        // (A film waiting to be opened again by itself isn't, once another takes over. The TV was left in its picture
+        // mode for it: given back unless the next is one of this player's own, which asks for its own. Kept, a camera
+        // pill's window asked for the old film's mode over Apple's player's film, and over the menus after it.)
+        if reopening != nil, !keepDisplay { FilmScreen.giveBackDisplay() }
+        // (Let go of as a film that goes on, `openAgain`, it has stopped after all, unless it's the one shown instead:
+        // a jump into its credits counts as closed there.)
+        if reopening != nil, next?.key != reopeningKey { DriveLibrary.shared.playStopped() }
+        reopening?.cancel()
+        reopening = nil
         let old = screen
         old?.onGone = nil
         old?.keepsDisplay = keepDisplay
@@ -522,8 +550,14 @@ final class OwnPlayer {
         if !heightsFollowed, player.notes.decodedChannels == 12 {
             heightsFollowed = true
             heightsKeeper.follow { [weak self] in
-                guard let state = self?.player?.state, self?.current != nil else { return nil }
-                return state == .playing || state == .waiting
+                guard let player = self?.player, self?.current != nil else { return nil }
+                let state = player.state
+                // Only while the track playing is one the app decodes with its overhead channels: with another chosen
+                // in the Audio menu (a commentary, a 5.1 mix), the output was kept in Atmos all the same, and a sound
+                // system then showed Atmos for sound with none and left its own upmix off.
+                let film = player.film
+                let decodedHere = film.sounds.first { $0.id == film.sound }?.decodedHere ?? false
+                return (state == .playing || state == .waiting) && decodedHere && player.notes.decodedChannels == 12
             }
             Diagnostics.shared.notePlayback("\(play.title): its sound is played with overhead channels; the output is kept in Dolby Atmos while it plays")
         } else if heightsFollowed {
@@ -680,7 +714,12 @@ final class OwnPlayer {
         guard let next = nextUp, let play = PhonePlayback.play(next, fleet: Fleet.shared) else { return }
         // Asked once (a second press while it closes starts nothing more).
         nextUp = nil
-        Task { @MainActor in OwnPlayer.start(play) }
+        // With the family's latest place for it, as Play has (`PlayRouter.start`): this Apple TV's own can be minutes
+        // behind another device's, and ten seconds in it was kept as the family's newest, over that one.
+        Task { @MainActor in
+            OwnPlayer.start(play)
+            PhonePlayback.catchUp(play, fromStart: false)
+        }
     }
 
     /// Another device had got to [seconds] in the film just started here (`PhonePlayback.catchUp`): moved there, if
@@ -748,6 +787,10 @@ final class OwnPlayer {
             // With a film open here, shared with the family's other devices too: only written, it was gone on with
             // on another device from where the last sharing had it, minutes back.
             MainActor.assumeIsolated {
+                // A film held for the TV's picture mode stays stopped: the hold's end started it again, unseen or as
+                // the app came back (`holdThroughSwitch`).
+                self?.heldForSwitch = false
+                self?.settledSince = nil
                 self?.report()
                 if self?.current != nil {
                     PhonePlayback.shareAsPutAway()
@@ -834,8 +877,30 @@ final class OwnPlayer {
             ImageStore.shared.memory.empty()
             BlurStore.empty()
         }
-        Task { @MainActor in
+        // Not over a film started meanwhile (here, or in Apple's player), nor with the app put away (it opened and
+        // played unseen, or as the app came back, with nobody pressing Play): with neither, the note that a film is on
+        // screen goes too.
+        reopening?.cancel()
+        reopeningKey = again.key
+        reopening = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.reopening = nil
+            guard self.current == nil, !NativePlayer.shared.isOpen, UIApplication.shared.applicationState != .background else {
+                if self.current == nil, !NativePlayer.shared.isOpen {
+                    PlayCrumb.clear()
+                    // (The TV was left in the film's picture mode for it: back to the menus'.)
+                    FilmScreen.giveBackDisplay()
+                    // (Let go of as a film that goes on, it has stopped after all: a jump into its credits counts as
+                    // closed there, `DriveLibrary.playStopped`.)
+                    DriveLibrary.shared.playStopped()
+                } else if self.current == nil {
+                    // Apple's player has the TV, and asks for its film's mode on the app's window: only this player's
+                    // note of the old film's mode goes (`TVAlerts` gave it to its pill's window over Apple's film).
+                    FilmScreen.forgetFilmCriteria()
+                }
+                return
+            }
             OwnPlayer.start(again)
         }
         return true
@@ -928,6 +993,8 @@ final class OwnPlayer {
             settledSince = nil
             if !heldForSwitch, player.state == .playing || player.state == .waiting {
                 heldForSwitch = true
+                // (The screen first: this stop is nobody's, so the controls don't come up for it.)
+                screen.beginHold()
                 player.pause()
                 Diagnostics.shared.notePlayback(String(format: "%@: %.1f s in, the TV began changing its picture mode again: the film held still until it was done", title, at))
             }
@@ -939,7 +1006,9 @@ final class OwnPlayer {
                 settledSince = nil
                 // The layer timed its frames for the mode before: made again for this one.
                 screen.renewPictureLayer()
-                player.play()
+                // On again, unless Pause was pressed meanwhile or the app was put away (it's there, stopped, when the
+                // app comes back: it went on playing unseen, or started by itself on the way back).
+                if screen.endHold(), UIApplication.shared.applicationState != .background { player.play() }
             }
         }
     }
