@@ -1128,8 +1128,8 @@ public final class FilmPlayer: @unchecked Sendable {
                     for (sample, buffer) in zip(run.samples, all) {
                         // Frames that show before the one decoding started from can't be decoded: left out.
                         if pipe.dropBefore.isValid, CMTimeCompare(sample.shown, pipe.dropBefore) < 0 { continue }
-                        // Between there and where the film is wanted from: decoded, not shown.
-                        if CMTimeCompare(sample.shown, pipe.showFrom) < 0 { FilmSampleBuffers.hide(buffer) }
+                        // Between there and where the film is wanted from: decoded, not shown (`over`).
+                        if Self.over(shown: sample.shown, lasts: sample.lasts, by: pipe.showFrom) { FilmSampleBuffers.hide(buffer) }
                         pipe.ready.append(buffer)
                     }
                 }
@@ -1143,6 +1143,18 @@ public final class FilmPlayer: @unchecked Sendable {
             fill(pipe)
             judge()
         }
+    }
+
+    /// Whether a frame shown at [shown] for [lasts] is over by [from], where the film is wanted from after a move: it's
+    /// decoded then, not shown. The frame showing at that moment (begun a little before it) is shown: hidden too, a
+    /// film moved while paused (a skip, the bar, a return from the Home screen) kept the picture from before the move,
+    /// or black, until it played, since the frame after it is due only once the clock moves. A frame whose length
+    /// isn't known is hidden when it begins before [from], as before.
+    static func over(shown: CMTime, lasts: CMTime, by from: CMTime) -> Bool {
+        if lasts.isNumeric, lasts.value > 0 {
+            return CMTimeCompare(CMTimeAdd(shown, lasts), from) <= 0
+        }
+        return CMTimeCompare(shown, from) < 0
     }
 
     /// [run] with each frame shown on the film's own beat (`FilmFrameGrid`), lasting one frame, and decoded no later

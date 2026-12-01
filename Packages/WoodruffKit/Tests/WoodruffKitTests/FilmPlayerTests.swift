@@ -1024,4 +1024,29 @@ extension FilmPlayerTests {
         for start in fakes.starts { XCTAssertEqual(Array(start.prefix(4)), [0x7F, 0xFE, 0x80, 0x01]) }
         player.close()
     }
+
+    /// After a move, the frames before where the film is wanted from are decoded and not shown; the frame showing at
+    /// that moment (begun a little before it) is shown, so a film moved while paused shows the picture at its new
+    /// place, not the one from before the move (or black) until it plays.
+    func testTheFrameShowingWhereAFilmIsMovedToIsShown() {
+        let frame = CMTime(value: 1001, timescale: 24000)
+        func at(_ n: Int64) -> CMTime { CMTime(value: 1001 * n, timescale: 24000) }
+        // Moved to 41:27.3 (to the 1/600 s), which falls inside frame 59,635 of a film at 24000/1001.
+        let to = CMTime(value: 1_492_380, timescale: 600)
+        let covering = Int64((to.seconds / frame.seconds).rounded(.down))
+        XCTAssertLessThan(CMTimeCompare(at(covering), to), 0)
+        XCTAssertGreaterThan(CMTimeCompare(CMTimeAdd(at(covering), frame), to), 0)
+        XCTAssertFalse(FilmPlayer.over(shown: at(covering), lasts: frame, by: to), "the frame showing then")
+        XCTAssertTrue(FilmPlayer.over(shown: at(covering - 1), lasts: frame, by: to), "the frame before it")
+        XCTAssertTrue(FilmPlayer.over(shown: at(covering - 24), lasts: frame, by: to))
+        XCTAssertFalse(FilmPlayer.over(shown: at(covering + 1), lasts: frame, by: to), "the frame after it")
+        // A frame ending just as the place begins is over; one beginning exactly there is shown.
+        XCTAssertTrue(FilmPlayer.over(shown: CMTimeSubtract(at(10), frame), lasts: frame, by: at(10)))
+        XCTAssertFalse(FilmPlayer.over(shown: at(10), lasts: frame, by: at(10)))
+        // A frame whose length isn't known: hidden when it begins before the place, as before.
+        XCTAssertTrue(FilmPlayer.over(shown: at(covering), lasts: .invalid, by: to))
+        XCTAssertTrue(FilmPlayer.over(shown: at(covering), lasts: .zero, by: to))
+        XCTAssertFalse(FilmPlayer.over(shown: at(covering + 1), lasts: .invalid, by: to))
+        XCTAssertFalse(FilmPlayer.over(shown: at(covering), lasts: frame, by: .zero))
+    }
 }
