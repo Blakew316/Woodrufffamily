@@ -584,6 +584,14 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
     /// for it while the film shows (`TVAlerts`' window too, made after the film started).
     static private(set) var filmCriteria: AVDisplayCriteria?
 
+    /// The TV goes back to the mode it was in, with no film's screen left to ask: a film let go of to be opened again
+    /// (`keepsDisplay`) that wasn't opened after all.
+    static func giveBackDisplay() {
+        guard filmCriteria != nil else { return }
+        filmCriteria = nil
+        for w in windows { w.avDisplayManager.preferredDisplayCriteria = nil }
+    }
+
     private static var windows: [UIWindow] {
         UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
     }

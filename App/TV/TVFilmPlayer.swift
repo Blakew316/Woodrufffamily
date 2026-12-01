@@ -71,6 +71,8 @@ final class OwnPlayer {
     private var settledSince: Date?
     private var opening: Task<Void, Never>?
     private var watchdog: Task<Void, Never>?
+    /// The film let go of to be opened again by itself a moment later (`openAgain`).
+    private var reopening: Task<Void, Never>?
     /// The film has been told to play; it has played (its first frame moved).
     private var begun = false
     private var started = false
@@ -370,6 +372,9 @@ final class OwnPlayer {
     /// Closes the film showing here, without a word (another player, or another film, takes over). [keepDisplay]: the
     /// next is one of this player's own, so the TV stays in the film's picture mode for it (`FilmScreen.keepsDisplay`).
     func closeForAnother(keepDisplay: Bool = false) {
+        // (A film waiting to be opened again by itself isn't, once another takes over.)
+        reopening?.cancel()
+        reopening = nil
         let old = screen
         old?.onGone = nil
         old?.keepsDisplay = keepDisplay
@@ -851,8 +856,22 @@ final class OwnPlayer {
             ImageStore.shared.memory.empty()
             BlurStore.empty()
         }
-        Task { @MainActor in
+        // Not over a film started meanwhile (here, or in Apple's player), nor with the app put away (it opened and
+        // played unseen, or as the app came back, with nobody pressing Play): with neither, the note that a film is on
+        // screen goes too.
+        reopening?.cancel()
+        reopening = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.reopening = nil
+            guard self.current == nil, !NativePlayer.shared.isOpen, UIApplication.shared.applicationState != .background else {
+                if self.current == nil, !NativePlayer.shared.isOpen {
+                    PlayCrumb.clear()
+                    // (The TV was left in the film's picture mode for it: back to the menus'.)
+                    FilmScreen.giveBackDisplay()
+                }
+                return
+            }
             OwnPlayer.start(again)
         }
         return true
