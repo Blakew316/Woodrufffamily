@@ -49,8 +49,8 @@ final class DriveStream: NSObject {
     func overLimitNow() -> Bool { loader.notes.overLimit }
 
     /// Whether the start fetched ahead turned out to be another file's (the film was saved over in Drive since), and
-    /// Apple's player's requests were turned away for it: the film is opened again on a new stream, which asks Google
-    /// for its start itself, rather than said to be one that can't be played.
+    /// Apple's player's requests and the app's own player's reads were turned away for it: the film is opened again on
+    /// a new stream, which asks Google for its start itself, rather than said to be one that can't be played.
     func savedOverNow() -> Bool { loader.notes.savedOver }
 
     /// The file's size once Google has said, and the fastest the film has arrived here (megabits a second; 0 when
@@ -715,6 +715,9 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
     /// whether the file is still the one they were fetched from (`said`).
     private var adoptedTotal: Int64?
     private weak var adoptedHead: Piece?
+    /// The start fetched ahead was another file's (`startWasAnother`): what the app's own player's reads are turned
+    /// away with from then on.
+    private var anotherFile: GoogleDrive.Failure?
     /// Google flagged the file: asked for with that acknowledged (allowed for its owner).
     private var acknowledge = false
     /// Why Apple's player can't open this file, once known.
@@ -923,8 +926,8 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
 
     /// Google's first answer gives the file another size than the start fetched ahead came with: the film was saved
     /// over in Drive since. That start goes, and every request of Apple's player open now is turned away (it was told
-    /// the other file's size, and may have read its start), so the film is opened again, or handed to the app's own
-    /// player, on a new stream that asks Google for its start itself.
+    /// the other file's size, and may have read its start), and every read of the app's own player, now and from then
+    /// on, so the film is opened again on a new stream that asks Google for its start itself.
     private func startWasAnother(had: Int64, now: Int64) {
         if let head = adoptedHead {
             pieces.removeAll { $0 === head }
@@ -941,6 +944,13 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         for want in all where !want.request.isCancelled && !want.request.isFinished {
             want.request.finishLoading(with: URLError(.resourceUnavailable))
         }
+        // The app's own player's too, those waiting now and any it makes after (`read`): it may have read the other
+        // file's start, and the index in it, and would go on reading this file at that file's places. Not with the
+        // connection's kind of failure, which it asks again for (and would then be handed this file's bytes): with
+        // this, it stops at once, and its film is opened again on a new stream.
+        let gone = GoogleDrive.Failure("The film was changed in Google Drive as it opened. Play it again.")
+        anotherFile = gone
+        for read in reads { fail(read, gone) }
         settle()
         let what = (name.isEmpty ? "A Drive film" : name) + " is \(now) bytes in Drive, not the \(had) its start fetched ahead came with (saved over since): that start let go"
         Task { @MainActor in Diagnostics.shared.notePlayback(what) }
@@ -966,6 +976,11 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
     /// can be, else as the pieces arrive. Answered on the stream queue.
     func read(from offset: Int64, count: Int, lane: Int, then: @escaping (Result<Data, Error>) -> Void) {
         adopt()
+        // Not from a stream whose start fetched ahead was another file's (`startWasAnother`).
+        if let gone = anotherFile {
+            then(.failure(gone))
+            return
+        }
         let read = Read(lane: lane, at: offset, end: offset + Int64(max(0, count)), then: then)
         read.data.reserveCapacity(max(0, count))
         reads.append(read)

@@ -331,6 +331,9 @@ final class OwnPlayer {
             }
         } catch {
             guard current?.id == play.id, self.screen === screen, !said else { return }
+            // Saved over in Drive since its start was fetched ahead: opened again on a new stream (`reopenSavedOver`),
+            // not handed to Apple's player or said to be one that can't be played.
+            if reopenSavedOver(play) { return }
             // A picture this Apple TV can't show: said, rather than handed to Apple's player, which can't show it either
             // (it played the sound over a black screen).
             if case FilmPlayer.Failure.cantShow(let kind)? = error as? FilmPlayer.Failure {
@@ -653,6 +656,7 @@ final class OwnPlayer {
             }
         }
         if state == .failed, !said {
+            if reopenSavedOver(play) { return }
             failed(why(player.failure))
             return
         }
@@ -851,6 +855,22 @@ final class OwnPlayer {
             return
         }
         screen.fail("Can’t Play This Here", words)
+    }
+
+    /// The film's stream turned its reads away because the start fetched ahead was another file's: the film was saved
+    /// over in Drive since (`DriveStream.savedOverNow`). It's opened again at once on a new stream, as for a kept index
+    /// that's no longer the film's (`tick`), from where it was, or where it was to start if it hadn't played. The new
+    /// stream asks Google for the file's start itself (a start fetched ahead is taken by the one stream that looks for
+    /// it), so this can't come round again. False, and nothing done, when that isn't why it stopped.
+    private func reopenSavedOver(_ play: PhonePlay) -> Bool {
+        guard !said, let stream, stream.savedOverNow(), stream.refusalNow() == nil else { return false }
+        var again = play
+        if started, let player { again.start = player.time }
+        // (With what was chosen in it, as for a film opened again by itself: `openAgain`.)
+        if let player { Self.carried = (play.key, PhonePlayback.choices(of: player, speed: 1)) }
+        Diagnostics.shared.notePlayback("\(play.title), the app’s own player: saved over in Drive as it opened: opened again from \(PhonePlayback.clock(again.start))")
+        present(again)
+        return true
     }
 
     /// Lets go of everything the film held and opens it again from just before where it is, by itself. False (nothing
