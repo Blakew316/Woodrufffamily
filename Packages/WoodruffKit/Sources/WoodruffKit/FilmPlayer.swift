@@ -294,8 +294,9 @@ public final class FilmPlayer: @unchecked Sendable {
     private let asset: AVAsset
     private let bytes: FilmBytes
     private let queue = DispatchQueue(label: "woodruff.film-player", qos: .userInitiated)
-    /// The sound's clock: the film's time, which everything else follows.
-    private let clock = AVSampleBufferRenderSynchronizer()
+    /// The sound's clock: the film's time, which everything else follows. (Set only here, but for the tests' stand-in
+    /// for the sound output, `soundOffItsOutput`.)
+    private var clock = AVSampleBufferRenderSynchronizer()
     /// The picture's clock: the host's (the screen's), started with the sound's and kept within a frame of it.
     private let pictureClock = AVSampleBufferRenderSynchronizer()
     /// How fast both clocks run while the film plays (`speed`): 1 unless asked otherwise.
@@ -792,30 +793,54 @@ public final class FilmPlayer: @unchecked Sendable {
         soundRenderer.isMuted = off
     }
 
-    /// The two clocks as they stand: how far the picture's is ahead of the sound's, less the Sound Timing lead
-    /// (seconds), and whether each runs. (For the tests: read on the player's queue.)
-    var clocksNow: (pictureAhead: Double, soundRuns: Bool, pictureRuns: Bool) {
-        queue.sync { () -> (pictureAhead: Double, soundRuns: Bool, pictureRuns: Bool) in
+    /// The two clocks: how far the picture's is ahead of the sound's, less the Sound Timing lead (seconds), whether
+    /// each runs, and whether the picture's is held for the sound (`holdPictureForSound`).
+    typealias Clocks = (pictureAhead: Double, soundRuns: Bool, pictureRuns: Bool, held: Bool)
+
+    /// The two clocks as they stand, read on the player's queue after what it was asked before. (For the tests.)
+    var clocksNow: Clocks { clocks(after: 0) }
+
+    /// The two clocks once the player's queue has done nothing else for [seconds] after what it was asked before: what
+    /// a change has made of them, with no look at them (`holdPictureForSound`, at every tick) in between, and after a
+    /// clock told to go at a moment just ahead has gone. (For the tests.)
+    func clocks(after seconds: Double) -> Clocks {
+        queue.sync { () -> Clocks in
+            if seconds > 0 { Thread.sleep(forTimeInterval: seconds) }
             let host = CMClockGetHostTimeClock()
             let now = CMClockGetTime(host)
             let ahead = CMTimeSubtract(CMTimeSubtract(CMSyncConvertTime(now, from: host, to: self.pictureClock.timebase),
                                                       CMSyncConvertTime(now, from: host, to: self.clock.timebase)), self.pictureLead).seconds
             return (pictureAhead: ahead, soundRuns: CMTimebaseGetRate(self.clock.timebase) > 0,
-                    pictureRuns: CMTimebaseGetRate(self.pictureClock.timebase) > 0)
+                    pictureRuns: CMTimebaseGetRate(self.pictureClock.timebase) > 0, held: self.pictureHeldForSound)
         }
     }
 
-    /// The sound's clock stopped where it stands, or started again from there, as a sound output that stops for a
-    /// moment does. (For the tests of `holdPictureForSound`.)
-    func soundStandsStill(_ still: Bool) {
-        queue.async {
-            if still {
-                self.clock.rate = 0
-            } else {
-                self.clock.setRate(self.speedNow, time: self.clock.currentTime())
-            }
+    /// The tests' stand-in for the sound output: the sound renderer stays on a clock of its own that's never started,
+    /// and the film's clock (the sound's) becomes one with no renderer, which goes by the host's clock and so runs the
+    /// moment it's told to, where a Mac's own output (Bluetooth, AirPlay, HDMI, or none on a build machine) starts its
+    /// clock in its own time. `soundStandsStill` then says when it stands still. Asked before the film is started;
+    /// returns the sound renderer's clock, for the test to keep. (For the tests.)
+    func soundOffItsOutput() -> AVSampleBufferRenderSynchronizer {
+        queue.sync { () -> AVSampleBufferRenderSynchronizer in
+            let output = self.clock
+            let hosts = AVSampleBufferRenderSynchronizer()
+            hosts.delaysRateChangeUntilHasSufficientMediaData = false
+            self.clock = hosts
+            return output
         }
     }
+
+    /// The sound's clock standing still where it stands while it says it runs (its rate above 0, as a sound output's
+    /// does that is slow to start or stops for a moment: `standingStill`), or going on again from there at the film's
+    /// speed. (For the tests of `holdPictureForSound`, on the stand-in for the sound output: `soundOffItsOutput`.)
+    func soundStandsStill(_ still: Bool) {
+        queue.async {
+            self.clock.setRate(still ? FilmPlayer.standingStill : self.speedNow, time: self.clock.currentTime())
+        }
+    }
+
+    /// The rate of a clock that says it runs and doesn't move (a tenth of a millisecond a second). (For the tests.)
+    static let standingStill: Float = 0.0001
 
     /// Starts the film from [seconds] in: it plays as soon as enough of it is ready.
     public func start(at seconds: Double) {
