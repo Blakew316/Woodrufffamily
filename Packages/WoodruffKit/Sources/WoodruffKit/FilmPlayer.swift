@@ -794,6 +794,9 @@ public final class FilmPlayer: @unchecked Sendable {
             }
             guard !self.wanted else { return }
             self.wanted = true
+            // How long it takes to start is timed from here too: the app's players place a film and then play it,
+            // and only `start` timed it, so a slow start was never in the Macs' log. (Only the first start is noted.)
+            if self.startAsked == nil { self.startAsked = Date() }
             self.waiting = true
             self.publish()
             self.judge()

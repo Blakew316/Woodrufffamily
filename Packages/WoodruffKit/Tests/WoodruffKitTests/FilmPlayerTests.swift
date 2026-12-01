@@ -329,6 +329,30 @@ final class FilmPlayerTests: XCTestCase {
         withExtendedLifetime(r) {}
     }
 
+    /// A film placed and then played, as the app's players start one, says how long it took to start; paused and
+    /// played again, it still says how long its first start took.
+    func testAFilmPlacedThenPlayedSaysHowLongItTookToStart() async throws {
+        let r = try rig("h264-aac")
+        try await r.player.open()
+        r.player.show(on: r.layer.sampleBufferRenderer)
+        r.player.seek(to: 1)
+        r.player.play()
+        let playing = await wait(6) { r.player.state == .playing }
+        XCTAssertTrue(playing, "state \(r.player.state), failure \(String(describing: r.player.failure))")
+        let started = try XCTUnwrap(r.player.notes.started)
+        XCTAssertGreaterThan(started, 0)
+        XCTAssertLessThan(started, 6)
+        r.player.pause()
+        let paused = await wait(2) { r.player.state == .paused }
+        XCTAssertTrue(paused)
+        r.player.play()
+        let again = await wait(6) { r.player.state == .playing }
+        XCTAssertTrue(again, "state \(r.player.state), failure \(String(describing: r.player.failure))")
+        XCTAssertEqual(r.player.notes.started, started)
+        r.player.close()
+        withExtendedLifetime(r) {}
+    }
+
     /// The film arriving slower than it plays: the clock stops (once, not a stutter), and goes on when there's
     /// enough again.
     func testItWaitsWhenTheFilmHasntArrivedAndGoesOn() async throws {
