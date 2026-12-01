@@ -379,7 +379,10 @@ final class OwnPlayer {
     /// Closes the film showing here, without a word (another player, or another film, takes over). [keepDisplay]: the
     /// next is one of this player's own, so the TV stays in the film's picture mode for it (`FilmScreen.keepsDisplay`).
     func closeForAnother(keepDisplay: Bool = false) {
-        // (A film waiting to be opened again by itself isn't, once another takes over.)
+        // (A film waiting to be opened again by itself isn't, once another takes over. The TV was left in its picture
+        // mode for it: given back unless the next is one of this player's own, which asks for its own. Kept, a camera
+        // pill's window asked for the old film's mode over Apple's player's film, and over the menus after it.)
+        if reopening != nil, !keepDisplay { FilmScreen.giveBackDisplay() }
         reopening?.cancel()
         reopening = nil
         let old = screen
@@ -876,6 +879,10 @@ final class OwnPlayer {
                     PlayCrumb.clear()
                     // (The TV was left in the film's picture mode for it: back to the menus'.)
                     FilmScreen.giveBackDisplay()
+                } else if self.current == nil {
+                    // Apple's player has the TV, and asks for its film's mode on the app's window: only this player's
+                    // note of the old film's mode goes (`TVAlerts` gave it to its pill's window over Apple's film).
+                    FilmScreen.forgetFilmCriteria()
                 }
                 return
             }

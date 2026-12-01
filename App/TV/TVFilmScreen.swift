@@ -596,6 +596,12 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
         for w in windows { w.avDisplayManager.preferredDisplayCriteria = nil }
     }
 
+    /// The film's picture mode forgotten, the windows left asking for what they ask: for a film let go of to be opened
+    /// again when Apple's player has taken over meanwhile (it asks for its own film's mode on the app's window).
+    static func forgetFilmCriteria() {
+        filmCriteria = nil
+    }
+
     private static var windows: [UIWindow] {
         UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
     }
