@@ -837,6 +837,10 @@ public final class FilmPlayer: @unchecked Sendable {
         // (Sound Apple can't decode never goes to its decoder: with no decoder of the app's, it isn't taken.)
         guard loaded.ours == nil || pipe.decoding != nil else { return false }
         if let old = soundPipe, old.requesting { soundRenderer.stopRequestingMediaData() }
+        // What the old track asked for and hasn't had isn't wanted (asked before the new track's first read, so only
+        // the old reads go): left with the stream, it put the stream's place for the sound back on the old track when
+        // it came, and could have it fetch more there.
+        if soundPipe != nil { bytes.done(lane: FilmLane.sound) }
         soundPipe = pipe
         reset(pipe, to: clock.currentTime())
         lock.lock()
@@ -892,9 +896,10 @@ public final class FilmPlayer: @unchecked Sendable {
         queue.async {
             guard self.opened, !self.closed else { return }
             self.wordsReader = id.flatMap { self.wordTracks[$0] }.flatMap { FilmTrackReader(track: $0.track, shift: $0.shift) }
-            // None: where they were read is no place the film is read from any more (left as one, it kept the
-            // pieces around it and let what the picture had just left go first).
-            if self.wordsReader == nil { self.bytes.done(lane: FilmLane.words) }
+            // Where they were read is no place the film is read from any more (left as one, it kept the pieces around
+            // it and let what the picture had just left go first), and what the track before asked for isn't wanted.
+            // Another track's first read puts the place where it reads.
+            self.bytes.done(lane: FilmLane.words)
             self.resetWords(to: self.clock.currentTime())
             self.lock.lock()
             self.sharedFilm.showing = self.wordsReader == nil ? nil : id

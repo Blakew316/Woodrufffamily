@@ -83,6 +83,18 @@ private final class TestBytes: FilmBytes {
         lock.lock(); forgot += 1; lock.unlock()
     }
 
+    /// The lanes the player said read no more (`done`), in turn.
+    private var dones: [Int] = []
+
+    func done(lane: Int) {
+        lock.lock(); dones.append(lane); lock.unlock()
+    }
+
+    var doneLanes: [Int] {
+        lock.lock(); defer { lock.unlock() }
+        return dones
+    }
+
     func asked(lane: Int) -> [Asked] {
         lock.lock(); defer { lock.unlock() }
         return log.filter { $0.lane == lane }
@@ -455,6 +467,8 @@ final class FilmPlayerTests: XCTestCase {
         let said = await wait(3) { r.player.line == "First line" }
         XCTAssertTrue(said, "line \(String(describing: r.player.line)) at \(r.player.time)")
         XCTAssertEqual(r.player.film.showing, film.words.first?.id)
+        // A subtitle track chosen: what any track before it asked for, and where it read, aren't the stream's to keep.
+        XCTAssertTrue(r.bytes.doneLanes.contains(FilmLane.words))
 
         // Another sound track, mid-film: it goes on from where it is.
         let spanish = try XCTUnwrap(film.sounds.first { $0.language == "spa" })
@@ -463,6 +477,8 @@ final class FilmPlayerTests: XCTestCase {
             r.player.choose(sound: spanish.id)
             let chosen = await wait(2) { r.player.film.sound == spanish.id }
             XCTAssertTrue(chosen)
+            // What the track before asked for and hasn't had isn't wanted any more.
+            XCTAssertTrue(r.bytes.doneLanes.contains(FilmLane.sound))
             let onAgain = await wait(6) { r.player.state == .playing && r.player.time > before + 0.3 }
             XCTAssertTrue(onAgain, "state \(r.player.state) at \(r.player.time), failure \(String(describing: r.player.failure))")
         }
