@@ -315,6 +315,9 @@ enum GoogleDrive {
             return Failure("Google Drive is busy. Try again in a minute.")
         case (_, "downloadQuotaExceeded"):
             return Failure(thisFilmRefused)
+        // (Refused even with the flag acknowledged, which only the file's owner may do.)
+        case (_, "cannotDownloadAbusiveFile"):
+            return Failure("Google flagged this file, so only its owner can play or download it.")
         case (_, "insufficientPermissions"), (_, "insufficientFilePermissions"), (_, "appNotAuthorizedToFile"):
             return Failure("Google Drive didn’t allow this. Sign out in Settings → Watch, sign in again and tick every box on Google’s screen.")
         case (404, _): return Failure("That file isn’t in Google Drive any more.")

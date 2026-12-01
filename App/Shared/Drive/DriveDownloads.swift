@@ -43,6 +43,10 @@ final class DriveDownloads: NSObject {
     @ObservationIgnored private var retried: Set<String> = []
     /// Going on from where they stopped (made from their resume data), since the app opened.
     @ObservationIgnored private var resumed: Set<String> = []
+    /// Files Google flagged (`cannotDownloadAbusiveFile`): asked for with that acknowledged, which their owner may, as
+    /// a film's stream does. (Never acknowledged, a film that streamed could never be downloaded, with "Google Drive
+    /// answered 403." each time.)
+    @ObservationIgnored private var flagged: Set<String> = []
     /// Stopped to be picked up again with another cellular rule (`applyCellular`).
     @ObservationIgnored private var restarting: Set<String> = []
     /// Tasks the app itself stopped, until the session says they've ended: what stopped each says what's next.
@@ -253,6 +257,17 @@ final class DriveDownloads: NSObject {
                 ?? Date().timeIntervalSince1970 + 3000
             // Removed while the token came, or finished meanwhile (an earlier request for it that ended).
             guard let now = item(file), now.state != "ready" else { startWaiting(); return }
+            // Going on from where it stopped: Google is asked first whether it sends the film now (`sends`, kept for an
+            // hour). Refused with its daily limit, it stays as it is, all it has received kept for Try Again: sent
+            // anyway, that request was refused, then the next from the start, and the 18 GB already here were lost.
+            if Self.hasResume(file), await GoogleDrive.sends(file) == false {
+                guard item(file) != nil else { startWaiting(); return }
+                update(file) { $0.state = "failed"; $0.error = GoogleDrive.thisFilmRefused }
+                save()
+                startWaiting()
+                return
+            }
+            guard let still = item(file), still.state != "ready", tasks[file] == nil else { startWaiting(); return }
             let made = task(for: file, token: token, until: until)
             let t = made.task
             t.taskDescription = file
@@ -292,7 +307,7 @@ final class DriveDownloads: NSObject {
             }
             Diagnostics.shared.notePlayback("Downloads: \(name) couldn’t go on from where it stopped (the sign-in its request carries had run out); it starts again from the beginning")
         }
-        var r = URLRequest(url: GoogleDrive.mediaURL(file))
+        var r = URLRequest(url: GoogleDrive.mediaURL(file, acknowledgeAbuse: flagged.contains(file)))
         r.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         r.allowsCellularAccess = Self.cellular
         r.allowsExpensiveNetworkAccess = Self.expensive
@@ -627,6 +642,7 @@ extension DriveDownloads: URLSessionDownloadDelegate {
             let target = DriveDownloads.localFile(f)
             var moved = false
             var refused: String?
+            var why = ""
             if sent {
                 // Removed as it finished: not kept, where nothing would list it or count its space.
                 if current, item(f) != nil {
@@ -639,12 +655,22 @@ extension DriveDownloads: URLSessionDownloadDelegate {
                 var body: Data?
                 if small { body = try? Data(contentsOf: location) }
                 refused = GoogleDrive.failure(code, body).message
+                why = GoogleDrive.reason(body)
             }
             guard current else { return }
             let size = (try? FileManager.default.attributesOfItem(atPath: target.path)[.size] as? NSNumber)?.int64Value ?? 0
             if tasks[f] === downloadTask { tasks[f] = nil }
             let wentOn = resumed.remove(f) != nil
             guard item(f) != nil else { startWaiting(); return }
+            // A file Google flagged: asked for again from the start with that acknowledged (`flagged`).
+            if !sent, why == "cannotDownloadAbusiveFile", !flagged.contains(f) {
+                flagged.insert(f)
+                Self.dropResume(f)
+                update(f) { $0.state = "waiting"; $0.done = 0 }
+                save()
+                spawn(f)
+                return
+            }
             // Once more from the start, with a fresh sign-in, when Google refused the one it carried (it ran out on the
             // way), or refused what a download going on from where it stopped asked for (that may be out of date).
             if code == 401 || (wentOn && !sent && code != 0), !retried.contains(f) {
