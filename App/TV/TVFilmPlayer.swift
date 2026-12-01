@@ -287,7 +287,14 @@ final class OwnPlayer {
                 screen.showNote("For smooth films, turn on Match Frame Rate and Match Dynamic Range in the Apple TV’s Settings > Video and Audio > Match Content.",
                                 for: 10, once: "matchContent")
             }
-            player.play()
+            // Not with the app put away while it was opening (Home pressed while the TV changed its mode): it played on
+            // unseen, or started by itself as the app came back. It's there, stopped, when the app comes back.
+            screen.toldToPlay = true
+            if screen.away || UIApplication.shared.applicationState == .background {
+                screen.left()
+            } else {
+                player.play()
+            }
             // The TV changing its picture mode again in the film's first fifteen seconds (its second step, to Dolby
             // Vision, after the rate): the film holds on its picture until the TV is done, so none of it plays unseen.
             let began = Date()
@@ -746,6 +753,10 @@ final class OwnPlayer {
             // With a film open here, shared with the family's other devices too: only written, it was gone on with
             // on another device from where the last sharing had it, minutes back.
             MainActor.assumeIsolated {
+                // A film held for the TV's picture mode stays stopped: the hold's end started it again, unseen or as
+                // the app came back (`holdThroughSwitch`).
+                self?.heldForSwitch = false
+                self?.settledSince = nil
                 self?.report()
                 if self?.current != nil {
                     PhonePlayback.shareAsPutAway()
@@ -926,6 +937,8 @@ final class OwnPlayer {
             settledSince = nil
             if !heldForSwitch, player.state == .playing || player.state == .waiting {
                 heldForSwitch = true
+                // (The screen first: this stop is nobody's, so the controls don't come up for it.)
+                screen.beginHold()
                 player.pause()
                 Diagnostics.shared.notePlayback(String(format: "%@: %.1f s in, the TV began changing its picture mode again: the film held still until it was done", title, at))
             }
@@ -937,7 +950,9 @@ final class OwnPlayer {
                 settledSince = nil
                 // The layer timed its frames for the mode before: made again for this one.
                 screen.renewPictureLayer()
-                player.play()
+                // On again, unless Pause was pressed meanwhile or the app was put away (it's there, stopped, when the
+                // app comes back: it went on playing unseen, or started by itself on the way back).
+                if screen.endHold(), UIApplication.shared.applicationState != .background { player.play() }
             }
         }
     }
