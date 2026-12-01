@@ -2218,9 +2218,10 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
             DriveLibrary.shared.flush(wait: false)
             Task { await DriveLibrary.shared.sync() }
         } else {
-            // Closed with the app away (picture in picture's own close button over another app): shared with the
-            // system holding the app open until that's done, as when it's put away. Left to a plain sync, the app
-            // was suspended part-way through it, and a TV went on with the film from up to ten minutes back.
+            // Closed with the app away or going (picture in picture's own close button over another app, or picture
+            // in picture failing to start as the app was put away): shared with the system holding the app open until
+            // that's done, as when it's put away. Left to a plain sync, the app was suspended part-way through it, and
+            // a TV went on with the film from up to ten minutes back.
             PhonePlayback.shareAsPutAway()
         }
         if let t = ticker { player?.removeTimeObserver(t) }
