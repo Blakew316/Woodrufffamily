@@ -61,6 +61,8 @@ final class CameraSound: NSObject, RTCAudioDevice {
     var isPlaying: Bool { lock.lock(); defer { lock.unlock() }; return playing }
     var isRecordingInitialized: Bool { lock.lock(); defer { lock.unlock() }; return recordingReady }
     var isRecording: Bool { lock.lock(); defer { lock.unlock() }; return recordingOn }
+    /// A camera's sound is playing now (a film closing leaves the sound on for it: `NativePlayer.letSoundGo`).
+    var speaking: Bool { lock.lock(); defer { lock.unlock() }; return speakerOn }
 
     func initialize(with delegate: RTCAudioDeviceDelegate) -> Bool {
         lock.lock()

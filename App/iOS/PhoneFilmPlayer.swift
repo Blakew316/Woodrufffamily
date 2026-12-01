@@ -556,6 +556,11 @@ final class PhoneOwnPlayer {
         return .moved
     }
 
+    /// Where the film showing here has got to is kept now (`PhonePlayback.keepPlaces`).
+    func keepPlace() {
+        report()
+    }
+
     /// Where it got to, once it has played (one that never started would only stamp its old place as the newest).
     private func report() {
         guard started, let player, let play = current else { return }

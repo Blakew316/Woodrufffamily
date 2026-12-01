@@ -1880,6 +1880,10 @@ enum PlayRouter {
         #endif
         // Settings → Watch: Play plays on this device (Play On… still picks a TV).
         if tv == nil, PhonePlayback.playsHere, PhonePlayback.canPlay(a) {
+            // The film playing here now keeps its place first: Play pressed again on that same film (its tile, its
+            // page's Resume) closes it and opens it again from where it is, not from its last report, up to ten
+            // seconds back.
+            PhonePlayback.keepPlaces()
             guard let p = PhonePlayback.play(a, fleet: fleet, fromStart: fromStart) else { return false }
             #if os(tvOS)
             // Apple TV: in the app's own player when it's one of its films (the ones Apple's player stutters on, or
