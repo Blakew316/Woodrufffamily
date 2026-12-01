@@ -925,6 +925,9 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
             pieces.removeAll { $0 === head }
             unfile(head)
         }
+        // (Its type too is the new file's, as this answer says it.)
+        mime = nil
+        unplayable = nil
         let all = wants
         wants = []
         for want in all where !want.request.isCancelled && !want.request.isFinished {
