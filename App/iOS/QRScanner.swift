@@ -109,6 +109,17 @@ struct QRScannerView: UIViewControllerRepresentable {
             sessionQueue.async { [session] in session.stopRunning() }
         }
 
+        /// Back after the sheet was pulled down a little and let go (it sprang back): the camera stopped as the pull
+        /// began, and starts again. (It stood frozen, and never read the code, until the sheet was closed and opened
+        /// again.) Not once a code has been read, nor before the camera is set up (`setUp` starts it then).
+        override func viewWillAppear(_ animated: Bool) {
+            super.viewWillAppear(animated)
+            guard preview != nil, !done else { return }
+            sessionQueue.async { [session] in
+                if !session.isRunning { session.startRunning() }
+            }
+        }
+
         func metadataOutput(_ output: AVCaptureMetadataOutput, didOutput objects: [AVMetadataObject], from connection: AVCaptureConnection) {
             guard !done, let code = (objects.first as? AVMetadataMachineReadableCodeObject)?.stringValue else { return }
             done = true
