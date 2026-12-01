@@ -603,17 +603,21 @@ private final class FakeSound: FilmSoundDecoder {
     private let rate: Int
     /// The sound it gives belongs this many frames before the packet (a decoder that hands sound over late).
     private let early: Int
+    /// The packets (counted from one) nothing can be made of: damaged ones.
+    private let loses: Set<Int>
     private let samples: UnsafeMutableBufferPointer<Float>
     private let lock = NSLock()
     private var packets = 0
     private var starts: [Data] = []
     private var flushes = 0
 
-    init(frames: Int, channels: Int = 6, rate: Int = 48000, early: Int = 0, gives: Bool = true, growAfter: Int? = nil, growTo: Int = 6) {
+    init(frames: Int, channels: Int = 6, rate: Int = 48000, early: Int = 0, gives: Bool = true, growAfter: Int? = nil, growTo: Int = 6,
+         loses: Set<Int> = []) {
         self.frames = frames
         self.channels = channels
         self.rate = rate
         self.early = early
+        self.loses = loses
         self.gives = gives
         self.growAfter = growAfter
         self.growTo = growTo
@@ -631,7 +635,7 @@ private final class FakeSound: FilmSoundDecoder {
         let nth = packets
         if starts.count < 4 { starts.append(Data(packet.prefix(8))) }
         lock.unlock()
-        guard gives else { return nil }
+        guard gives, !loses.contains(nth) else { return nil }
         let now = growAfter.map { nth > $0 ? growTo : channels } ?? channels
         return FilmDecodedSound(samples: UnsafeBufferPointer(rebasing: samples[0..<(frames * now)]), frames: frames, channels: now, rate: rate,
                                 starts: early > 0 ? seconds - Double(early) / Double(rate) : nil)
@@ -783,6 +787,98 @@ extension FilmPlayerTests {
         XCTAssertEqual(deaf.lost, 100)
         XCTAssertEqual(deaf.frames, 0)
         XCTAssertEqual(deaf.silent, 1.0, accuracy: 0.001)
+    }
+
+    /// Packets nothing could be made of (damaged) leave their time as silence: the sound after them stays where the
+    /// file puts it, in the middle of a run and at the start of the next, and the file's own rounding of its times
+    /// adds nothing. (Played end to end, the sound after each lost packet came that much early against the picture.)
+    func testLostSoundLeavesItsTimeAsSilence() throws {
+        // DTS: 512 frames to a packet at 48 kHz, 10.67 ms each.
+        func packet(_ i: Int, at time: CMTime) -> FilmSample {
+            FilmSample(offset: 1000 + Int64(i) * 4, size: 4, shown: time, decoded: time, lasts: CMTime(value: 512, timescale: 48000),
+                       sync: true, attachments: nil, format: nil)
+        }
+        func exact(_ i: Int) -> CMTime { CMTime(value: CMTimeValue(512 * i), timescale: 48000) }
+        func frames(_ buffers: [CMSampleBuffer]) -> Int { buffers.reduce(0) { $0 + CMSampleBufferGetNumSamples($1) } }
+        /// Each buffer starts where the one before it ended; where the last one ends.
+        func end(_ buffers: [CMSampleBuffer], after: CMTime = .invalid, _ what: String) -> CMTime {
+            var end = after
+            for (i, buffer) in buffers.enumerated() {
+                let starts = CMSampleBufferGetPresentationTimeStamp(buffer)
+                if end.isValid { XCTAssertEqual(starts.seconds, end.seconds, accuracy: 0.00001, "\(what): buffer \(i)") }
+                end = CMTimeAdd(starts, CMTime(value: CMTimeValue(CMSampleBufferGetNumSamples(buffer)), timescale: 48000))
+            }
+            return end
+        }
+
+        // The 31st packet of a hundred lost, in the middle of a run: 512 frames of silence in its place.
+        let run = FilmRun(offset: 1000, length: 400, samples: (0..<100).map { packet($0, at: exact($0)) })
+        let one = FilmSoundDecoding(kind: "dts", decoder: FakeSound(frames: 512, channels: 6, loses: [31]))
+        let mended = try one.buffers(of: run, bytes: Data(count: 400), from: .invalid)
+        XCTAssertEqual(one.lost, 1)
+        XCTAssertEqual(frames(mended), 100 * 512)
+        XCTAssertEqual(end(mended, "one lost").seconds, exact(100).seconds, accuracy: 0.00001)
+
+        // Four in a row: the same.
+        let four = FilmSoundDecoding(kind: "dts", decoder: FakeSound(frames: 512, channels: 6, loses: [40, 41, 42, 43]))
+        let fourMended = try four.buffers(of: run, bytes: Data(count: 400), from: .invalid)
+        XCTAssertEqual(frames(fourMended), 100 * 512)
+        XCTAssertEqual(end(fourMended, "four lost").seconds, exact(100).seconds, accuracy: 0.00001)
+
+        // The first packet of the next run lost: that run starts where the last one ended, with the silence.
+        let split = FilmSoundDecoding(kind: "dts", decoder: FakeSound(frames: 512, channels: 6, loses: [51]))
+        let first = FilmRun(offset: 1000, length: 200, samples: (0..<50).map { packet($0, at: exact($0)) })
+        let second = FilmRun(offset: 1200, length: 200, samples: (50..<100).map { packet($0, at: exact($0)) })
+        let a = try split.buffers(of: first, bytes: Data(count: 200), from: .invalid)
+        let b = try split.buffers(of: second, bytes: Data(count: 200), from: .invalid)
+        let aEnd = end(a, "first run")
+        XCTAssertEqual(aEnd.seconds, exact(50).seconds, accuracy: 0.00001)
+        XCTAssertEqual(frames(b), 50 * 512)
+        XCTAssertEqual(end(b, after: aEnd, "second run").seconds, exact(100).seconds, accuracy: 0.00001)
+
+        // Moved to another place: what was given before is forgotten, and nothing fills the time between.
+        split.flush()
+        let later = FilmRun(offset: 1000, length: 400, samples: (0..<100).map { packet($0, at: exact(1000 + $0)) })
+        let moved = try split.buffers(of: later, bytes: Data(count: 400), from: .invalid)
+        XCTAssertEqual(frames(moved), 100 * 512)
+        XCTAssertEqual(CMSampleBufferGetPresentationTimeStamp(try XCTUnwrap(moved.first)).seconds, exact(1000).seconds, accuracy: 0.00001)
+
+        // The file's times rounded to the millisecond (as many files have them), nothing lost: nothing added.
+        let rounded = FilmRun(offset: 1000, length: 400, samples: (0..<100).map {
+            packet($0, at: CMTime(value: CMTimeValue((Double(512 * $0) / 48).rounded()), timescale: 1000))
+        })
+        let plain = FilmSoundDecoding(kind: "dts", decoder: FakeSound(frames: 512, channels: 6))
+        XCTAssertEqual(frames(try plain.buffers(of: rounded, bytes: Data(count: 400), from: .invalid)), 100 * 512)
+    }
+
+    /// The sound's shape shrinking mid-run (the overhead sound given up on, the plain decoder's 7.1 taking over): what
+    /// came before in the larger shape is kept, in that shape, and the smaller follows straight on.
+    func testSoundThatShrinksKeepsWhatCameBefore() throws {
+        func packet(_ i: Int, at seconds: Double) -> FilmSample {
+            let time = CMTime(seconds: seconds, preferredTimescale: 48000)
+            return FilmSample(offset: 1000 + Int64(i) * 4, size: 4, shown: time, decoded: time, lasts: CMTime(value: 480, timescale: 48000),
+                              sync: true, attachments: nil, format: nil)
+        }
+        let run = FilmRun(offset: 1000, length: 400, samples: (0..<100).map { packet($0, at: Double($0) * 0.01) })
+        let shrinking = FilmSoundDecoding(kind: "truehd", decoder: FakeSound(frames: 480, channels: 12, growAfter: 45, growTo: 8))
+        let buffers = try shrinking.buffers(of: run, bytes: Data(count: 400), from: .invalid)
+        var shapes: [(channels: Int, frames: Int)] = []
+        var end = CMTime.invalid
+        for (i, buffer) in buffers.enumerated() {
+            let basic = try XCTUnwrap(CMSampleBufferGetFormatDescription(buffer).flatMap { CMAudioFormatDescriptionGetStreamBasicDescription($0)?.pointee })
+            shapes.append((Int(basic.mChannelsPerFrame), CMSampleBufferGetNumSamples(buffer)))
+            let starts = CMSampleBufferGetPresentationTimeStamp(buffer)
+            if end.isValid { XCTAssertEqual(starts.seconds, end.seconds, accuracy: 0.0001, "buffer \(i) starts where the one before ended") }
+            end = CMTimeAdd(starts, CMTime(value: CMTimeValue(CMSampleBufferGetNumSamples(buffer)), timescale: 48000))
+        }
+        XCTAssertEqual(CMSampleBufferGetPresentationTimeStamp(try XCTUnwrap(buffers.first)).seconds, 0, accuracy: 0.0001)
+        XCTAssertEqual(end.seconds, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(shapes.filter { $0.channels == 12 }.reduce(0) { $0 + $1.frames }, 45 * 480)
+        XCTAssertEqual(shapes.filter { $0.channels == 8 }.reduce(0) { $0 + $1.frames }, 55 * 480)
+        // The larger shape all comes first.
+        XCTAssertEqual(shapes.map(\.channels), shapes.map(\.channels).sorted(by: >))
+        XCTAssertEqual(shrinking.frames, 100 * 480)
+        XCTAssertEqual(shrinking.channels, 8)
     }
 
     /// The formats plain samples are handed to the renderer in: one for each shape a decoder gives.
