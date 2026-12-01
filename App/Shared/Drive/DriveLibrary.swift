@@ -451,29 +451,24 @@ final class DriveLibrary: WatchSource {
     func played(_ key: String, title: String, pos: Double, dur: Double) {
         guard key.hasPrefix("drive:") else { return }
         var s = saved.spots[key] ?? context[key] ?? Spot(title: title, pos: 0, dur: 0, at: 0)
+        // Where it was before this report: the last one here, else the place kept for it (an up-next episode's start).
+        let before = lastReport?.key == key ? lastReport?.pos : saved.spots[key].map { $0.next ? 0 : $0.pos }
+        lastReport = (key, pos)
+        // An up-next episode stopped in its first ten seconds is still up next, as on the Google TVs. (Opened from
+        // Continue Watching and closed a few seconds in, its show left Continue Watching on every device.)
+        s.next = WatchPlace.stillNext(wasNext: s.next, pos: pos)
         // A length not known this time (the player hadn't read it) keeps the one known before.
-        s.pos = pos; s.at = nowMS; s.next = false
+        s.pos = pos; s.at = nowMS
         if dur > 0 { s.dur = dur }
-        let done = s.dur > 0 && (s.dur - pos < 5_000 || pos >= 0.95 * s.dur)
+        // Played into its end, it's watched. Dragged or skipped there (to look at the ending, or a scene after the
+        // credits), only once it plays on there, or is closed there (`playStopped`): marked watched on every device by
+        // the one look, it kept its tick after it went back to where it was.
+        let end = WatchPlace.atEnd(pos: pos, dur: s.dur)
+        let jumped = end && WatchPlace.jumped(from: before, to: pos)
+        endJump = jumped ? key : nil
+        let done = end && !jumped
         if done {
-            saved.spots[key] = nil
-            saved.gone[key] = nowMS
-            saved.watched[key] = nowMS
-            saved.unwatched[key] = nil
-            // The episode after it, from what's known of this one as it's taken out: started from Continue Watching,
-            // its show's page may never have been opened here. Its season is listed first if it hasn't been yet (it
-            // is as the episode starts: `listSeason`).
-            if seasonLists.values.contains(where: { $0.contains(key) }) {
-                upNext(after: key, s)
-            } else if (context[key] ?? s).kind == "show" {
-                let taken = s
-                Task {
-                    await self.listSeason(of: key, place: taken)
-                    guard self.upNext(after: key, taken) else { return }
-                    self.unsynced = true
-                    self.store()
-                }
-            }
+            finished(key, s)
         } else if pos > 0 {
             saved.spots[key] = s
         }
@@ -487,11 +482,47 @@ final class DriveLibrary: WatchSource {
     }
     /// When a play's place was last written to disk.
     @ObservationIgnored private var playWritten = Date.distantPast
+    /// The last report here (`played`), and the title whose last report jumped into its end (`WatchPlace.jumped`).
+    @ObservationIgnored private var lastReport: (key: String, pos: Double)?
+    @ObservationIgnored private var endJump: String?
+
+    /// [key] was played to its end (or close to it): watched, its place taken out on every device, and the episode
+    /// after it up next.
+    private func finished(_ key: String, _ s: Spot) {
+        saved.spots[key] = nil
+        saved.gone[key] = nowMS
+        saved.watched[key] = nowMS
+        saved.unwatched[key] = nil
+        // The episode after it, from what's known of this one as it's taken out: started from Continue Watching,
+        // its show's page may never have been opened here. Its season is listed first if it hasn't been yet (it
+        // is as the episode starts: `listSeason`).
+        if seasonLists.values.contains(where: { $0.contains(key) }) {
+            upNext(after: key, s)
+        } else if (context[key] ?? s).kind == "show" {
+            let taken = s
+            Task {
+                await self.listSeason(of: key, place: taken)
+                guard self.upNext(after: key, taken) else { return }
+                self.unsynced = true
+                self.store()
+            }
+        }
+    }
 
     /// Plays on this device that have stopped, counted: Watch shows where each was left off as soon as one stops
-    /// (Continue Watching), not on its next look a minute later.
+    /// (Continue Watching), not on its next look a minute later. A title closed where a jump into its end took it,
+    /// not moved since, is finished after all (every player says where it stopped, `report`, before this).
     private(set) var stoppedHere = 0
-    func playStopped() { stoppedHere += 1 }
+    func playStopped() {
+        if let key = endJump, let s = saved.spots[key], let last = lastReport, last.key == key, s.pos == last.pos {
+            finished(key, s)
+            unsynced = true
+            store()
+        }
+        endJump = nil
+        lastReport = nil
+        stoppedHere += 1
+    }
 
     /// Where [key] was left off as kept now (ms), when it's part way through: the newest of this device's plays and
     /// the TVs'. A page's Resume can carry an older place (read before the last play here, or the TVs' last word).
@@ -503,18 +534,70 @@ final class DriveLibrary: WatchSource {
     /// What a play started here is part of (its show, its episode), for Continue Watching.
     @ObservationIgnored private var context: [String: Spot] = [:]
 
-    /// The episode after [key] in its season, as the next one to watch. [place]: where [key] was left off, as it was
-    /// taken out (all that's known of it when its show's page wasn't opened here). True when it was added.
+    /// The episode after [key] as the next one to watch: the next in its season, or after a season's last, the first
+    /// of the season after it (`nextSeasonFirst`, which may ask Drive: added once it has, and shared then). [place]:
+    /// where [key] was left off, as it was taken out (all that's known of it when its show's page wasn't opened
+    /// here). True when it was added now.
     @discardableResult
     private func upNext(after key: String, _ place: Spot?) -> Bool {
         guard let s = context[key] ?? place, s.kind == "show",
               let list = seasonLists.first(where: { $0.value.contains(key) })?.value,
-              let i = list.firstIndex(of: key), i + 1 < list.count else { return false }
-        let next = list[i + 1]
-        guard saved.spots[next] == nil, var c = context[next] else { return false }
-        c.pos = 0; c.dur = 0; c.at = nowMS; c.next = true
-        saved.spots[next] = c
-        return true
+              let i = list.firstIndex(of: key) else { return false }
+        guard i + 1 < list.count else {
+            // (Nothing was added after a season's last episode, as the Google TVs add the next season's first: a show
+            // watched a season at a time left Continue Watching on every device at the end of each.) Once for each:
+            // every report in the credits comes here.
+            guard !seasonAfter.contains(key) else { return false }
+            seasonAfter.insert(key)
+            Task {
+                guard let first = await self.nextSeasonFirst(after: key, place), self.upNext(first) else {
+                    // (Asked again with the next report: Drive may have been out of reach.)
+                    self.seasonAfter.remove(key)
+                    return
+                }
+                self.unsynced = true
+                self.store()
+                await self.sync()
+            }
+            return false
+        }
+        return upNext(list[i + 1])
+    }
+    /// The season finales whose next season's first episode has been made up next, or is being.
+    @ObservationIgnored private var seasonAfter: Set<String> = []
+
+    /// [next] as the episode to watch next, as the Google TVs keep it (`WatchPlace.afterFinish`): up next from its
+    /// start, also over a place kept for it that was too early to count (opened a moment by mistake: no Next was
+    /// added, and that place wasn't listed either); or, when it's part way through, its place kept and brought to the
+    /// front. True when something changed.
+    private func upNext(_ next: String) -> Bool {
+        let had = saved.spots[next]
+        switch WatchPlace.afterFinish(had: had.map { (next: $0.next, pos: $0.pos, dur: $0.dur) }) {
+        case .toFront:
+            saved.spots[next]?.at = nowMS
+            return true
+        case .upNext:
+            guard var c = context[next] ?? had else { return false }
+            c.pos = 0; c.dur = 0; c.at = nowMS; c.next = true
+            saved.spots[next] = c
+            return true
+        }
+    }
+
+    /// The first episode of the season after the one [key] ends, as the Google TVs pick it: the lowest numbered season
+    /// above it (`WatchPlace.nextSeason`), listed now if it hasn't been. Nil for a show whose episodes are all in its
+    /// own folder (its one list holds every season), after its last season, or when its seasons can't be listed.
+    /// [place]: where [key] was left off, as it was taken out.
+    private func nextSeasonFirst(after key: String, _ place: Spot?) async -> String? {
+        guard let s = saved.spots[key] ?? context[key] ?? place, s.kind == "show",
+              let show = s.titleId.flatMap({ entry($0) }), show.kind == "show",
+              let listed = seasonLists.first(where: { $0.value.contains(key) })?.key, listed != show.id else { return nil }
+        let seasons = await seasons(of: show)
+        // The season's number from its folder's name, else from the episode's own ("S01E10").
+        let current = seasons.first(where: { $0.id == listed })?.number ?? TitleNames.episodeNumber(s.title, season: nil)?.season
+        guard let i = WatchPlace.nextSeason(after: current, among: seasons.map(\.number)),
+              let eps = try? await episodeList(show, season: seasons[i]) else { return nil }
+        return eps.first?["key"] as? String
     }
     /// Each season's episodes in order, as last listed.
     @ObservationIgnored private var seasonLists: [String: [String]] = [:]
@@ -610,7 +693,7 @@ final class DriveLibrary: WatchSource {
     /// A film's Play: from where it was left off (unless nearly done).
     /// Part watched: in Continue Watching, and Resume with Start Over on its title's page. One rule for both (a spot
     /// whose length isn't known yet counts: Continue Watching showed it while its page offered only Play).
-    private func resumable(_ pos: Double, _ dur: Double) -> Bool { pos > 10_000 && (dur <= 0 || pos / dur < 0.95) }
+    private func resumable(_ pos: Double, _ dur: Double) -> Bool { WatchPlace.resumable(pos: pos, dur: dur) }
 
     private func filmPlay(_ e: Entry) -> [String: Any]? {
         guard let f = e.file else { return nil }
@@ -1484,9 +1567,11 @@ extension DriveLibrary {
         // Its season's episodes in order: as listed since the app opened, else listed now (`listSeason`, which every
         // player asks as an episode starts).
         await listSeason(of: key)
-        guard let list = seasonLists.values.first(where: { $0.contains(key) }), let i = list.firstIndex(of: key),
-              i + 1 < list.count, let after = context[list[i + 1]] else { return (story, nil) }
-        let next = list[i + 1]
+        guard let list = seasonLists.values.first(where: { $0.contains(key) }), let i = list.firstIndex(of: key) else { return (story, nil) }
+        // After a season's last episode, the next season's first (`nextSeasonFirst`): a season's finale offered none.
+        var following: String?
+        if i + 1 < list.count { following = list[i + 1] } else { following = await nextSeasonFirst(after: key, nil) }
+        guard let next = following, let after = context[next] else { return (story, nil) }
         return (story, PlayAction(key: next, title: after.title, position: resumePosition(next) ?? 0, label: nil,
                                   duration: nil, resume: true, latest: nil))
     }
