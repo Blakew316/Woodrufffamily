@@ -626,6 +626,8 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         var attempts = 0
         var busy = 0
         var signedInAgain = false
+        /// Its last request said Google's flag on the file was acknowledged (`refused`).
+        var acknowledged = false
         /// Times running a sign-in couldn't be had for it for want of the connection (`fetch`).
         var tokenTries = 0
         /// Google's refusal (its status and the reason it sent), read whole before anything is decided.
@@ -655,7 +657,9 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         /// How much it has been handed, when it may next be handed more (`pace`), and whether a later turn is
         /// already set for that.
         var handed: Int64 = 0
-        var notBefore = Date.distantPast
+        /// (On the device's steady clock, `systemUptime`, as the turn set for it is: a wall clock put back while a
+        /// request was paced held it for as long as the clock went back.)
+        var notBefore: TimeInterval = 0
         var waiting = false
         /// Since when it has waited for a part that isn't held (nil: it isn't waiting for Google).
         var owedSince: Date?
@@ -699,8 +703,12 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
     /// The file's size and type, once Google has said.
     private var total: Int64?
     private var mime: String?
-    /// What was fetched ahead of Play has been taken in.
+    /// What was fetched ahead of Play has been looked for (`adopt`).
     private var adopted = false
+    /// The size the start fetched ahead came with, and that start, until Google's first answer to this stream has said
+    /// whether the file is still the one they were fetched from (`said`).
+    private var adoptedTotal: Int64?
+    private weak var adoptedHead: Piece?
     /// Google flagged the file: asked for with that acknowledged (allowed for its owner).
     private var acknowledge = false
     /// Why Apple's player can't open this file, once known.
@@ -856,8 +864,10 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         guard !req.isCancelled, !req.isFinished else { return }
         // The app's own player has what Apple's reader was for.
         if own { req.finishLoading(with: URLError(.cancelled)); return }
-        // Its start is on the way already: that, rather than asking Google a second time.
-        if Prefetch.wait(fileID, then: { [weak self] in self?.begin(req) }) { return }
+        // Its start is on the way already: that, rather than asking Google a second time. Only for a stream's first
+        // requests: a film already playing whose page was opened (its start fetched ahead again) had every new request
+        // held until that megabyte came, with none of them counted as owed.
+        if !adopted, Prefetch.wait(fileID, then: { [weak self] in self?.begin(req) }) { return }
         adopt()
         let d = req.dataRequest
         let want = Want(request: req, at: d?.requestedOffset ?? 0, end: d.flatMap(Loader.wantedEnd))
@@ -873,11 +883,18 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         return overflow ? nil : end
     }
 
-    /// What was fetched ahead of Play (the file's start) becomes a piece like any other.
+    /// What was fetched ahead of Play (the file's start) becomes a piece like any other. Looked for once, as the
+    /// stream is first asked for something (nothing has been asked of Google yet then), and only a start fetched in
+    /// the last half hour; it's taken out as it's taken in, so a film opened again, or handed to the other player,
+    /// asks Google for its start itself. Its size isn't told on as Google's (`notes.sized`, which says whether a kept
+    /// index is still the film's): Google's first answer says that, and whether this start is the file's (`said`).
+    /// (Kept for every stream after, however old, a film saved over in Drive under the same file was handed the old
+    /// file's start and size beside the new one's bytes, and couldn't be played on that device until the app was quit.)
     private func adopt() {
-        guard !adopted, let e = Prefetch.cache[fileID] else { return }
+        guard !adopted else { return }
         adopted = true
-        if e.total > 0 { total = e.total; notes.sized(e.total) }
+        guard let e = Prefetch.cache.removeValue(forKey: fileID), Date().timeIntervalSince(e.at) < 1800 else { return }
+        if e.total > 0 { total = e.total; adoptedTotal = e.total }
         mime = e.mime
         unplayable = DriveStream.unplayable(e.mime)
         guard !e.head.isEmpty, piece(holding: 0) == nil, piece(bringing: 0) == nil else { return }
@@ -885,6 +902,37 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         p.data = e.head
         p.fetching = false
         pieces.append(p)
+        adoptedHead = p
+    }
+
+    /// Google has said the file's size ([size]): kept, once it's been seen whether the start fetched ahead was this
+    /// file's.
+    private func said(size: Int64) {
+        if let had = adoptedTotal {
+            adoptedTotal = nil
+            if had != size { startWasAnother(had: had, now: size) }
+            adoptedHead = nil
+        }
+        total = size
+    }
+
+    /// Google's first answer gives the file another size than the start fetched ahead came with: the film was saved
+    /// over in Drive since. That start goes, and every request of Apple's player open now is turned away (it was told
+    /// the other file's size, and may have read its start), so the film is opened again, or handed to the app's own
+    /// player, on a new stream that asks Google for its start itself.
+    private func startWasAnother(had: Int64, now: Int64) {
+        if let head = adoptedHead {
+            pieces.removeAll { $0 === head }
+            unfile(head)
+        }
+        let all = wants
+        wants = []
+        for want in all where !want.request.isCancelled && !want.request.isFinished {
+            want.request.finishLoading(with: URLError(.resourceUnavailable))
+        }
+        settle()
+        let what = (name.isEmpty ? "A Drive film" : name) + " is \(now) bytes in Drive, not the \(had) its start fetched ahead came with (saved over since): that start let go"
+        Task { @MainActor in Diagnostics.shared.notePlayback(what) }
     }
 
     /// The piece that holds the byte at [at], and the one being fetched that will.
@@ -1079,7 +1127,7 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         if let piece = piece(holding: want.at) {
             // Paced once it has had its first part (`burst`): the next part at a later turn of the queue.
             if want.handed >= Loader.burst {
-                let wait = want.notBefore.timeIntervalSinceNow
+                let wait = want.notBefore - ProcessInfo.processInfo.systemUptime
                 if wait > 0 {
                     if !want.waiting {
                         want.waiting = true
@@ -1096,7 +1144,7 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
             let bytes = piece.data.subdata(in: lo..<hi)
             want.at = upTo
             want.handed += Int64(bytes.count)
-            if want.handed >= Loader.burst { want.notBefore = Date().addingTimeInterval(Double(bytes.count) / Loader.pace) }
+            if want.handed >= Loader.burst { want.notBefore = ProcessInfo.processInfo.systemUptime + Double(bytes.count) / Loader.pace }
             piece.used = Date()
             notes.gave(Int64(bytes.count))
             want.owedSince = nil
@@ -1149,12 +1197,14 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
 
     /// Stops fetching the pieces on their way that nothing reads in and that aren't just ahead of a place the film is
     /// read from (the film was moved elsewhere): what has come of them is kept. After a move, the look ahead of the
-    /// old place went on arriving and the new place had none until it had.
+    /// old place went on arriving and the new place had none until it had. A place inside a piece keeps it too (a
+    /// request the player let go of a moment ago, part-way through the piece it read in: it asks again from there,
+    /// and the piece was cut off under it while the one after it was kept).
     private func dropLeftBehind() {
         let places = readingAt()
         let reach = Int64(Loader.aheadPieces + 1) * (Loader.sizes.last ?? (64 << 20))
         for p in pieces where p.fetching && !wanted(p) {
-            let near = places.contains { p.offset >= $0 - Loader.behind && p.offset - $0 <= reach }
+            let near = places.contains { $0 - Loader.behind < p.limit && p.offset - $0 <= reach }
             if !near { drop(p) }
         }
     }
@@ -1263,7 +1313,8 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         piece.tokenTries = 0
         let start = piece.end, last = piece.limit - 1
         guard start <= last else { arrived(piece); return }
-        var r = URLRequest(url: acknowledge ? GoogleDrive.mediaURL(fileID, acknowledgeAbuse: true) : GoogleDrive.mediaURL(fileID))
+        piece.acknowledged = acknowledge
+        var r = URLRequest(url: piece.acknowledged ? GoogleDrive.mediaURL(fileID, acknowledgeAbuse: true) : GoogleDrive.mediaURL(fileID))
         r.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         r.setValue("bytes=\(start)-\(last)", forHTTPHeaderField: "Range")
         r.timeoutInterval = 45
@@ -1294,7 +1345,7 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
             }
             if code == 416 {
                 // Asked for from past the end of the file: its size is in the answer.
-                if let size = DriveStream.total(response), size > 0 { total = size; notes.sized(size) }
+                if let size = DriveStream.total(response), size > 0 { said(size: size); notes.sized(size) }
                 byTask[dataTask.taskIdentifier] = nil
                 piece.task = nil
                 answer(.cancel)
@@ -1317,7 +1368,7 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
             }
             if total == nil, response.expectedContentLength > 0 { total = response.expectedContentLength }
         }
-        if let size = DriveStream.total(response), size > 0 { total = size }
+        if let size = DriveStream.total(response), size > 0 { said(size: size) }
         if let size = total { notes.sized(size) }
         if mime == nil { mime = DriveStream.mime(response) }
         // A file Apple's player can't open: said at once, instead of the player reading on before giving up.
@@ -1524,7 +1575,9 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
             gaveUp(piece, passing)
             return
         }
-        if reason == "cannotDownloadAbusiveFile", !acknowledge {
+        // (Whether this piece's own request said so, not the stream: a film opened part-way sends two requests at
+        // once, and the second refusal, sent before the first was answered, ended the film as refused.)
+        if reason == "cannotDownloadAbusiveFile", !piece.acknowledged {
             acknowledge = true
             again(piece, after: 0)
             return
