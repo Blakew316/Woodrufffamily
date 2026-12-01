@@ -461,8 +461,10 @@ final class DriveLibrary: WatchSource {
         if dur > 0 { s.dur = dur }
         // Played into its end, it's watched. Dragged or skipped there (to look at the ending, or a scene after the
         // credits), only once it plays on there, or is closed there (`playStopped`): marked watched on every device by
-        // the one look, it kept its tick after it went back to where it was. (`WatchPlace.Reports`, with its tests.)
-        let done = reports.report(key, pos: pos, dur: s.dur, kept: kept)
+        // the one look, it kept its tick after it went back to where it was. Told when each report came, since Apple's
+        // players report at every seek too: a drag through the credits isn't playing there. (`WatchPlace.Reports`,
+        // with its tests.)
+        let done = reports.report(key, pos: pos, dur: s.dur, kept: kept, at: ProcessInfo.processInfo.systemUptime)
         if done {
             finished(key, s)
         } else if pos > 0 {

@@ -48,6 +48,11 @@ final class DriveStream: NSObject {
     /// Whether what Google refused it with was its daily limit.
     func overLimitNow() -> Bool { loader.notes.overLimit }
 
+    /// Whether the start fetched ahead turned out to be another file's (the film was saved over in Drive since), and
+    /// Apple's player's requests were turned away for it: the film is opened again on a new stream, which asks Google
+    /// for its start itself, rather than said to be one that can't be played.
+    func savedOverNow() -> Bool { loader.notes.savedOver }
+
     /// The file's size once Google has said, and the fastest the film has arrived here (megabits a second; 0 when
     /// not enough of it has been timed yet).
     func sizeNow() -> Int64? { loader.notes.size }
@@ -380,6 +385,8 @@ private final class StreamNotes: @unchecked Sendable {
     private var read: Int64 = 0
     private var refused: String?
     private var limit = false
+    /// The start fetched ahead was another file's (`Loader.startWasAnother`).
+    private var another = false
     /// The file's size, once Google has said.
     private var whole: Int64?
     /// Since when the request that has waited longest has waited for a part that isn't held (`Loader.settle`).
@@ -458,6 +465,8 @@ private final class StreamNotes: @unchecked Sendable {
     var refusal: String? { lock.lock(); defer { lock.unlock() }; return refused }
     /// Google refused the file with its daily limit.
     var overLimit: Bool { lock.lock(); defer { lock.unlock() }; return limit }
+    func startWasAnother() { lock.lock(); another = true; lock.unlock() }
+    var savedOver: Bool { lock.lock(); defer { lock.unlock() }; return another }
     /// The player has asked this many times while reading from two places: a film stored the usual way is asked
     /// for a handful of times in all, one with its sound and picture far apart thousands of times a minute.
     var hopping: Bool { lock.lock(); defer { lock.unlock() }; return apart >= 500 }
@@ -762,6 +771,8 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         reads = []
         lanes = [:]
         lately.clear()
+        // Nothing is owed any more (a file Apple's player can't open still said the player waited on Google).
+        settle()
         // The film is over: its pieces' files go.
         filing = false
         if let gone = folder { Loader.disk.async { try? FileManager.default.removeItem(at: gone) } }
@@ -922,6 +933,9 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
         // (Its type too is the new file's, as this answer says it.)
         mime = nil
         unplayable = nil
+        // (Said before the requests are turned away: the player looks as soon as its item has failed. A film that
+        // hadn't started yet, as most haven't at Google's first answer, was said to be one that can't be played here.)
+        notes.startWasAnother()
         let all = wants
         wants = []
         for want in all where !want.request.isCancelled && !want.request.isFinished {
@@ -1313,7 +1327,9 @@ private final class Loader: NSObject, AVAssetResourceLoaderDelegate, StreamTask 
     private func send(_ piece: Piece, token: String) {
         guard pieces.contains(where: { $0 === piece }), piece.fetching else { return }   // let go meanwhile
         piece.tokenTries = 0
-        let start = piece.end, last = piece.limit - 1
+        // No further than the file's end, now that its size is known: a piece asked for before it was (the second of a
+        // film's first two, say, for a file smaller than both) was asked for again from past the end after a drop.
+        let start = piece.end, last = min(piece.limit, total ?? .max) - 1
         guard start <= last else { arrived(piece); return }
         piece.acknowledged = acknowledge
         var r = URLRequest(url: piece.acknowledged ? GoogleDrive.mediaURL(fileID, acknowledgeAbuse: true) : GoogleDrive.mediaURL(fileID))

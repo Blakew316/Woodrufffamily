@@ -2138,7 +2138,9 @@ struct TitleSheet: View {
             Task { @MainActor in tvFocus = next }
         }
         .task { await load() }
-        .task(id: "\(shown?.id ?? "")|\(season)") { await loadEpisodes() }
+        // (And the season's own id: the answer read now can list another season at that place than the one kept from
+        // last time, and the kept one's read, no longer shown, left the episodes loading for good.)
+        .task(id: "\(shown?.id ?? "")|\(season)|\(shown?.seasons?[safe: season]?.id ?? "")") { await loadEpisodes() }
         .task(id: warmPlay?.key) { if let p = warmPlay { PhonePlayback.warm(p) } }
         .task(id: playOnRead != nil) { await playWhenSlow() }
         // (Closed with Menu: a Play held while it was read goes too, `played`.)
@@ -2454,8 +2456,10 @@ struct TitleSheet: View {
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button(role: .close) { close() } } }
             #endif
             .task { await load() }
-            // The episodes of the season picked (and of the first one shown, as soon as the title shows).
-            .task(id: "\(shown?.id ?? "")|\(season)") { await loadEpisodes() }
+            // The episodes of the season picked (and of the first one shown, as soon as the title shows). By the
+            // season's own id too: the answer read now can list another season at that place than the one kept from
+            // last time, and the kept one's read, no longer shown, left the episodes loading for good.
+            .task(id: "\(shown?.id ?? "")|\(season)|\(shown?.seasons?[safe: season]?.id ?? "")") { await loadEpisodes() }
             // Its Play made ready to start at once.
             .task(id: warmPlay?.key) { if let p = warmPlay { PhonePlayback.warm(p) } }
             .task(id: playOnRead != nil) { await playWhenSlow() }
@@ -2625,7 +2629,8 @@ struct TitleSheet: View {
     }
 
     private func loadEpisodes() async {
-        guard let c = client, let d = details(c), let s = d.seasons?[safe: season(of: d)] else { return }
+        // (No season at the place shown, in an answer that lists fewer than the one kept: nothing is being read.)
+        guard let c = client, let d = details(c), let s = d.seasons?[safe: season(of: d)] else { loadingEpisodes = false; return }
         // Another season: its episodes as they were last time (or none, never the last season's) while they're read.
         if episodesSeason != s.id {
             let kept = TitleCache.shared.episodes(hub: c.sourceID, show: d.id, season: s.id)

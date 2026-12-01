@@ -124,6 +124,59 @@ final class WatchPlaceTests: XCTestCase {
         XCTAssertTrue(d.report("drive:a", pos: 0.97 * hour + 10_000, dur: hour, kept: (next: false, pos: 0.97 * hour)))
     }
 
+    func testReportsAtEverySeekOfADragIntoTheCreditsAreNoWatch() {
+        // Apple's players report at every seek of a drag as well as every ten seconds: a few seconds of film apart,
+        // a moment apart. None of them is playing there, the last one in the credits included.
+        var r = WatchPlace.Reports()
+        var at = 100.0
+        XCTAssertFalse(r.report("drive:a", pos: 0.9 * hour, dur: hour, kept: (next: false, pos: 0.9 * hour - 10_000), at: at))
+        var pos = 0.9 * hour
+        while pos < 0.97 * hour {
+            pos += 8_000
+            at += 0.1
+            XCTAssertFalse(r.report("drive:a", pos: pos, dur: hour, kept: nil, at: at))
+        }
+        XCTAssertEqual(r.jumpedKey, "drive:a")
+        // Played on there for ten seconds: watched then.
+        XCTAssertTrue(r.report("drive:a", pos: pos + 10_000, dur: hour, kept: nil, at: at + 10))
+    }
+
+    func testSkipsIntoTheCreditsAreNoWatchButClosedThereIs() {
+        // Paused, and skipped on ten seconds at a time into the credits, half a second apart.
+        var r = WatchPlace.Reports()
+        let start = 0.95 * hour - 25_000
+        XCTAssertFalse(r.report("drive:a", pos: start, dur: hour, kept: (next: false, pos: start - 10_000), at: 50))
+        for i in 1...4 {
+            XCTAssertFalse(r.report("drive:a", pos: start + Double(i) * 10_000, dur: hour, kept: nil, at: 50 + Double(i) * 0.5))
+        }
+        XCTAssertEqual(r.stopped(handedOn: false)?.key, "drive:a")
+        // A skip while it plays, ten seconds on from a report three seconds before: a jump too.
+        var p = WatchPlace.Reports()
+        XCTAssertFalse(p.report("drive:a", pos: 0.95 * hour - 5_000, dur: hour, kept: nil, at: 10))
+        XCTAssertFalse(p.report("drive:a", pos: 0.95 * hour + 8_000, dur: hour, kept: nil, at: 13))
+        // A moment's play there (the next look half a second on) isn't playing on there either; ten seconds is.
+        XCTAssertFalse(p.report("drive:a", pos: 0.95 * hour + 8_500, dur: hour, kept: nil, at: 13.5))
+        XCTAssertTrue(p.report("drive:a", pos: 0.95 * hour + 18_500, dur: hour, kept: nil, at: 23.5))
+    }
+
+    func testPlayedIntoTheCreditsWithTimesIsWatched() {
+        // Reports ten seconds apart, at the film's speed or twice it, and one as it's paused three seconds on.
+        var r = WatchPlace.Reports()
+        XCTAssertFalse(r.report("drive:a", pos: 0.95 * hour - 4_000, dur: hour, kept: (next: false, pos: 0.95 * hour - 14_000), at: 0))
+        XCTAssertTrue(r.report("drive:a", pos: 0.95 * hour + 6_000, dur: hour, kept: nil, at: 10))
+        var fast = WatchPlace.Reports()
+        XCTAssertFalse(fast.report("drive:a", pos: 0.95 * hour - 4_000, dur: hour, kept: nil, at: 0))
+        XCTAssertTrue(fast.report("drive:a", pos: 0.95 * hour + 16_000, dur: hour, kept: nil, at: 10))
+        var paused = WatchPlace.Reports()
+        XCTAssertFalse(paused.report("drive:a", pos: 0.95 * hour - 1_000, dur: hour, kept: nil, at: 0))
+        XCTAssertTrue(paused.report("drive:a", pos: 0.95 * hour + 2_000, dur: hour, kept: nil, at: 3))
+        // Dragged back a little in the credits: not playing there.
+        var back = WatchPlace.Reports()
+        XCTAssertFalse(back.report("drive:a", pos: 0.98 * hour, dur: hour, kept: (next: false, pos: 0.5 * hour), at: 0))
+        XCTAssertFalse(back.report("drive:a", pos: 0.97 * hour, dur: hour, kept: nil, at: 2))
+        XCTAssertEqual(back.jumpedKey, "drive:a")
+    }
+
     func testAnotherTitleReportedForgetsTheJump() {
         var r = WatchPlace.Reports()
         _ = r.report("drive:a", pos: 0.97 * hour, dur: hour, kept: (next: false, pos: 0.5 * hour))

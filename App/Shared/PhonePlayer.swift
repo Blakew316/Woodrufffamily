@@ -1514,6 +1514,14 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
                         self.overLimit(play, id: id, words: refusal ?? words)
                         return
                     }
+                    // Saved over in Drive since its start was fetched ahead, before it had started: opened again on a
+                    // new stream, which asks Google for the new file's start (`DriveStream.savedOverNow`), and started
+                    // as it opens. (Said to be one that couldn't be played here, as a film failing at its start is.)
+                    if refusal == nil, !self.begun, self.stream?.savedOverNow() == true {
+                        Diagnostics.shared.notePlayback("\(play.title): saved over in Drive as it opened: opened again")
+                        self.reopen(p, play, at: self.reopenPlace ?? play.start, playing: false)
+                        return
+                    }
                     // Not Google refusing the file: before anything is said, the app's own player has it from where
                     // it was (it reads and decodes the film itself). Where that can't be (not a film from Drive, in
                     // picture in picture, one the app's own player just gave up on), a film that had started is
@@ -2880,6 +2888,14 @@ final class MacPlayer: NSObject, NSWindowDelegate, AVPlayerViewDelegate, AVPlaye
                     if self.stream?.overLimitNow() == true, case .drive(let id) = play.source, play.copyOf == nil {
                         await self.overLimit(play, id: id)
                         return
+                    }
+                    // Saved over in Drive since its start was fetched ahead, before it had started: opened again on a
+                    // new stream, which asks Google for the new file's start (`DriveStream.savedOverNow`).
+                    if refusal == nil, !self.begun, self.stream?.savedOverNow() == true {
+                        Diagnostics.shared.notePlayback("\(play.title): saved over in Drive as it opened: opened again")
+                        item = self.reopen(p, play, at: play.start, playing: false)
+                        opened = false
+                        continue
                     }
                     // Google refusing the file, or a film that never started: said. One that had started is opened
                     // again a few seconds on (below).

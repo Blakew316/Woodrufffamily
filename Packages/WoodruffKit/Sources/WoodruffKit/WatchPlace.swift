@@ -28,17 +28,21 @@ public enum WatchPlace {
     /// or skipped there (to look at the ending, or a scene after the credits), only once it plays on there or is
     /// closed there: marked watched by the one look, it kept its tick after it went back to where it was.
     public struct Reports: Equatable, Sendable {
-        /// The title last reported here, and where it was then.
+        /// The title last reported here, where it was then, and when that was (seconds on a steady clock; nil when
+        /// not said).
         public private(set) var lastKey: String?
         public private(set) var lastPos: Double = 0
+        public private(set) var lastAt: Double?
         /// The title whose last report jumped into its end.
         public private(set) var jumpedKey: String?
 
         public init() {}
 
-        /// [key] is at [pos] of [dur]. [kept]: the place kept for it before this report, if one is (an up-next
-        /// episode's counts as its start). True when it's watched now.
-        public mutating func report(_ key: String, pos: Double, dur: Double, kept: (next: Bool, pos: Double)?) -> Bool {
+        /// [key] is at [pos] of [dur], said at [time] (seconds on a steady clock; nil when not known). [kept]: the
+        /// place kept for it before this report, if one is (an up-next episode's counts as its start). True when it's
+        /// watched now.
+        public mutating func report(_ key: String, pos: Double, dur: Double, kept: (next: Bool, pos: Double)?,
+                                    at time: Double? = nil) -> Bool {
             // Where it was: its last report here, else the place kept for it, else its start. (A title not started
             // yet, or whose place was cleared, has neither, and its players say nothing until it has moved a few
             // seconds from where it started: a drag into its credits in its first seconds was the first report, and
@@ -51,12 +55,24 @@ public enum WatchPlace {
             } else {
                 before = 0
             }
+            // Got there by playing, not by a jump. Apple's players say where the film is at every seek as well as
+            // every ten seconds, so a drag or a run of skips into the credits was a string of reports a few seconds
+            // of film apart, and the last of them was taken as played there. From its last report here, when both
+            // times are known: on by two seconds or more, and no further than the film plays in the time between at
+            // twice its speed (a second spared), nor than a jump. Otherwise, no further than a jump.
+            let played: Bool
+            if lastKey == key, let time, let lastAt {
+                let moved = pos - before
+                played = moved >= 2_000 && moved <= min(30_000, (time - lastAt) * 2_000 + 1_000)
+            } else {
+                played = !WatchPlace.jumped(from: before, to: pos)
+            }
             lastKey = key
             lastPos = pos
+            lastAt = time
             let end = WatchPlace.atEnd(pos: pos, dur: dur)
-            let jumped = end && WatchPlace.jumped(from: before, to: pos)
-            jumpedKey = jumped ? key : nil
-            return end && !jumped
+            jumpedKey = end && !played ? key : nil
+            return end && played
         }
 
         /// The film's player here let it go. [handedOn]: the film goes on in another player here (handed over to
