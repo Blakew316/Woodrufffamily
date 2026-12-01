@@ -76,7 +76,12 @@ struct TVMacRoot: View {
                 // A result opens its title's page, as everywhere else in Watch (without these, choosing one did
                 // nothing).
                 .environment(\.openTitle, OpenTitleAction(page: "tv search") { searchTitle = $0 })
-                .environment(\.watchChanged, WatchChanged(page: "tv search") { _ in searchAgain += 1 })
+                // (And the Movies and TV Shows pages hear it, as Watch does on iPhone: their rows and banner kept the old
+                // Play for up to ten minutes.)
+                .environment(\.watchChanged, WatchChanged(page: "tv search") { key in
+                    searchAgain += 1
+                    Task { @MainActor in WatchMarks.shared.changed(key) }
+                })
                 .titleSheet(Binding(get: { searchTitle.map { TitleRef(id: $0) } }, set: { searchTitle = $0?.id })) { TitleSheet(id: $0.id) }
             }
             // The sidebar's icons are Apple's plain solid ones (a house, a film, a screen, a gear): the outlined

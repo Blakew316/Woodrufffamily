@@ -194,6 +194,7 @@ struct WatchView: View {
         // Marked watched or taken off Continue Watching anywhere in Watch: gone at once, then asked again.
         .environment(\.watchChanged, WatchChanged(page: "watch") { key in
             if let key { withAnimation(.smooth) { _ = removed.insert(key) } }
+            otherSectionsDue()
             Task {
                 await load()
                 await loadSection(force: true)
@@ -205,6 +206,7 @@ struct WatchView: View {
         // here, the whole page was drawn again for it as it came back from the film, before anything on it had changed.
         .background {
             StoppedWatcher(stopped: {
+                otherSectionsDue()
                 Task {
                     await load()
                     if client?.sourceID == "drive" { await loadSection(force: true) }
@@ -212,6 +214,7 @@ struct WatchView: View {
             }, synced: {
                 // (The TV's library has its own Continue Watching.)
                 guard client?.sourceID == "drive" else { return }
+                otherSectionsDue()
                 Task {
                     await load()
                     await loadSection(force: true)
@@ -433,20 +436,41 @@ struct WatchView: View {
     /// The library the page shows, as `body` works it out.
     private var showing: WatchHome? { shownHome(client) }
 
-    /// The marks made outside Watch (`WatchMarks`) that its rows were last read again for.
-    private static var marksRead = 0
+    /// The marks made outside Watch (`WatchMarks`) that its rows were last read again for, by page: on Apple TV,
+    /// Movies and TV Shows are a page each, and both hear each mark (one count for both, the first to hear a mark
+    /// took it, and the other's rows kept the old Play).
+    private static var marksRead: [String: Int] = [:]
+    private var marksKey: String {
+        #if os(tvOS)
+        return library ?? "all"
+        #else
+        return "all"
+        #endif
+    }
 
     /// Titles marked outside Watch since its rows were last read for them: the one taken off Continue Watching goes at
     /// once, and Continue Watching and the rows are read again.
     private func marksChanged() {
         let now = WatchMarks.shared.count
-        guard now != Self.marksRead else { return }
-        Self.marksRead = now
+        let mine = marksKey
+        // (A page heard for the first time reads its rows as it opens anyway.)
+        guard let read = Self.marksRead[mine] else { Self.marksRead[mine] = now; return }
+        guard now != read else { return }
+        Self.marksRead[mine] = now
         if let key = WatchMarks.shared.removed { withAnimation(.smooth) { _ = removed.insert(key) } }
+        otherSectionsDue()
         Task {
             await load()
             await loadSection(force: true)
         }
+    }
+
+    /// A change was heard (a mark, a film stopped, the family's places): the section not shown is read again when
+    /// it's next shown, not up to ten minutes on. Only the shown one is read now, and the other's banner and posters
+    /// kept their old Play: a title finished, marked watched or taken off Continue Watching since played from its old
+    /// place, and was back in Continue Watching on every device. (Not the shown one: its read is under way.)
+    private func otherSectionsDue() {
+        for p in Array(sectionRead.keys) where p != place { sectionRead[p] = nil }
     }
 
     /// `lastAnswer`'s key for [source]'s library: on Apple TV with the page's own (Movies and TV Shows are two pages,
@@ -1007,6 +1031,13 @@ struct Billboard: View {
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #endif
+    #if !os(tvOS)
+    /// The pointer is on Play or Details: the banner stays on this title meanwhile (the next would come under it).
+    @State private var hovering = false
+    /// When the banner last turned by itself, and from which title: a press in the moment after it was made for that
+    /// one, before the next could be seen (`meant`).
+    @State private var turned: (from: String, at: Date)?
+    #endif
     #if os(tvOS)
     /// Play or Details picked with the remote: the banner stays on this title (moving on would take the focus away).
     @FocusState private var focusedButton: String?
@@ -1102,11 +1133,14 @@ struct Billboard: View {
         // A swipe across the banner turns it (the page still scrolls under the same finger).
         .simultaneousGesture(DragGesture(minimumDistance: 30).onEnded { v in
             guard titles.count > 1, abs(v.translation.width) > abs(v.translation.height) * 1.5 else { return }
+            turned = nil
             withAnimation(.easeInOut(duration: 0.5)) {
                 page = (page + (v.translation.width < 0 ? 1 : titles.count - 1)) % titles.count
             }
         })
         #endif
+        // (A title's page opened from its buttons covers them: the pointer is no longer on them when it closes.)
+        .onChange(of: paused) { _, now in if now { hovering = false } }
         .task(id: "\(page)|\(holdsStill)|\(paused)") {
             // Not while it can't be seen: it turns again once it shows.
             guard !paused else { return }
@@ -1120,9 +1154,21 @@ struct Billboard: View {
             // swipe turns it.
             guard !holdsStill else { return }
             try? await Task.sleep(nanoseconds: 12_000_000_000)
+            // Not while the pointer is on Play or Details: the next title would come under it, and the click meant
+            // for this one would play or open that one.
+            while !Task.isCancelled && hovering { try? await Task.sleep(nanoseconds: 1_000_000_000) }
             guard !Task.isCancelled, titles.count > 1 else { return }
+            if let shown = titles[safe: page] { turned = (from: shown.id, at: Date()) }
             withAnimation(.easeInOut(duration: 0.7)) { page = (page + 1) % titles.count }
         }
+    }
+
+    /// The title a press of Play or Details on [t] was made for: the one the banner turned from by itself in the
+    /// moment before (under a second: the press was on its way before the next title could be seen), else [t].
+    private func meant(_ t: Title) -> Title {
+        guard let turned, Date().timeIntervalSince(turned.at) < 0.8, turned.from != t.id,
+              let before = titles.first(where: { $0.id == turned.from }) else { return t }
+        return before
     }
 
     /// The banner doesn't turn by itself: VoiceOver or Reduce Motion is on (iPhone and iPad).
@@ -1350,11 +1396,17 @@ struct Billboard: View {
     private func cinemaButtons(_ t: Title) -> some View {
         let grow = min(1.7, max(1, metrics.line / 13))
         return HStack(spacing: (10 * grow).rounded()) {
-            if let p = t.play {
-                cinemaButton(p.label ?? "Play", symbol: "play.fill", prominent: true, grow: grow) { PlayRouter.start(p, fleet: fleet) }
+            if t.play != nil {
+                cinemaButton(t.play?.label ?? "Play", symbol: "play.fill", prominent: true, grow: grow) {
+                    // (Pressed as the banner turned: the title it was pressed for, `meant`. A show not started there has
+                    // no Play: its page.)
+                    let chosen = meant(t)
+                    if let p = chosen.play { PlayRouter.start(p, fleet: fleet) } else { open(chosen) }
+                }
             }
-            cinemaButton("Details", symbol: nil, prominent: false, grow: grow) { open(t) }
+            cinemaButton("Details", symbol: nil, prominent: false, grow: grow) { open(meant(t)) }
         }
+        .onHover { hovering = $0 }
     }
 
     /// One of the banner's buttons: the app's capsule button (`CapsuleButton`), drawn at the page's size. (It was the
@@ -1403,7 +1455,10 @@ struct Billboard: View {
         HStack(spacing: 5) {
             ForEach(titles.indices, id: \.self) { i in
                 #if os(macOS)
-                Button { withAnimation(.smooth(duration: 0.4)) { page = i } } label: {
+                Button {
+                    turned = nil
+                    withAnimation(.smooth(duration: 0.4)) { page = i }
+                } label: {
                     Circle().fill(.white.opacity(i == page ? 0.95 : 0.4)).frame(width: 7, height: 7)
                         .padding(3).contentShape(Rectangle())
                 }
@@ -1975,8 +2030,19 @@ struct TitleSheet: View {
 
     private var client: (any WatchSource)? { WatchSources.current(fleet) }
 
-    /// A play went out: the sheet closes, so what's playing shows.
-    private func played() { dismiss() }
+    /// A play went out: the sheet closes, so what's playing shows. A Play held while the page was read goes with it
+    /// (`playOnRead`): left, it went out by itself when a Try Again's read ended, after the page had closed or the film
+    /// had been sent to a TV, and the film opened here over Watch.
+    private func played() {
+        playOnRead = nil
+        dismiss()
+    }
+
+    /// The page closed by someone: a Play held while it was read goes too (`played`).
+    private func close() {
+        playOnRead = nil
+        dismiss()
+    }
 
     /// The page's Play: at once, or while the page's own read is still coming in, as soon as it's in (`playOnRead`).
     private func play(_ p: PlayAction) {
@@ -2075,6 +2141,8 @@ struct TitleSheet: View {
         .task(id: "\(shown?.id ?? "")|\(season)") { await loadEpisodes() }
         .task(id: warmPlay?.key) { if let p = warmPlay { PhonePlayback.warm(p) } }
         .task(id: playOnRead != nil) { await playWhenSlow() }
+        // (Closed with Menu: a Play held while it was read goes too, `played`.)
+        .onDisappear { playOnRead = nil }
         .sheetBanner()
     }
 
@@ -2194,9 +2262,9 @@ struct TitleSheet: View {
             if let p = t?.play {
                 // Part watched: Start Over beside Resume.
                 if (p.position ?? 0) > 0 || t?.restart != nil {
-                    Button("Start Over") { if PlayRouter.start(t?.restart ?? p, fleet: fleet, fromStart: true) { dismiss() } }
+                    Button("Start Over") { if PlayRouter.start(t?.restart ?? p, fleet: fleet, fromStart: true) { played() } }
                 }
-                PlayOnMenu(action: p, then: { dismiss() }).menuStyle(.button)
+                PlayOnMenu(action: p, then: { played() }).menuStyle(.button)
             }
         }
         .buttonStyle(.glass)
@@ -2233,7 +2301,7 @@ struct TitleSheet: View {
                                    watchChanged()
                                    Task { if films.isEmpty { await loadEpisodes() } else { await load() } }
                                },
-                               played: { dismiss() })
+                               played: { played() })
             } else if let episodesNote, !loadingEpisodes {
                 // Why there are none, with a way to ask again.
                 VStack(alignment: .leading, spacing: 20) {
@@ -2370,7 +2438,7 @@ struct TitleSheet: View {
             // Close is a round button over the picture's corner (Esc closes it too). No toolbar: on the Mac a sheet's
             // toolbar is a grey strip across its foot, with Close alone in it.
             .overlay(alignment: .topTrailing) {
-                Button { dismiss() } label: {
+                Button { close() } label: {
                     Image(systemName: "xmark").font(.system(size: 12, weight: .bold)).foregroundStyle(.white)
                         .frame(width: 30, height: 30).glass(Circle()).environment(\.colorScheme, .dark)
                         .contentShape(Circle())
@@ -2383,7 +2451,7 @@ struct TitleSheet: View {
             }
             #else
             .ignoresSafeArea(edges: .top)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button(role: .close) { dismiss() } } }
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button(role: .close) { close() } } }
             #endif
             .task { await load() }
             // The episodes of the season picked (and of the first one shown, as soon as the title shows).
@@ -2391,6 +2459,8 @@ struct TitleSheet: View {
             // Its Play made ready to start at once.
             .task(id: warmPlay?.key) { if let p = warmPlay { PhonePlayback.warm(p) } }
             .task(id: playOnRead != nil) { await playWhenSlow() }
+            // (Swiped down: a Play held while it was read goes too, `played`.)
+            .onDisappear { playOnRead = nil }
         }
         // Errors from here (a play that failed, Mark as Watched) show over the sheet, not hidden behind it.
         .sheetBanner()
@@ -2489,7 +2559,14 @@ struct TitleSheet: View {
     private func playButtons(_ top: SheetTop) -> some View {
         HStack(spacing: 10) {
             // Closes once the play has gone out; if there's nowhere to play it, stays open and says why.
-            if let p = top.play { CapsuleButton(title: p.label ?? "Play", symbol: "play.fill") { play(p) } }
+            if let p = top.play {
+                // Pressed while the page is read: it plays as soon as that's in (`playOnRead`), and says so meanwhile, as
+                // on Apple TV (it looked as if nothing had happened, for up to three seconds).
+                CapsuleButton(title: p.label ?? "Play", symbol: "play.fill") { play(p) }
+                    .opacity(playOnRead != nil ? 0.35 : 1)
+                    .overlay { if playOnRead != nil { ProgressView().controlSize(.small) } }
+                    .disabled(playOnRead != nil)
+            }
             if let r = top.restart {
                 Button { if PlayRouter.start(r, fleet: fleet, fromStart: true) { played() } } label: {
                     Image(systemName: "arrow.counterclockwise").font(.headline).foregroundStyle(.white)
@@ -2557,19 +2634,27 @@ struct TitleSheet: View {
         }
         episodesNote = nil
         loadingEpisodes = true
+        // Whether [season] is still the one shown. A read started by Try Again, or after Mark as Watched, isn't
+        // stopped when another season is picked: one that ended after the new season's put its episodes under the new
+        // season's name, and Episode 3 played the old season's.
+        func stillShown(_ season: String) -> Bool {
+            let now = details(client)
+            return now?.seasons?[safe: self.season(of: now)]?.id == season
+        }
         // Not when another season was picked meanwhile: its own read is still going.
-        defer { if !Task.isCancelled { loadingEpisodes = false } }
+        defer { if !Task.isCancelled && stillShown(s.id) { loadingEpisodes = false } }
         do {
             let list = try await c.episodes(show: d.id, season: s.id)
-            guard !Task.isCancelled else { return }
-            if !list.episodes.isEmpty { TitleCache.shared.keep(list.episodes, hub: c.sourceID, show: d.id, season: s.id) }
+            // (The season's own episodes, whichever is shown now.)
+            if !Task.isCancelled, !list.episodes.isEmpty { TitleCache.shared.keep(list.episodes, hub: c.sourceID, show: d.id, season: s.id) }
+            guard !Task.isCancelled, stillShown(s.id) else { return }
             withAnimation(.smooth) { episodes = list.episodes }
             episodesSeason = s.id
             if list.episodes.isEmpty {
                 episodesNote = list.state == "loading" ? "The library is still getting these episodes ready." : "No episodes in \(s.name)."
             }
         } catch {
-            if Task.isCancelled { return }
+            if Task.isCancelled || !stillShown(s.id) { return }
             episodesNote = error.localizedDescription
         }
     }
