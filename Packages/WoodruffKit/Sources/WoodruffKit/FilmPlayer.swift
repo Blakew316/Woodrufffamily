@@ -217,9 +217,20 @@ public final class FilmPlayer: @unchecked Sendable {
     public var keep = 12.0
 
     /// Said on the main thread when its state, its tracks or its chapters change.
-    public var onChange: (() -> Void)?
+    public var onChange: (() -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return changeTold }
+        set { lock.lock(); changeTold = newValue; lock.unlock() }
+    }
     /// Said on the main thread with the subtitle line to show now (nil: none).
-    public var onWords: ((String?) -> Void)?
+    public var onWords: ((String?) -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return wordsTold }
+        set { lock.lock(); wordsTold = newValue; lock.unlock() }
+    }
+    /// (Kept under the lock: the film's screen lets go of them on the main thread as it closes, while the player's
+    /// queue may be reading them to say something, and a closure let go of as it was read could be used after it was
+    /// freed.)
+    private var changeTold: (() -> Void)?
+    private var wordsTold: ((String?) -> Void)?
 
     // MARK: Inside
 
@@ -1609,8 +1620,8 @@ public final class FilmPlayer: @unchecked Sendable {
         lock.lock()
         sharedState = state
         sharedFailure = why
+        let tell = changeTold
         lock.unlock()
-        let tell = onChange
         DispatchQueue.main.async { tell?() }
     }
 
@@ -1680,8 +1691,8 @@ public final class FilmPlayer: @unchecked Sendable {
         saying = line
         lock.lock()
         sharedLine = line
+        let tell = wordsTold
         lock.unlock()
-        let tell = onWords
         DispatchQueue.main.async { tell?(line) }
     }
 }
