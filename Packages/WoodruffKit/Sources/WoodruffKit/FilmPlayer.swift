@@ -313,6 +313,11 @@ public final class FilmPlayer: @unchecked Sendable {
     /// stopped and begun again once.)
     private var soundClockPatienceAtFirst: Double { min(32, max(4, slowestClockStart * 2 + 1)) }
     private var pictureOffAverage = 0.0
+    /// When both clocks were last started; the sound's time at the last look while they ran, and when that was; and
+    /// whether the picture's clock is stopped meanwhile because the sound's stood still (`holdPictureForSound`).
+    private var clocksStartedAt: Date?
+    private var soundLookedAt: (time: CMTime, at: Date)?
+    private var pictureHeldForSound = false
     private let soundRenderer = AVSampleBufferAudioRenderer()
     private var pictureRenderer: AVSampleBufferVideoRenderer?
     private var timer: DispatchSourceTimer?
@@ -1263,6 +1268,7 @@ public final class FilmPlayer: @unchecked Sendable {
         }
         judge()
         advanceStart()
+        holdPictureForSound()
         watchSoundClock()
         keepPictureInStep()
         words()
@@ -1329,6 +1335,9 @@ public final class FilmPlayer: @unchecked Sendable {
     private func stopClocks(at time: CMTime? = nil) {
         startPending = nil
         clocksToldAt = nil
+        clocksStartedAt = nil
+        soundLookedAt = nil
+        pictureHeldForSound = false
         if let time {
             clock.setRate(0, time: time)
             pictureClock.setRate(0, time: CMTimeAdd(time, pictureLead))
@@ -1365,6 +1374,46 @@ public final class FilmPlayer: @unchecked Sendable {
         pictureClock.setRate(speedNow, time: CMTimeAdd(from, pictureLead), atHostTime: at)
         stepCheckedAt = Date()
         pictureOffAverage = 0
+        clocksStartedAt = Date()
+        soundLookedAt = nil
+        pictureHeldForSound = false
+    }
+
+    /// The sound's clock standing still while the picture's runs (an output slow to start, the system taking the
+    /// sound): the picture's is stopped with it, at the same moment of the film, and started again on the sound's as
+    /// soon as that moves. Left to run, the picture showed alone what it had and let it go, and once the two were put
+    /// back together it stood frozen for as long as it had run ahead (up to half a minute, while the sound played).
+    /// Looked at from a fifth of a second after the clocks were started, each time a tenth of a second or so has
+    /// passed since the last look (ticks can come close together after a busy moment), by the sound's time, not its
+    /// rate (`watchSoundClock`). So the picture is never more than a look ahead of the sound.
+    private func holdPictureForSound() {
+        guard pictureRenderer != nil, wanted, !waiting, startPending == nil, why == nil, !ended, !closed,
+              let started = clocksStartedAt, Date().timeIntervalSince(started) >= 0.2 else {
+            soundLookedAt = nil
+            return
+        }
+        let now = clock.currentTime()
+        let seen = Date()
+        guard let last = soundLookedAt else {
+            soundLookedAt = (now, seen)
+            return
+        }
+        guard seen.timeIntervalSince(last.at) >= 0.08 else { return }
+        soundLookedAt = (now, seen)
+        let gone = CMTimeSubtract(now, last.time).seconds
+        guard gone.isFinite else { return }
+        let moved = abs(gone) > 0.01
+        if !moved, CMTimebaseGetRate(pictureClock.timebase) > 0 {
+            pictureClock.setRate(0, time: CMTimeAdd(now, pictureLead))
+            pictureHeldForSound = true
+        } else if moved, pictureHeldForSound {
+            let host = CMClockGetHostTimeClock()
+            let at = CMTimeAdd(CMClockGetTime(host), CMTime(value: 1, timescale: 50))
+            pictureClock.setRate(speedNow, time: CMTimeAdd(CMSyncConvertTime(at, from: host, to: clock.timebase), pictureLead), atHostTime: at)
+            pictureHeldForSound = false
+            stepCheckedAt = Date()
+            pictureOffAverage = 0
+        }
     }
 
     /// Once a second while both run: how far the picture's clock is from the sound's (the two drift apart by a few
