@@ -48,10 +48,10 @@ final class OwnPlayer {
     /// was showing a film closes first.
     static func start(_ play: PhonePlay) {
         if plays(play) {
-            NativePlayer.shared.closeForAnother()
+            NativePlayer.shared.closeForAnother(for: play)
             shared.present(play)
         } else {
-            shared.closeForAnother()
+            shared.closeForAnother(for: play)
             NativePlayer.shared.present(play)
         }
     }
@@ -159,7 +159,7 @@ final class OwnPlayer {
             return
         }
         // (The TV is left in the film before's picture mode: this one asks for its own.)
-        closeForAnother(keepDisplay: true)
+        closeForAnother(keepDisplay: true, for: play)
         // Camera tiles no page shows any more let go now: their pictures came down the same connection.
         CameraStreams.shared.filmStarting()
         let audio = AVAudioSession.sharedInstance()
@@ -354,17 +354,19 @@ final class OwnPlayer {
         Self.gaveUp.insert(play.key)
         let ns = error as NSError
         Diagnostics.shared.notePlayback("\(play.title): the app’s own player couldn’t open it (\(ns.domain) \(ns.code)); Apple’s player has it")
-        closeForAnother()
+        closeForAnother(for: play)
         NativePlayer.shared.present(play)
     }
 
     /// Closes the film showing here, without a word (another player, or another film, takes over). [keepDisplay]: the
     /// next is one of this player's own, so the TV stays in the film's picture mode for it (`FilmScreen.keepsDisplay`).
-    func closeForAnother(keepDisplay: Bool = false) {
+    /// [next]: what's shown instead; the same film goes on there (handed over, or opened again), so it hasn't stopped
+    /// (`DriveLibrary.playStopped`).
+    func closeForAnother(keepDisplay: Bool = false, for next: PhonePlay? = nil) {
         let old = screen
         old?.onGone = nil
         old?.keepsDisplay = keepDisplay
-        finish()
+        finish(handedOn: next != nil && next?.key == current?.key)
         old?.closeQuietly()
     }
 
@@ -824,7 +826,7 @@ final class OwnPlayer {
         if let player { Self.carried = (play.key, PhonePlayback.choices(of: player, speed: 1)) }
         Diagnostics.shared.notePlayback("\(play.title), the app’s own player: \(why), so it’s let go of and opened again from \(Int(again.start)) s in")
         report()
-        closeForAnother(keepDisplay: true)
+        closeForAnother(keepDisplay: true, for: again)
         // Still a film on screen for the Mac Studio's updater (`PlayCrumb`), through the moment until it's open
         // again: closing it took the note away, and an update could come in between.
         PlayCrumb.note(again.title, "opening", detail: PlayCrumb.memoryLeft)
@@ -1071,14 +1073,15 @@ final class OwnPlayer {
         return words
     }
 
-    private func finish() {
+    /// [handedOn]: the film goes on in another player here (handed over, or opened again).
+    private func finish(handedOn: Bool = false) {
         guard current != nil else { return }
         report()
         if begun { notePlayback() }
         // Queued, not waited for: the page the film closes back to froze while the whole library was written.
         DriveLibrary.shared.flush(wait: false)
         // Watch shows where it was left off at once.
-        DriveLibrary.shared.playStopped()
+        DriveLibrary.shared.playStopped(handedOn: handedOn)
         Task { await DriveLibrary.shared.sync() }
         ticker?.invalidate()
         ticker = nil

@@ -125,10 +125,10 @@ final class PhoneOwnPlayer {
     static func start(_ play: PhonePlay) {
         if (gaveUpTimes[play.key] ?? 0) < 2 { gaveUp[play.key] = nil }
         if plays(play) {
-            NativePlayer.shared.closeForAnother()
+            NativePlayer.shared.closeForAnother(for: play)
             shared.present(play)
         } else {
-            shared.closeForAnother()
+            shared.closeForAnother(for: play)
             NativePlayer.shared.present(play)
         }
     }
@@ -137,7 +137,7 @@ final class PhoneOwnPlayer {
     /// hasn't just given it up): goes on here, with what was [chosen] there (its sound's language, its subtitles,
     /// its speed) as far as the film has them here.
     static func handOver(_ play: PhonePlay, _ chosen: PhonePlayback.Choices? = nil) {
-        NativePlayer.shared.closeForAnother()
+        NativePlayer.shared.closeForAnother(for: play)
         shared.present(play, chosen: chosen)
     }
 
@@ -203,7 +203,7 @@ final class PhoneOwnPlayer {
             NativePlayer.shared.present(play)
             return
         }
-        closeForAnother()
+        closeForAnother(for: play)
         self.chosen = chosen
         let audio = AVAudioSession.sharedInstance()
         try? audio.setCategory(.playback, mode: .moviePlayback)
@@ -353,15 +353,17 @@ final class PhoneOwnPlayer {
         // With the sound, the subtitles and the speed chosen here (or in Apple's player before, for a film that never
         // opened here), as far as Apple's player has them.
         let carried = choicesNow() ?? chosen
-        closeForAnother()
+        closeForAnother(for: on)
         NativePlayer.shared.present(on, chosen: carried)
     }
 
-    /// Closes the film showing here, without a word (another player, or another film, takes over).
-    func closeForAnother() {
+    /// Closes the film showing here, without a word (another player, or another film, takes over). [next]: what's
+    /// shown instead; the same film goes on there (handed over, or opened again), so it hasn't stopped
+    /// (`DriveLibrary.playStopped`).
+    func closeForAnother(for next: PhonePlay? = nil) {
         let old = screen
         old?.onGone = nil
-        finish()
+        finish(handedOn: next != nil && next?.key == current?.key)
         old?.closeQuietly()
     }
 
@@ -750,14 +752,15 @@ final class PhoneOwnPlayer {
         Diagnostics.shared.notePlayback("\(play.title) via the app’s own player on \(PhonePlayback.deviceName): \(waits) (\(String(format: "%.1f", n.waited)) s)\(clock), asked Google for \(stream.askedNow())")
     }
 
-    private func finish() {
+    /// [handedOn]: the film goes on in another player here (handed over, or opened again).
+    private func finish(handedOn: Bool = false) {
         guard current != nil else { return }
         report()
         if begun { notePlayback() }
         // Queued, not waited for: the page the film closes back to froze while the whole library was written.
         DriveLibrary.shared.flush(wait: false)
         // Watch shows where it was left off at once.
-        DriveLibrary.shared.playStopped()
+        DriveLibrary.shared.playStopped(handedOn: handedOn)
         Task { await DriveLibrary.shared.sync() }
         ticker?.invalidate()
         ticker = nil

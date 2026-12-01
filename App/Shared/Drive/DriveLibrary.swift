@@ -451,9 +451,8 @@ final class DriveLibrary: WatchSource {
     func played(_ key: String, title: String, pos: Double, dur: Double) {
         guard key.hasPrefix("drive:") else { return }
         var s = saved.spots[key] ?? context[key] ?? Spot(title: title, pos: 0, dur: 0, at: 0)
-        // Where it was before this report: the last one here, else the place kept for it (an up-next episode's start).
-        let before = lastReport?.key == key ? lastReport?.pos : saved.spots[key].map { $0.next ? 0 : $0.pos }
-        lastReport = (key, pos)
+        // The place kept for it before this report (where it was, when this is its first report here).
+        let kept = saved.spots[key].map { (next: $0.next, pos: $0.pos) }
         // An up-next episode stopped in its first ten seconds is still up next, as on the Google TVs. (Opened from
         // Continue Watching and closed a few seconds in, its show left Continue Watching on every device.)
         s.next = WatchPlace.stillNext(wasNext: s.next, pos: pos)
@@ -462,11 +461,8 @@ final class DriveLibrary: WatchSource {
         if dur > 0 { s.dur = dur }
         // Played into its end, it's watched. Dragged or skipped there (to look at the ending, or a scene after the
         // credits), only once it plays on there, or is closed there (`playStopped`): marked watched on every device by
-        // the one look, it kept its tick after it went back to where it was.
-        let end = WatchPlace.atEnd(pos: pos, dur: s.dur)
-        let jumped = end && WatchPlace.jumped(from: before, to: pos)
-        endJump = jumped ? key : nil
-        let done = end && !jumped
+        // the one look, it kept its tick after it went back to where it was. (`WatchPlace.Reports`, with its tests.)
+        let done = reports.report(key, pos: pos, dur: s.dur, kept: kept)
         if done {
             finished(key, s)
         } else if pos > 0 {
@@ -483,8 +479,7 @@ final class DriveLibrary: WatchSource {
     /// When a play's place was last written to disk.
     @ObservationIgnored private var playWritten = Date.distantPast
     /// The last report here (`played`), and the title whose last report jumped into its end (`WatchPlace.jumped`).
-    @ObservationIgnored private var lastReport: (key: String, pos: Double)?
-    @ObservationIgnored private var endJump: String?
+    @ObservationIgnored private var reports = WatchPlace.Reports()
 
     /// [key] was played to its end (or close to it): watched, its place taken out on every device, and the episode
     /// after it up next.
@@ -512,15 +507,17 @@ final class DriveLibrary: WatchSource {
     /// Plays on this device that have stopped, counted: Watch shows where each was left off as soon as one stops
     /// (Continue Watching), not on its next look a minute later. A title closed where a jump into its end took it,
     /// not moved since, is finished after all (every player says where it stopped, `report`, before this).
+    /// [handedOn]: the film goes on in another player here (handed over to the app's own player or back to Apple's,
+    /// or opened again in a new one), so it hasn't stopped: a title dragged into its credits there was marked watched
+    /// (and synced to every device) while it still played, and the next player's first report was taken for one with
+    /// nothing before it.
     private(set) var stoppedHere = 0
-    func playStopped() {
-        if let key = endJump, let s = saved.spots[key], let last = lastReport, last.key == key, s.pos == last.pos {
-            finished(key, s)
+    func playStopped(handedOn: Bool = false) {
+        if let closed = reports.stopped(handedOn: handedOn), let s = saved.spots[closed.key], s.pos == closed.pos {
+            finished(closed.key, s)
             unsynced = true
             store()
         }
-        endJump = nil
-        lastReport = nil
         stoppedHere += 1
     }
 

@@ -122,6 +122,8 @@ final class MacOwnPlayer: NSObject, NSWindowDelegate {
     /// What was chosen for the film where it comes from (Apple's player at a hand-over, this one for a film opened
     /// again), taken up as the film opens.
     private var chosen: PhonePlayback.Choices?
+    /// The window closing is the film going on in the other player, or opened again (`closeForAnother`).
+    private var goesOn = false
     /// When the pointer last moved over the film's window (or the film opened).
     private var pointerAt = Date()
     /// Keeps the display awake while the film plays (Apple's player does that by itself; this one's picture doesn't).
@@ -142,8 +144,8 @@ final class MacOwnPlayer: NSObject, NSWindowDelegate {
         // film in full screen dropped to a window on the desktop, and the app came to the front over whatever was
         // being done. (Another film, or the same one started afresh with Play, closes it and opens its own.)
         let kept = giveWindow(for: play) ?? MacPlayer.shared.giveWindow(for: play)
-        closeForAnother()
-        MacPlayer.shared.closeForAnother()
+        closeForAnother(for: play)
+        MacPlayer.shared.closeForAnother(for: play)
         self.chosen = chosen
 
         let stream = DriveStream(fileID: id, name: play.title)
@@ -293,11 +295,15 @@ final class MacOwnPlayer: NSObject, NSWindowDelegate {
         MacPlayer.shared.present(on, chosen: carried)
     }
 
-    /// Closes the film showing here, without a word (another player, or another film, takes over).
-    func closeForAnother() {
+    /// Closes the film showing here, without a word (another player, or another film, takes over). [next]: what's
+    /// shown instead; the same film goes on there (handed over, or opened again), so it hasn't stopped (`letGo`).
+    func closeForAnother(for next: PhonePlay? = nil) {
         // (An alert up over the film goes with its window.)
         if let w = window, let sheet = w.attachedSheet { w.endSheet(sheet) }
+        // (Its window says it's closing as it's told to close: `windowWillClose`, `letGo`.)
+        goesOn = next != nil && next?.key == current?.key
         window?.close()
+        goesOn = false
     }
 
     /// The window of the film showing here, for the player that goes on with the same viewing in it ([play]'s, as
@@ -593,8 +599,9 @@ final class MacOwnPlayer: NSObject, NSWindowDelegate {
         if !MacFilmCheck.on {
             // Queued, not waited for: the window froze as it closed while the whole library was written.
             DriveLibrary.shared.flush(wait: false)
-            // Watch shows where it was left off at once.
-            DriveLibrary.shared.playStopped()
+            // Watch shows where it was left off at once. (A film going on in the other player, in this window or a new
+            // one, or opened again here, hasn't stopped.)
+            DriveLibrary.shared.playStopped(handedOn: keepingWindow || goesOn)
             Task { await DriveLibrary.shared.sync() }
         }
         ticker?.invalidate()

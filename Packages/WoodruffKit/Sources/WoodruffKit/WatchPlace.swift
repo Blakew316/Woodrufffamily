@@ -23,6 +23,55 @@ public enum WatchPlace {
         return now - before > 30_000
     }
 
+    /// What this device's players say of where their film is (`DriveLibrary.played`, `playStopped`), kept from one
+    /// report to the next: whether a report at a title's end means it's watched. Played into its end, it is. Dragged
+    /// or skipped there (to look at the ending, or a scene after the credits), only once it plays on there or is
+    /// closed there: marked watched by the one look, it kept its tick after it went back to where it was.
+    public struct Reports: Equatable, Sendable {
+        /// The title last reported here, and where it was then.
+        public private(set) var lastKey: String?
+        public private(set) var lastPos: Double = 0
+        /// The title whose last report jumped into its end.
+        public private(set) var jumpedKey: String?
+
+        public init() {}
+
+        /// [key] is at [pos] of [dur]. [kept]: the place kept for it before this report, if one is (an up-next
+        /// episode's counts as its start). True when it's watched now.
+        public mutating func report(_ key: String, pos: Double, dur: Double, kept: (next: Bool, pos: Double)?) -> Bool {
+            // Where it was: its last report here, else the place kept for it, else its start. (A title not started
+            // yet, or whose place was cleared, has neither, and its players say nothing until it has moved a few
+            // seconds from where it started: a drag into its credits in its first seconds was the first report, and
+            // it was marked watched by that.)
+            let before: Double
+            if lastKey == key {
+                before = lastPos
+            } else if let kept {
+                before = kept.next ? 0 : kept.pos
+            } else {
+                before = 0
+            }
+            lastKey = key
+            lastPos = pos
+            let end = WatchPlace.atEnd(pos: pos, dur: dur)
+            let jumped = end && WatchPlace.jumped(from: before, to: pos)
+            jumpedKey = jumped ? key : nil
+            return end && !jumped
+        }
+
+        /// The film's player here let it go. [handedOn]: the film goes on in another player here (handed over to
+        /// it, or opened again), which isn't a stop: that player's reports go on from these. Otherwise all of it is
+        /// let go, and the title a jump took into its end is returned with where that left it: closed there, it's
+        /// watched (as long as the place kept for it is still that one).
+        public mutating func stopped(handedOn: Bool) -> (key: String, pos: Double)? {
+            guard !handedOn else { return nil }
+            var closedThere: (key: String, pos: Double)?
+            if let key = jumpedKey, key == lastKey { closedThere = (key, lastPos) }
+            self = Reports()
+            return closedThere
+        }
+    }
+
     /// Whether an episode that was up next, stopped at [pos], is still up next: within its first ten seconds it is
     /// (opened and closed again, it's still the one to watch next), as on the Google TVs.
     public static func stillNext(wasNext: Bool, pos: Double) -> Bool {

@@ -787,24 +787,26 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
     /// on screen, nor one put away into picture in picture. The app's own player's screen counts (`OwnPlayer`).
     var isOpen: Bool { controller?.presentingViewController != nil || OwnPlayer.shared.isOpen }
 
-    /// Closes the film showing here, without a word: the app's own player takes over (`OwnPlayer.start`).
-    func closeForAnother() {
+    /// Closes the film showing here, without a word: the app's own player takes over (`OwnPlayer.start`). [next]: what
+    /// it shows; the same film there goes on, so it hasn't stopped (`DriveLibrary.playStopped`).
+    func closeForAnother(for next: PhonePlay? = nil) {
         let old = controller
         old?.onGone = nil
         old?.delegate = nil
-        finish()
+        finish(handedOn: next != nil && next?.key == current?.key)
         // From below, so that anything up over the player goes with it (see the iPhone's, below).
         if let old, let under = old.presentingViewController { under.dismiss(animated: false) }
         inPictureInPicture = false
     }
     #endif
     #if os(iOS)
-    /// Closes the film showing here, without a word: the app's own player takes over (`PhoneOwnPlayer.start`).
-    func closeForAnother() {
+    /// Closes the film showing here, without a word: the app's own player takes over (`PhoneOwnPlayer.start`). [next]:
+    /// what it shows; the same film there goes on, so it hasn't stopped (`DriveLibrary.playStopped`).
+    func closeForAnother(for next: PhonePlay? = nil) {
         let old = controller
         old?.onGone = nil
         old?.delegate = nil
-        finish()
+        finish(handedOn: next != nil && next?.key == current?.key)
         // From below, so that anything up over the player (an alert, a menu) goes with it: a player asked to dismiss
         // while it presents something lets go of only that, and stayed behind the film, black, with nothing in it.
         if let old, let under = old.presentingViewController { under.dismiss(animated: false) }
@@ -947,6 +949,10 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
     private var placedAtStart = false
     /// What was chosen in the app's own player for a film it handed back (`present`), taken up as the film starts.
     private var chosenElsewhere: PhonePlayback.Choices?
+    /// The film starts paused, waiting for Play, and with the sound and the subtitles picked on this item: one someone
+    /// had paused, started again in a new player because its own failed (`reopen`), taken up as it starts (`ready`).
+    private var startPaused = false
+    private var carriedFrom: AVPlayerItem?
     /// Hears the app being put away (kept from the first film on, as `memoryWatch` is).
     private var awayWatch: NSObjectProtocol?
     /// The file is open, waiting for the player to be on screen.
@@ -1176,15 +1182,20 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
     #endif
 
     /// [chosen]: the sound, the subtitles and the speed chosen in the app's own player, for a film it hands back
-    /// part-way (`PhoneOwnPlayer.giveToApple`).
-    func present(_ play: PhonePlay, chosen: PhonePlayback.Choices? = nil) {
+    /// part-way (`PhoneOwnPlayer.giveToApple`). [paused]: it waits, paused where it starts, for someone to press Play;
+    /// [carrying]: the item whose very sound track and subtitles it takes up (both for a film started again in a new
+    /// player because its own failed under it: `reopen`).
+    func present(_ play: PhonePlay, chosen: PhonePlayback.Choices? = nil, paused: Bool = false, carrying: AVPlayerItem? = nil) {
         // One still showing (another Play while it's up, or one in picture in picture): closed first, without it
-        // telling this one it has gone when it finishes going (that would stop the new one).
+        // telling this one it has gone when it finishes going (that would stop the new one). The same film started
+        // again goes on, so it hasn't stopped (`DriveLibrary.playStopped`).
         let old = controller
         old?.onGone = nil
         old?.delegate = nil
-        finish()
+        finish(handedOn: current?.key == play.key)
         chosenElsewhere = chosen
+        startPaused = paused
+        carriedFrom = carrying
         placedAtStart = false
         // (From below, so that anything up over the old player goes with it.)
         if let old, let under = old.presentingViewController { under.dismiss(animated: false) }
@@ -1626,6 +1637,11 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         startAnyway = nil
         begun = true
         watchForFreeze(p, play)
+        // One someone had paused, started again in a new player (`reopen`): it stays paused where it is, waiting for
+        // Play, as a film someone paused does (unless Play was pressed while it opened).
+        let paused = startPaused
+        startPaused = false
+        if paused, p.rate == 0 { pausedBySomeone = true }
         #if os(tvOS)
         let c = controller
         #endif
@@ -1641,6 +1657,14 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
             #if os(tvOS)
             self.switchWait = waited
             #endif
+            // The very sound track and subtitles of the item it was started again from (`reopen`), as a film opened
+            // again in the same player keeps them: waited for two seconds at most, as there.
+            if let from = self.carriedFrom, let item = p.currentItem {
+                self.carriedFrom = nil
+                let carried = Task { await PhonePlayback.carryChoices(from: from, to: item) }
+                await PhonePlayback.wait(for: carried, atMost: 2)
+                guard self.player === p else { return }
+            }
             // What was chosen in the app's own player, for a film it handed back: waited for two seconds at most
             // (an item that never answers must not keep the film from starting).
             if let chosen = self.chosenElsewhere, let item = p.currentItem {
@@ -1650,6 +1674,8 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
                 guard self.player === p else { return }
                 if chosen.speed != 1, chosen.speed >= 0.5, chosen.speed <= 2 { p.defaultRate = Float(chosen.speed) }
             }
+            // (Paused: it's there, at its place, for Play.)
+            guard !paused else { return }
             PhonePlayback.startPlaying(p)
         }
     }
@@ -1831,13 +1857,19 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
     /// last of those.
     private func reopen(_ p: AVPlayer, _ play: PhonePlay, at seconds: Double, playing: Bool = true) {
         // A player that has failed itself (the system's sound and video services reset under it) plays no item again:
-        // the film starts afresh in a new one, at its place, as Play would start it. (Opened again in the same one, it
-        // failed five times, and a download was said to be a copy that couldn't be played.)
+        // the film starts again in a new one, at its place. (Opened again in the same one, it failed five times, and a
+        // download was said to be a copy that couldn't be played.)
         if p.status == .failed {
             var on = play
             on.start = seconds.isFinite && seconds > 0 ? seconds : play.start
             Diagnostics.shared.notePlayback("\(play.title): Apple’s player itself failed (\(PlayCrumb.trail(p.error))): started again in a new one")
-            present(on)
+            // As it was: paused if someone had paused it (media services reset while an iPad slept with a film paused:
+            // started as a new Play, it played by itself with nobody there), with the very sound track and subtitles of
+            // the last item that opened and had found its place (it came back on the file's first sound track, often
+            // one Apple's player can't play, with no subtitles), and at its speed.
+            let from = p.currentItem?.status == .readyToPlay && reopenPlace == nil ? p.currentItem : lastOpened
+            let speed = Double(p.rate > 0 ? p.rate : p.defaultRate)
+            present(on, chosen: speed > 0 && speed != 1 ? PhonePlayback.Choices(speed: speed) : nil, paused: !playing, carrying: from)
             return
         }
         // (The last one that opened and had found its place: one that never did has nothing chosen on it, and may
@@ -2202,12 +2234,13 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         }
     }
 
-    private func finish() {
+    /// [handedOn]: the film goes on in another player here (handed over, or started again in a new one).
+    private func finish(handedOn: Bool = false) {
         guard player != nil else { return }
         report()
         if let p = player, let play = current, begun { notePlayback(p, play) }
         // Watch shows where it was left off at once.
-        DriveLibrary.shared.playStopped()
+        DriveLibrary.shared.playStopped(handedOn: handedOn)
         if UIApplication.shared.applicationState == .active {
             // Queued, not waited for: the page the player closes back to froze while the whole library was written
             // (the app leaving still waits for it).
@@ -2249,6 +2282,8 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         startAnyway = nil
         pendingFailure = nil
         pendingOffer = nil
+        startPaused = false
+        carriedFrom = nil
         player?.pause()
         player?.replaceCurrentItem(with: nil)
         player = nil
@@ -2427,6 +2462,8 @@ final class MacPlayer: NSObject, NSWindowDelegate, AVPlayerViewDelegate, AVPlaye
     private var handingOver = false
     /// What was chosen in the app's own player for a film it handed back (`present`), taken up as the film starts.
     private var chosenElsewhere: PhonePlayback.Choices?
+    /// The window closing is the film going on in the other player, or opened again (`closeForAnother`).
+    private var goesOn = false
     /// When the film last stopped with no reason given, and the Mac's sleeping and waking (a stop that comes with
     /// either is the Mac's, and stays: `watchPauses`).
     private var unexplainedStopAt: Date?
@@ -2624,13 +2661,17 @@ final class MacPlayer: NSObject, NSWindowDelegate, AVPlayerViewDelegate, AVPlaye
         MainActor.assumeIsolated { if v === appleView { applePicture = false } }
     }
 
-    /// Closes the film showing here, without a word (the app's own player takes over).
-    func closeForAnother() {
+    /// Closes the film showing here, without a word (the app's own player takes over). [next]: what's shown instead;
+    /// the same film goes on there (handed over, or opened again), so it hasn't stopped (`letGo`).
+    func closeForAnother(for next: PhonePlay? = nil) {
         // (An alert up over the film goes with its window, or with the system's full-screen one it was put over.)
         for host in [window, appleView?.window] {
             if let host, let sheet = host.attachedSheet { host.endSheet(sheet) }
         }
+        // (Its window says it's closing as it's told to close: `windowWillClose`, `letGo`.)
+        goesOn = next != nil && next?.key == current?.key
         window?.close()
+        goesOn = false
     }
 
     /// One look at a film that has started, and what to do about it (`FilmFreeze`): nothing, tell it to play (its
@@ -2708,8 +2749,8 @@ final class MacPlayer: NSObject, NSWindowDelegate, AVPlayerViewDelegate, AVPlaye
         // screen dropped to a window on the desktop, and the app came to the front over whatever was being done.
         // (Another film, or the same one started afresh with Play, closes it and opens its own.)
         let kept = giveWindow(for: play) ?? MacOwnPlayer.shared.giveWindow(for: play)
-        closeForAnother()
-        MacOwnPlayer.shared.closeForAnother()
+        closeForAnother(for: play)
+        MacOwnPlayer.shared.closeForAnother(for: play)
         current = play
         chosenElsewhere = chosen
         // An episode's season, listed as it starts (from Continue Watching it plays without its show's page): the one
@@ -3177,8 +3218,9 @@ final class MacPlayer: NSObject, NSWindowDelegate, AVPlayerViewDelegate, AVPlaye
         if !MacFilmCheck.on {
             // Queued, not waited for, as on iPhone: the window froze as it closed while the whole library was written.
             DriveLibrary.shared.flush(wait: false)
-            // Watch shows where it was left off at once.
-            DriveLibrary.shared.playStopped()
+            // Watch shows where it was left off at once. (A film going on in the other player, in this window or a new
+            // one, hasn't stopped.)
+            DriveLibrary.shared.playStopped(handedOn: keepingWindow || goesOn)
             Task { await DriveLibrary.shared.sync() }
         }
         watch?.cancel(); watch = nil
