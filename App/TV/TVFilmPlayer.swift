@@ -678,7 +678,12 @@ final class OwnPlayer {
         guard let next = nextUp, let play = PhonePlayback.play(next, fleet: Fleet.shared) else { return }
         // Asked once (a second press while it closes starts nothing more).
         nextUp = nil
-        Task { @MainActor in OwnPlayer.start(play) }
+        // With the family's latest place for it, as Play has (`PlayRouter.start`): this Apple TV's own can be minutes
+        // behind another device's, and ten seconds in it was kept as the family's newest, over that one.
+        Task { @MainActor in
+            OwnPlayer.start(play)
+            PhonePlayback.catchUp(play, fromStart: false)
+        }
     }
 
     /// Another device had got to [seconds] in the film just started here (`PhonePlayback.catchUp`): moved there, if

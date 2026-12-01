@@ -1102,8 +1102,12 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         guard let next = nextUp, let play = PhonePlayback.play(next, fleet: Fleet.shared) else { return }
         // Asked once (a second press while it closes starts nothing more).
         nextUp = nil
-        // In the app's own player when it's one of its films (`OwnPlayer`), else here.
-        Task { @MainActor in OwnPlayer.start(play) }
+        // In the app's own player when it's one of its films (`OwnPlayer`), else here; with the family's latest place
+        // for it, as Play has (`PlayRouter.start`), so this device's older one isn't kept over another's.
+        Task { @MainActor in
+            OwnPlayer.start(play)
+            PhonePlayback.catchUp(play, fromStart: false)
+        }
     }
 
     /// Start Over, in the player's bar: from the beginning, playing.
