@@ -311,12 +311,8 @@ final class PhonePlayback {
 
     /// Whether two language codes, as a film's tracks carry them ("eng", "en", "en-US"), are the same language.
     nonisolated static func sameLanguage(_ a: String?, _ b: String?) -> Bool {
-        guard let a, let b, !a.isEmpty, !b.isEmpty else { return false }
-        func three(_ code: String) -> String {
-            let base = String(code.prefix { $0 != "-" && $0 != "_" }).lowercased()
-            return Locale.LanguageCode(base).identifier(.alpha3) ?? base
-        }
-        return three(a) == three(b)
+        // ("fre" and "fr" are the same: `FilmLanguage`.)
+        FilmLanguage.same(a, b)
     }
 
     /// Plays, letting the player wait until it can keep up (playImmediately started big films with almost nothing
