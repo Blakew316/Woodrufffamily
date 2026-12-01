@@ -234,6 +234,11 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
     /// A skip asked for and not yet gone to (several presses are one move).
     private var skipWork: Task<Void, Never>?
     private var panBase = 0.0
+    /// Where the playhead had been moved to before the swipe began (nil: nowhere), and how many times the film had
+    /// been gone to by then (`goes`, counted by `go`).
+    private var panBefore: Double?
+    private var panGoes = 0
+    private var goes = 0
     private var spinnerWork: Task<Void, Never>?
     /// The TV's picture mode was asked for through this (it's asked to go back when the film closes).
     private weak var display: AVDisplayManager?
@@ -905,6 +910,7 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
         guard let player else { return }
         skipWork?.cancel()
         skipWork = nil
+        goes += 1
         player.seek(to: seconds)
         bar.time = seconds
         bar.moved = nil
@@ -947,10 +953,28 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
         switch pan.state {
         case .began:
             panBase = bar.moved ?? player.time
+            panBefore = bar.moved
+            panGoes = goes
         case .changed, .ended:
+            // A click has gone somewhere since the swipe began: what the swipe does after it is left alone (it set
+            // the playhead again after the click had gone there, and the next click went there instead of playing).
+            guard goes == panGoes else { return }
+            let t = pan.translation(in: view)
+            // Only a swipe along the clickpad with the focus still on the bar moves it, and only past a small first
+            // stretch: a swipe up or down to the buttons moved it by its sideways drift (a minute and more of a long
+            // film), and a click's small wobble moved it too. Anything else leaves it where it was before the swipe.
+            let dead: CGFloat = 30
+            guard barFocused, abs(t.x) >= dead, abs(t.x) > abs(t.y) else {
+                if bar.moved != panBefore {
+                    bar.moved = panBefore
+                    bar.setNeedsLayout()
+                }
+                return
+            }
+            let along = t.x > 0 ? t.x - dead : t.x + dead
             // The clickpad's whole width is a third of the film (five minutes at least).
             let span = min(player.length, max(300, player.length / 3))
-            let to = panBase + Double(pan.translation(in: view).x / max(1, view.bounds.width)) * span
+            let to = panBase + Double(along / max(1, view.bounds.width)) * span
             bar.moved = max(0, min(player.length - 1, to))
             bar.setNeedsLayout()
             showControls()
@@ -961,9 +985,12 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
 
     /// The playhead moves with a swipe only while the film is stopped with the controls showing and the focus on
     /// the bar: never while a swipe is moving the focus between buttons, or by a brush of the clickpad while it plays.
+    /// A swipe that begins mostly up or down is for the buttons, not the playhead.
     func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
-        guard recognizer is UIPanGestureRecognizer else { return true }
-        return barFocused && shownControls && panel == nil && player?.state == .paused
+        guard let pan = recognizer as? UIPanGestureRecognizer else { return true }
+        let v = pan.velocity(in: view)
+        if v != .zero, abs(v.x) <= abs(v.y) * 1.5 { return false }
+        return barFocused && shownControls && panel == nil && player?.state == .paused && !holding
     }
 
     func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
