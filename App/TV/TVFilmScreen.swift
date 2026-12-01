@@ -803,7 +803,8 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
     }
 
     private func playPause() {
-        guard let player else { return }
+        // (Not behind the words saying why it can't go on: the film played on under them, and OK closed it playing.)
+        guard let player, !(presentedViewController is UIAlertController) else { return }
         onPlayPause?()
         if holding {
             // Held for the TV's picture mode: Pause keeps it stopped once that's over, a second press undoes that, and
@@ -877,7 +878,7 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
 
     /// Play and Pause from outside the remote (Siri, the iPhone's remote).
     func remote(play: Bool) {
-        guard let player else { return }
+        guard let player, !(presentedViewController is UIAlertController) else { return }
         // (Held for the TV's picture mode: kept for when that's over, as Play/Pause on the remote is.)
         if holding {
             pausedInHold = !play
