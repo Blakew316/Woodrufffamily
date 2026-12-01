@@ -2,7 +2,8 @@ import SwiftUI
 import WoodruffKit
 
 /// First run: join the family with its code (the TVs and settings come from the family's other devices), or else pair
-/// with a TV (its QR code, or its link).
+/// with a TV (its link, or one found on the network and its key). No QR code to scan here: the family code is the way
+/// in, and the TV's QR code is under Settings → TVs → Pair Another TV once the app is open.
 struct WelcomeView: View {
     var body: some View {
         NavigationStack {
@@ -22,7 +23,7 @@ struct WelcomeView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                         .frame(maxWidth: 520, alignment: .leading)
                         .padding(.top, 6)
-                    PairPanel().frame(maxWidth: 520)
+                    PairPanel(scan: false).frame(maxWidth: 520)
                 }
                 .padding(20)
             }
@@ -94,6 +95,11 @@ struct FamilyCodePanel: View {
 
 /// Pair with a TV: scan (iPhone), paste its link, or pick one found on the network and type its key.
 struct PairPanel: View {
+    /// The TV's QR code offered (iPhone, under Settings → TVs). Not on the first screen, where the family code is
+    /// asked for: a big Scan button there was still the QR code the family code replaced.
+    private let scan: Bool
+    init(scan: Bool = true) { self.scan = scan }
+
     @Environment(Fleet.self) private var fleet
     @StateObject private var discovery = TVDiscovery()
     @State private var link = ""
@@ -106,14 +112,18 @@ struct PairPanel: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("On any TV, open Woodruff → Settings → Phone connection. It shows a QR code and a link. Pairing one TV is enough: every TV linked to it shows up too.")
+            Text(scan
+                 ? "On any TV, open Woodruff → Settings → Phone connection. It shows a QR code and a link. Pairing one TV is enough: every TV linked to it shows up too."
+                 : "On any TV, open Woodruff → Settings → Phone connection and paste its link here, or choose the TV below and type its key. Pairing one TV is enough: every TV linked to it shows up too.")
                 .font(.callout).foregroundStyle(.secondary)
 
             #if os(iOS)
-            Button { scanning = true } label: {
-                Text("Scan the TV’s QR Code").frame(maxWidth: .infinity)
+            if scan {
+                Button { scanning = true } label: {
+                    Text("Scan the TV’s QR Code").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.glassProminent).controlSize(.large)
             }
-            .buttonStyle(.glassProminent).controlSize(.large)
             #endif
 
             HStack {
@@ -192,14 +202,18 @@ struct PairPanel: View {
                 let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
                 key = ""
                 guard let p = picked else { return }
-                guard let base = p.base else { note = "\(p.name) didn’t give an address to pair with. Scan its QR code instead."; return }
+                guard let base = p.base else {
+                    note = "\(p.name) didn’t give an address to pair with. " + (scan ? "Scan its QR code instead." : "Paste its link instead.")
+                    return
+                }
                 // A whole link pasted in works too.
                 if let c = TVConnection.parse(k) { connect(c) } else { connect(TVConnection(base: base, key: k)) }
             }
             .disabled(key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             Button("Cancel", role: .cancel) { key = "" }
         } message: {
-            Text("Type the key after “k=” in the link on the TV's Phone screen, or scan its QR code instead.")
+            Text(scan ? "Type the key after “k=” in the link on the TV's Phone screen, or scan its QR code instead."
+                      : "Type the key after “k=” in the link on the TV's Phone screen.")
         }
     }
 
@@ -215,7 +229,8 @@ struct PairPanel: View {
             return
         }
         guard let c = TVConnection.parse(text) else {
-            note = "That isn’t a TV link. Use the link or QR code from the TV’s Phone screen; it ends in ?k=…"
+            note = scan ? "That isn’t a TV link. Use the link or QR code from the TV’s Phone screen; it ends in ?k=…"
+                        : "That isn’t a TV link. Use the link from the TV’s Phone screen; it ends in ?k=…"
             return
         }
         connect(c)
