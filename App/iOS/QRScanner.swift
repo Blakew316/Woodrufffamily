@@ -20,21 +20,48 @@ struct QRScannerView: UIViewControllerRepresentable {
         private let sessionQueue = DispatchQueue(label: "com.woodruff.family.qrscanner")
         private var preview: AVCaptureVideoPreviewLayer?
         /// Says which way up the picture goes as the iPhone or iPad is turned (left alone it stayed as for a phone held
-        /// upright: sideways in landscape, as an iPad mostly is).
+        /// upright: sideways in landscape, as an iPad mostly is). Read as the view is laid out and turned: no observer
+        /// of its own (that one was told from the camera's queue, not the main thread).
         private var rotation: AVCaptureDevice.RotationCoordinator?
-        private var rotationWatch: NSKeyValueObservation?
         private var done = false
 
         override func viewDidLoad() {
             super.viewDidLoad()
             view.backgroundColor = .black
+            // Asked first, and said plainly when it's refused: the camera was opened without asking, and a refused
+            // one left a black sheet that never read anything.
+            switch AVCaptureDevice.authorizationStatus(for: .video) {
+            case .authorized:
+                setUp()
+            case .notDetermined:
+                AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        if granted { self.setUp() } else { self.say(Self.notAllowed) }
+                    }
+                }
+            default:
+                say(Self.notAllowed)
+            }
+        }
+
+        private static let notAllowed = "Woodruff isn't allowed to use the camera. Allow it in Settings → Apps → Woodruff → Camera, or paste the TV's link instead."
+
+        /// Words in place of the camera.
+        private func say(_ text: String) {
+            let l = UILabel()
+            l.text = text
+            l.textColor = .white; l.numberOfLines = 0; l.textAlignment = .center
+            l.frame = view.bounds.insetBy(dx: 24, dy: 24); l.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            view.addSubview(l)
+        }
+
+        /// The camera and its picture, once it may be used.
+        private func setUp() {
+            guard preview == nil else { return }
             guard let device = AVCaptureDevice.default(for: .video), let input = try? AVCaptureDeviceInput(device: device),
                   session.canAddInput(input) else {
-                let l = UILabel()
-                l.text = "The camera isn't available. Paste the TV's link instead."
-                l.textColor = .white; l.numberOfLines = 0; l.textAlignment = .center
-                l.frame = view.bounds.insetBy(dx: 24, dy: 24); l.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-                view.addSubview(l)
+                say("The camera isn't available. Paste the TV's link instead.")
                 return
             }
             session.addInput(input)
@@ -48,15 +75,20 @@ struct QRScannerView: UIViewControllerRepresentable {
             p.videoGravity = .resizeAspectFill
             view.layer.addSublayer(p)
             preview = p
-            // The picture turns with the device: now, and each time it's turned.
+            p.frame = view.bounds
+            // The picture turns with the device: now, as it's laid out, and each time it's turned.
             let r = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: p)
             rotation = r
             turnPreview(to: r.videoRotationAngleForHorizonLevelPreview)
-            rotationWatch = r.observe(\.videoRotationAngleForHorizonLevelPreview, options: .new) { [weak self] _, change in
-                guard let angle = change.newValue else { return }
-                Task { @MainActor in self?.turnPreview(to: angle) }
-            }
             sessionQueue.async { [session] in session.startRunning() }
+        }
+
+        override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
+            super.viewWillTransition(to: size, with: coordinator)
+            coordinator.animate(alongsideTransition: nil) { [weak self] _ in
+                guard let self, let r = self.rotation else { return }
+                self.turnPreview(to: r.videoRotationAngleForHorizonLevelPreview)
+            }
         }
 
         override func viewDidLayoutSubviews() {
@@ -80,6 +112,8 @@ struct QRScannerView: UIViewControllerRepresentable {
         func metadataOutput(_ output: AVCaptureMetadataOutput, didOutput objects: [AVMetadataObject], from connection: AVCaptureConnection) {
             guard !done, let code = (objects.first as? AVMetadataMachineReadableCodeObject)?.stringValue else { return }
             done = true
+            // The camera stops at once: the sheet closing takes a moment, and it read on meanwhile.
+            sessionQueue.async { [session] in session.stopRunning() }
             UINotificationFeedbackGenerator().notificationOccurred(.success)
             onCode?(code)
         }

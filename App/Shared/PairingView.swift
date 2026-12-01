@@ -1,7 +1,8 @@
 import SwiftUI
 import WoodruffKit
 
-/// First run: find the TVs on the network and pair with one (its QR code, or its link).
+/// First run: join the family with its code (the TVs and settings come from the family's other devices), or else pair
+/// with a TV (its QR code, or its link).
 struct WelcomeView: View {
     var body: some View {
         NavigationStack {
@@ -16,6 +17,11 @@ struct WelcomeView: View {
                         .font(.body).multilineTextAlignment(.center).foregroundStyle(.secondary)
                         .frame(maxWidth: 440)
                         .padding(.bottom, 10)
+                    FamilyCodePanel().frame(maxWidth: 520)
+                    Text("No other iPhone or Mac in the family yet? Pair a TV instead.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                        .frame(maxWidth: 520, alignment: .leading)
+                        .padding(.top, 6)
                     PairPanel().frame(maxWidth: 520)
                 }
                 .padding(20)
@@ -24,6 +30,65 @@ struct WelcomeView: View {
                 LinearGradient(colors: [Color.accentColor.opacity(0.35), .clear], startPoint: .top, endPoint: .center).ignoresSafeArea()
             }
         }
+    }
+}
+
+/// A device new to the family: the family code from another of its iPhones or Macs (Settings → General → Sync Across
+/// Devices) brings the family's TVs and settings, handed over across the Wi‑Fi by whichever of them is open (the Mac
+/// always is) within seconds of the code going in. Nothing to scan: a new iPhone was only ever offered a TV's QR code
+/// here, and the family code was in Settings, which this screen hides until a TV is paired.
+struct FamilyCodePanel: View {
+    private let sync = SettingsSync.shared
+    @State private var codeText = ""
+    @State private var codeError: String?
+    /// When the code went in: the TVs are on their way from the family's other devices.
+    @State private var joinedAt: Date?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Join Your Family").font(.headline)
+            Text("Type the family code from another iPhone or the Mac: Settings → General → Sync Across Devices → Show Code. This device then gets the family’s TVs and settings.")
+                .font(.callout).foregroundStyle(.secondary)
+            HStack {
+                TextField("Family Code", text: $codeText)
+                    .font(.body.monospaced())
+                    .autocorrectionDisabled()
+                    #if !os(tvOS)
+                    .textFieldStyle(.roundedBorder)
+                    #endif
+                    #if os(iOS) || os(tvOS)
+                    .textInputAutocapitalization(.characters)
+                    #endif
+                    .onSubmit(join)
+                Button("Join", action: join)
+                    .disabled(codeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            #if os(iOS)
+            PasteButton(payloadType: String.self) { s in if let first = s.first { codeText = first; join() } }
+                .labelStyle(.titleAndIcon)
+            #endif
+            if let codeError { Text(codeError).font(.footnote).foregroundStyle(Palette.attention) }
+            if let joinedAt {
+                TimelineView(.periodic(from: joinedAt, by: 1)) { context in
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(context.date.timeIntervalSince(joinedAt) < 20
+                             ? "Getting the TVs from your family’s other devices…"
+                             : "Still waiting. Check the code, and that Woodruff is open on another iPhone or the Mac, on this Wi‑Fi.")
+                    }
+                    .font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(20)
+        .glass(RoundedRectangle(cornerRadius: 28, style: .continuous), interactive: false)
+    }
+
+    private func join() {
+        let typed = codeText
+        guard !typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        codeError = sync.enter(code: typed)
+        if codeError == nil { codeText = ""; joinedAt = Date() }
     }
 }
 
