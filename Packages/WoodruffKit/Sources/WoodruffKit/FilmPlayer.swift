@@ -187,6 +187,8 @@ public final class FilmPlayer: @unchecked Sendable {
         /// set back on the sound's (`keepPictureInStep`).
         public var pictureOffMost = 0.0
         public var pictureSteps = 0
+        /// Times the picture's clock was stopped to wait for the sound's, which stood still (`holdPictureForSound`).
+        public var pictureHolds = 0
     }
 
     /// What the film is, once it's open.
@@ -743,7 +745,9 @@ public final class FilmPlayer: @unchecked Sendable {
             guard CMTimeCompare(lead, self.pictureLead) != 0 else { return }
             self.pictureLead = lead
             let host = CMClockGetHostTimeClock()
-            if CMTimebaseGetRate(self.clock.timebase) > 0, self.startPending == nil {
+            // (Held for the sound, it stays stopped, at the sound's time and the new lead: started here, it ran on
+            // alone again until the next look. `holdPictureForSound` starts it with the sound.)
+            if CMTimebaseGetRate(self.clock.timebase) > 0, self.startPending == nil, !self.pictureHeldForSound {
                 let at = CMTimeAdd(CMClockGetTime(host), CMTime(value: 1, timescale: 50))
                 self.pictureClock.setRate(self.speedNow, time: CMTimeAdd(CMSyncConvertTime(at, from: host, to: self.clock.timebase), lead), atHostTime: at)
             } else {
@@ -767,7 +771,10 @@ public final class FilmPlayer: @unchecked Sendable {
             let at = CMTimeAdd(CMClockGetTime(host), CMTime(value: 1, timescale: 50))
             let from = CMSyncConvertTime(at, from: host, to: self.clock.timebase)
             self.clock.setRate(rate, time: from, atHostTime: at)
-            self.pictureClock.setRate(rate, time: CMTimeAdd(from, self.pictureLead), atHostTime: at)
+            // (Held for the sound, the picture's stays stopped: it goes on at the new speed once the sound's moves.)
+            if !self.pictureHeldForSound {
+                self.pictureClock.setRate(rate, time: CMTimeAdd(from, self.pictureLead), atHostTime: at)
+            }
             self.stepCheckedAt = Date()
             self.pictureOffAverage = 0
         }
@@ -783,6 +790,31 @@ public final class FilmPlayer: @unchecked Sendable {
     /// The sound off, or on again (the Mac's film check plays in silence).
     public func mute(_ off: Bool) {
         soundRenderer.isMuted = off
+    }
+
+    /// The two clocks as they stand: how far the picture's is ahead of the sound's, less the Sound Timing lead
+    /// (seconds), and whether each runs. (For the tests: read on the player's queue.)
+    var clocksNow: (pictureAhead: Double, soundRuns: Bool, pictureRuns: Bool) {
+        queue.sync { () -> (pictureAhead: Double, soundRuns: Bool, pictureRuns: Bool) in
+            let host = CMClockGetHostTimeClock()
+            let now = CMClockGetTime(host)
+            let ahead = CMTimeSubtract(CMTimeSubtract(CMSyncConvertTime(now, from: host, to: self.pictureClock.timebase),
+                                                      CMSyncConvertTime(now, from: host, to: self.clock.timebase)), self.pictureLead).seconds
+            return (pictureAhead: ahead, soundRuns: CMTimebaseGetRate(self.clock.timebase) > 0,
+                    pictureRuns: CMTimebaseGetRate(self.pictureClock.timebase) > 0)
+        }
+    }
+
+    /// The sound's clock stopped where it stands, or started again from there, as a sound output that stops for a
+    /// moment does. (For the tests of `holdPictureForSound`.)
+    func soundStandsStill(_ still: Bool) {
+        queue.async {
+            if still {
+                self.clock.rate = 0
+            } else {
+                self.clock.setRate(self.speedNow, time: self.clock.currentTime())
+            }
+        }
     }
 
     /// Starts the film from [seconds] in: it plays as soon as enough of it is ready.
@@ -1404,9 +1436,10 @@ public final class FilmPlayer: @unchecked Sendable {
     /// back together it stood frozen for as long as it had run ahead (up to half a minute, while the sound played).
     /// Looked at from a fifth of a second after the clocks were started, each time a tenth of a second or so has
     /// passed since the last look (ticks can come close together after a busy moment), by the sound's time, not its
-    /// rate (`watchSoundClock`). So the picture is never more than a look ahead of the sound.
+    /// rate (`watchSoundClock`). So the picture is never more than a look ahead of the sound. Not for a film with no
+    /// sound playing (none it can play, or its sound given up on): there's no sound to wait for.
     private func holdPictureForSound() {
-        guard pictureRenderer != nil, wanted, !waiting, startPending == nil, why == nil, !ended, !closed,
+        guard pictureRenderer != nil, soundPipe != nil, wanted, !waiting, startPending == nil, why == nil, !ended, !closed,
               let started = clocksStartedAt, Date().timeIntervalSince(started) >= 0.2 else {
             soundLookedAt = nil
             return
@@ -1424,6 +1457,11 @@ public final class FilmPlayer: @unchecked Sendable {
         let moved = abs(gone) > 0.01
         if !moved, CMTimebaseGetRate(pictureClock.timebase) > 0 {
             pictureClock.setRate(0, time: CMTimeAdd(now, pictureLead))
+            if !pictureHeldForSound {
+                lock.lock()
+                sharedNotes.pictureHolds += 1
+                lock.unlock()
+            }
             pictureHeldForSound = true
         } else if moved, pictureHeldForSound {
             let host = CMClockGetHostTimeClock()

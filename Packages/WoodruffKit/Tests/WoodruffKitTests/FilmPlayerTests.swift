@@ -586,6 +586,140 @@ final class FilmPlayerTests: XCTestCase {
         let left = urls.filter { FileManager.default.fileExists(atPath: $0.path) }.map { $0.lastPathComponent }
         XCTAssertEqual(left.sorted(), ["film1.mp4", "film3.mp4"])
     }
+
+    // MARK: The picture's clock and the sound's
+
+    /// How far the picture may be from the sound when they're together: a look (a tenth of a second) at most.
+    private static let aLook = 0.1
+
+    /// Played as it should be, the picture's clock runs with the sound's, within a look of it, through the start, a
+    /// pause, a move while paused, Play again and a change of Sound Timing, and is never held for the sound.
+    func testThePictureKeepsWithTheSoundThroughStartPauseMovesAndSoundTiming() async throws {
+        let r = try rig("h264-aac")
+        try await r.player.open()
+        r.player.show(on: r.layer.sampleBufferRenderer)
+        r.player.start(at: 0)
+        let playing = await wait(6) { r.player.state == .playing }
+        XCTAssertTrue(playing, "state \(r.player.state), failure \(String(describing: r.player.failure))")
+        await pause(0.6)
+        var c = r.player.clocksNow
+        XCTAssertTrue(c.soundRuns)
+        XCTAssertTrue(c.pictureRuns)
+        XCTAssertLessThan(abs(c.pictureAhead), Self.aLook, "playing")
+
+        r.player.pause()
+        let paused = await wait(2) { r.player.state == .paused }
+        XCTAssertTrue(paused)
+        await pause(0.2)
+        c = r.player.clocksNow
+        XCTAssertFalse(c.soundRuns)
+        XCTAssertFalse(c.pictureRuns)
+        XCTAssertLessThan(abs(c.pictureAhead), Self.aLook, "paused")
+
+        r.player.seek(to: 2)
+        await pause(0.3)
+        c = r.player.clocksNow
+        XCTAssertFalse(c.pictureRuns)
+        XCTAssertLessThan(abs(c.pictureAhead), Self.aLook, "moved while paused")
+
+        r.player.play()
+        let again = await wait(6) { r.player.state == .playing }
+        XCTAssertTrue(again, "state \(r.player.state), failure \(String(describing: r.player.failure))")
+        await pause(0.4)
+        r.player.soundTiming(0.2)
+        await pause(0.3)
+        c = r.player.clocksNow
+        if r.player.state == .playing {
+            XCTAssertTrue(c.pictureRuns)
+            XCTAssertLessThan(abs(c.pictureAhead), Self.aLook, "after Sound Timing")
+        }
+
+        let ended = await wait(8) { r.player.state == .ended }
+        XCTAssertTrue(ended, "state \(r.player.state) at \(r.player.time), failure \(String(describing: r.player.failure))")
+        XCTAssertNil(r.player.failure)
+        XCTAssertEqual(r.player.notes.pictureHolds, 0, "the picture was held for sound that never stood still")
+        r.player.close()
+        withExtendedLifetime(r) {}
+    }
+
+    /// The sound's clock standing still while the film plays (an output slow to start, the system taking the sound):
+    /// the picture's stops with it, at the same moment of the film, stays stopped through a change of Sound Timing
+    /// and of speed, and goes on with the sound's, at its time, once that moves again. The film plays to its end.
+    func testThePictureWaitsForSoundThatStandsStillAndGoesOnWithIt() async throws {
+        let r = try rig("h264-aac")
+        try await r.player.open()
+        r.player.mute(true)
+        r.player.show(on: r.layer.sampleBufferRenderer)
+        r.player.start(at: 0)
+        let playing = await wait(6) { r.player.state == .playing }
+        XCTAssertTrue(playing, "state \(r.player.state), failure \(String(describing: r.player.failure))")
+        await pause(0.5)
+        XCTAssertEqual(r.player.notes.pictureHolds, 0)
+
+        r.player.soundStandsStill(true)
+        let held = await wait(2) { !r.player.clocksNow.pictureRuns }
+        XCTAssertTrue(held, "the picture ran on alone: \(r.player.clocksNow)")
+        XCTAssertEqual(r.player.notes.pictureHolds, 1)
+        // Held, not waiting: the film is still playing as far as anyone can tell (it waits only after four seconds).
+        XCTAssertEqual(r.player.state, .playing)
+        XCTAssertLessThan(abs(r.player.clocksNow.pictureAhead), 0.05, "held where the sound stood")
+
+        // Sound Timing and the speed changed meanwhile: still held, at the sound's time.
+        r.player.soundTiming(0.1)
+        r.player.speed(1.5)
+        await pause(0.3)
+        var c = r.player.clocksNow
+        XCTAssertFalse(c.pictureRuns, "started again by a change while the sound stood still")
+        XCTAssertLessThan(abs(c.pictureAhead), 0.05)
+        XCTAssertEqual(r.player.notes.pictureHolds, 1)
+
+        r.player.soundStandsStill(false)
+        let goesOn = await wait(2) { r.player.clocksNow.pictureRuns }
+        XCTAssertTrue(goesOn, "the picture stayed held: \(r.player.clocksNow)")
+        await pause(0.3)
+        c = r.player.clocksNow
+        if r.player.state == .playing {
+            XCTAssertTrue(c.soundRuns)
+            XCTAssertLessThan(abs(c.pictureAhead), Self.aLook, "back with the sound")
+        }
+        XCTAssertEqual(r.player.notes.pictureHolds, 1)
+
+        let ended = await wait(8) { r.player.state == .ended }
+        XCTAssertTrue(ended, "state \(r.player.state) at \(r.player.time), failure \(String(describing: r.player.failure))")
+        XCTAssertNil(r.player.failure)
+        r.player.close()
+        withExtendedLifetime(r) {}
+    }
+
+    /// A film with no sound plays to its end, its picture never held: there's no sound to wait for, even when the
+    /// clock the film keeps time by stands still for a moment.
+    func testAFilmWithNoSoundPlaysAndItsPictureIsNeverHeld() async throws {
+        let r = try rig("h264")
+        try await r.player.open()
+        XCTAssertNotNil(r.player.film.picture)
+        XCTAssertTrue(r.player.film.sounds.isEmpty, "\(r.player.film.sounds)")
+        XCTAssertNil(r.player.film.sound)
+        r.player.show(on: r.layer.sampleBufferRenderer)
+        r.player.start(at: 0)
+        let playing = await wait(6) { r.player.state == .playing }
+        XCTAssertTrue(playing, "state \(r.player.state), failure \(String(describing: r.player.failure))")
+        await pause(0.8)
+        XCTAssertGreaterThan(r.player.time, 0.3)
+        XCTAssertTrue(r.player.clocksNow.pictureRuns)
+
+        r.player.soundStandsStill(true)
+        await pause(0.5)
+        XCTAssertTrue(r.player.clocksNow.pictureRuns)
+        XCTAssertEqual(r.player.notes.pictureHolds, 0)
+        r.player.soundStandsStill(false)
+
+        let ended = await wait(8) { r.player.state == .ended }
+        XCTAssertTrue(ended, "state \(r.player.state) at \(r.player.time), failure \(String(describing: r.player.failure))")
+        XCTAssertNil(r.player.failure)
+        XCTAssertEqual(r.player.notes.pictureHolds, 0)
+        r.player.close()
+        withExtendedLifetime(r) {}
+    }
 }
 #endif
 
