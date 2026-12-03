@@ -23,6 +23,8 @@ final class TMDB {
         var year: Int?
         var genres: [String]
         var rating: Double?
+        /// TMDB's own name for it (kept from Clean Up on; nil in answers kept from before).
+        var name: String? = nil
     }
 
     struct Details: Codable, Hashable {
@@ -180,17 +182,109 @@ final class TMDB {
         let results = j["results"] as? [[String: Any]] ?? []
         // A film: the first of the top five with a poster, else the top one. A show: the top one.
         let pick = tv ? results.first : (results.prefix(5).first { ($0["poster_path"] as? String) != nil } ?? results.first)
-        guard let r = pick, let id = (r["id"] as? NSNumber)?.intValue else { return nil }
+        guard let r = pick else { return nil }
+        return Self.hit(r, tv: tv)
+    }
+
+    /// A search result (or a title's own page) as a `Hit`.
+    private static func hit(_ r: [String: Any], tv: Bool) -> Hit? {
+        guard let id = (r["id"] as? NSNumber)?.intValue else { return nil }
         let date = (r["release_date"] as? String) ?? (r["first_air_date"] as? String) ?? ""
         let y = Int(date.prefix(4)).flatMap { (1870...2100).contains($0) ? $0 : nil }
         let votes = (r["vote_count"] as? NSNumber)?.intValue ?? 0
         let avg = (r["vote_average"] as? NSNumber)?.doubleValue ?? 0
-        let ids = (r["genre_ids"] as? [NSNumber])?.map(\.intValue) ?? []
+        var ids = (r["genre_ids"] as? [NSNumber])?.map(\.intValue) ?? []
+        if ids.isEmpty { ids = (r["genres"] as? [[String: Any]])?.compactMap { ($0["id"] as? NSNumber)?.intValue } ?? [] }
+        let name = (r[tv ? "name" : "title"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         return Hit(id: id,
                    poster: (r["poster_path"] as? String).map { Self.posterBase + $0 },
                    backdrop: (r["backdrop_path"] as? String).map { Self.backdropBase + $0 },
                    overview: (r["overview"] as? String).map { String($0.prefix(700)) }.flatMap { $0.isEmpty ? nil : $0 },
-                   year: y, genres: Self.genres(ids, tv: tv), rating: avg > 0 && votes >= 20 ? avg : nil)
+                   year: y, genres: Self.genres(ids, tv: tv), rating: avg > 0 && votes >= 20 ? avg : nil, name: name)
+    }
+
+    // MARK: Clean Up (Watch's paintbrush)
+
+    /// A name as compared: lower case, accents, punctuation and a leading "The" gone, "&" as "and" ("Avengers - Age of
+    /// Ultron" and "Avengers: Age of Ultron" are the same).
+    static func matchKey(_ s: String) -> String {
+        var k = s.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil).replacingOccurrences(of: "&", with: "and")
+        k = String(k.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
+        return k.hasPrefix("the") ? String(k.dropFirst(3)) : k
+    }
+
+    /// The careful match for [title]: the film or show TMDB has under exactly that name in [year] (or a year either
+    /// side), else the far best-known one of that name. `sure` only for those; otherwise TMDB's nearest, unsure.
+    /// Asked fresh (not from the kept answers), since it's checking them.
+    func careful(_ title: String, year: Int?, tv: Bool) async -> (hit: Hit, sure: Bool)? {
+        guard Self.key != nil else { return nil }
+        func ask(_ y: Int?) async -> [[String: Any]]? {
+            var q = ["query": title]
+            if tv { if let y { q["first_air_date_year"] = String(y) } } else {
+                q["include_adult"] = "false"
+                if let y { q["year"] = String(y) }
+            }
+            return (try? await get(tv ? "search/tv" : "search/movie", q))?["results"] as? [[String: Any]]
+        }
+        guard var list = await ask(year) else { return nil }
+        if list.isEmpty, year != nil { list = await ask(nil) ?? [] }
+        let want = Self.matchKey(title)
+        func name(_ r: [String: Any]) -> String { (r[tv ? "name" : "title"] as? String) ?? "" }
+        func original(_ r: [String: Any]) -> String { (r[tv ? "original_name" : "original_title"] as? String) ?? "" }
+        func yearOf(_ r: [String: Any]) -> Int? { Int(((r["release_date"] as? String) ?? (r["first_air_date"] as? String) ?? "").prefix(4)) }
+        func votes(_ r: [String: Any]) -> Int { (r["vote_count"] as? NSNumber)?.intValue ?? 0 }
+        let exact = list.filter { Self.matchKey(name($0)) == want || Self.matchKey(original($0)) == want }
+        var pick: [String: Any]?
+        var sure = false
+        if let year {
+            let same = exact.filter { yearOf($0) == year }
+            let near = exact.filter { yearOf($0).map { abs($0 - year) <= 1 } ?? false }
+            if same.count == 1 { pick = same[0]; sure = true } else if same.isEmpty, near.count == 1 { pick = near[0]; sure = true }
+        }
+        if pick == nil {
+            let ranked = exact.sorted { votes($0) > votes($1) }
+            if exact.count == 1 {
+                pick = exact[0]
+                sure = year == nil
+            } else if ranked.count > 1, votes(ranked[0]) >= 200, votes(ranked[0]) >= 10 * max(1, votes(ranked[1])) {
+                pick = ranked[0]
+                sure = true
+            } else {
+                pick = ranked.first ?? list.first
+            }
+        }
+        guard let r = pick, let hit = Self.hit(r, tv: tv) else { return nil }
+        return (hit, sure)
+    }
+
+    /// The film or show [id] as TMDB has it now (its name above all), kept for good.
+    func official(_ id: Int, tv: Bool) async -> Hit? {
+        let k = "id:\(tv ? "t" : "m"):\(id)"
+        if let kept = cache.hits[k], let h = kept { return h }
+        guard Self.key != nil, let j = try? await get(tv ? "tv/\(id)" : "movie/\(id)") else { return nil }
+        guard let h = Self.hit(j, tv: tv) else { return nil }
+        cache.hits[k] = .some(h)
+        save()
+        return h
+    }
+
+    /// A film collection's poster ("The Hunger Games Collection" folder), or nil.
+    func collection(_ title: String) async -> Hit? {
+        guard Self.key != nil, let j = try? await get("search/collection", ["query": title]) else { return nil }
+        let want = Self.matchKey(title.replacingOccurrences(of: "collection", with: "", options: .caseInsensitive))
+        let list = j["results"] as? [[String: Any]] ?? []
+        let r = list.first { Self.matchKey((($0["name"] as? String) ?? "").replacingOccurrences(of: "collection", with: "", options: .caseInsensitive)) == want } ?? list.first
+        guard let r, (r["poster_path"] as? String) != nil else { return nil }
+        var h = Self.hit(r, tv: false)
+        h?.name = r["name"] as? String
+        return h
+    }
+
+    /// [hit] kept as the answer for [title] / [year], so the title looked up again (another read of the library)
+    /// gets it, not the old match.
+    func remember(_ hit: Hit, title: String, year: Int?, tv: Bool) {
+        cache.hits["\(tv ? "t" : "m"):\(title.lowercased()):\(year.map(String.init) ?? "")"] = .some(hit)
+        save()
     }
 
     /// Runtime, US age rating and the first few of the cast.

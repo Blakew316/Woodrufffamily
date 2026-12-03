@@ -133,8 +133,14 @@ final class DriveLibrary: WatchSource {
         var tmdb: Int?
         var added: Double       // ms
         var file: String?       // a film's video
+        /// TMDB's own name for it, shown in place of [title] once Clean Up has checked it ("Breaking" → "The Twilight
+        /// Saga: Breaking Dawn - Part 2"). [title] stays what the file's name reads as: it's what's looked up.
+        var label: String?
 
-        enum CodingKeys: String, CodingKey { case id, kind, name, title, year, poster, backdrop, genres, rating, overview, tmdb, added, file }
+        enum CodingKeys: String, CodingKey { case id, kind, name, title, year, poster, backdrop, genres, rating, overview, tmdb, added, file, label }
+
+        /// The name shown everywhere.
+        var shown: String { label ?? title }
     }
 
     /// Where a title was left off ("drive:<file>" → it).
@@ -293,7 +299,7 @@ final class DriveLibrary: WatchSource {
         guard let old = previous[e.id], old.name == e.name, old.title == e.title else { return e }
         var n = e
         n.poster = old.poster; n.backdrop = old.backdrop; n.genres = old.genres; n.rating = old.rating
-        n.overview = old.overview; n.tmdb = old.tmdb; n.year = e.year ?? old.year
+        n.overview = old.overview; n.tmdb = old.tmdb; n.year = e.year ?? old.year; n.label = old.label
         return n
     }
 
@@ -344,6 +350,15 @@ final class DriveLibrary: WatchSource {
         defer { filling = false }
         // The newest first: they're the banner and the first rows.
         let todo = (saved.movies + saved.shows).filter { $0.tmdb == nil }.sorted { $0.added > $1.added }
+        // The careful check behind every fill: the whole library once per version of it (so every device, the Apple
+        // TVs too, gets the same fixes without anyone pressing anything), else just the titles new since the last.
+        defer {
+            let everything = UserDefaults.standard.integer(forKey: Self.cleanedKey) < Self.cleanupVersion
+            let fresh = Set(todo.map(\.id))
+            if everything || !fresh.isEmpty {
+                Task { await self.cleanUp(only: everything ? nil : fresh) }
+            }
+        }
         guard !todo.isEmpty else { return }
         await withTaskGroup(of: Void.self) { group in
             for e in todo { group.addTask { await self.lookUp(e) } }
@@ -376,6 +391,127 @@ final class DriveLibrary: WatchSource {
         } else if let i = saved.shows.firstIndex(where: { $0.id == e.id }) {
             apply(&saved.shows[i])
         }
+    }
+
+    // MARK: Clean Up (Watch's paintbrush)
+
+    /// What a clean-up did.
+    struct CleanupResult: Equatable {
+        var checked = 0
+        /// Posters found for titles that had none.
+        var art = 0
+        /// Titles that were matched to the wrong film or show, matched again.
+        var fixed = 0
+        /// Titles now shown by their real name.
+        var labels = 0
+        var changed: Int { art + fixed + labels }
+    }
+
+    /// Bumped when the clean-up learns something new: every device then runs it once over the whole library by itself.
+    static let cleanupVersion = 1
+    private static let cleanedKey = "watch.cleanupVersion"
+    /// A clean-up is running, and how far it's got.
+    private(set) var cleaning = false
+    private(set) var cleanupDone = 0
+    private(set) var cleanupTotal = 0
+    /// The last one's result (for the paintbrush's summary).
+    private(set) var lastCleanup: CleanupResult?
+
+    /// Every title (or [only] those) looked at again with care: one with no poster gets TMDB's; one matched to the
+    /// wrong film or show (TMDB has one by exactly its name and year) is matched again; and each is shown by TMDB's own
+    /// name where the file's is that name cut short or written differently ("Breaking", "Avengers - Age of Ultron").
+    /// A title whose name TMDB doesn't confirm is left as it is. Asked six at a time, as the library's fill is.
+    @discardableResult
+    func cleanUp(only: Set<String>? = nil) async -> CleanupResult {
+        guard !cleaning, TMDB.key != nil, GoogleDrive.signedIn else { return lastCleanup ?? CleanupResult() }
+        let list = (saved.movies + saved.shows).filter { only?.contains($0.id) ?? true }
+        guard !list.isEmpty else { return CleanupResult() }
+        cleaning = true
+        cleanupDone = 0
+        cleanupTotal = list.count
+        defer { cleaning = false }
+        var result = CleanupResult(checked: list.count)
+        await withTaskGroup(of: (Bool, Bool, Bool).self) { group in
+            for e in list { group.addTask { await self.cleanOne(e) } }
+            for await (art, fixed, label) in group {
+                cleanupDone += 1
+                if art { result.art += 1 }
+                if fixed { result.fixed += 1 }
+                if label { result.labels += 1 }
+                if cleanupDone % 24 == 0 { filledAt = nowMS }
+            }
+        }
+        if only == nil { UserDefaults.standard.set(Self.cleanupVersion, forKey: Self.cleanedKey) }
+        filledAt = nowMS
+        store()
+        lastCleanup = result
+        return result
+    }
+
+    /// One title: (poster added, matched again, shown by its real name).
+    private func cleanOne(_ e: Entry) async -> (Bool, Bool, Bool) {
+        let tv = e.kind == "show"
+        let query = TitleNames.searchTitle(e.title)
+        var hit: TMDB.Hit?
+        var art = false, fixed = false
+        if e.kind == "collection" {
+            if e.poster == nil, let c = await TMDB.shared.collection(query) { hit = c; art = true }
+        } else if let c = await TMDB.shared.careful(query, year: e.year, tv: tv) {
+            if e.tmdb == nil || e.poster == nil {
+                if c.hit.poster != nil, c.sure || e.tmdb == nil { hit = c.hit; art = true }
+            } else if c.sure, c.hit.id != e.tmdb {
+                hit = c.hit
+                fixed = true
+            }
+        }
+        // TMDB's own name: the new match's, else the one it already has.
+        var official = hit?.name
+        if official == nil, e.kind != "collection", let id = e.tmdb { official = await TMDB.shared.official(id, tv: tv)?.name }
+        let label = official.flatMap { Self.label(file: e.title, official: $0) }
+        let relabeled = label != nil && label != e.label
+        guard hit != nil || relabeled else { return (false, false, false) }
+        if let h = hit, e.kind != "collection" { TMDB.shared.remember(h, title: query, year: e.year, tv: tv) }
+        func apply(_ x: inout Entry) {
+            if let h = hit {
+                if e.kind != "collection" { x.tmdb = h.id; x.genres = h.genres.isEmpty ? x.genres : h.genres; x.rating = h.rating }
+                x.poster = h.poster ?? x.poster
+                x.backdrop = h.backdrop ?? x.backdrop
+                x.overview = h.overview ?? x.overview
+                if fixed || x.year == nil { x.year = h.year ?? x.year }
+            }
+            if let label { x.label = label }
+        }
+        if let i = saved.movies.firstIndex(where: { $0.id == e.id }) {
+            apply(&saved.movies[i])
+        } else if let i = saved.shows.firstIndex(where: { $0.id == e.id }) {
+            apply(&saved.shows[i])
+        }
+        return (art, fixed, relabeled)
+    }
+
+    private static let editions = try! NSRegularExpression(pattern: #"(?i)\b(blu-?ray|4k|director'?s cut|extended( cut| edition)?|theatrical( cut)?|ultimate( cut| edition)?|unrated|remastered|imax)\b"#)
+
+    /// TMDB's name for a title whose file says [file], or nil to keep the file's: only when the file's is TMDB's name
+    /// written differently ("Avengers - Age of Ultron" for "Avengers: Age of Ultron") or cut short ("Breaking" for
+    /// "The Twilight Saga: Breaking Dawn - Part 2"). An edition in the file's name stays on ("… (Blu-ray)").
+    static func label(file: String, official: String) -> String? {
+        let ns = file as NSString
+        let tags = editions.matches(in: file, range: NSRange(location: 0, length: ns.length)).map { ns.substring(with: $0.range) }
+        let base = editions.stringByReplacingMatches(in: file, range: NSRange(location: 0, length: ns.length), withTemplate: "")
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ").trimmingCharacters(in: CharacterSet(charactersIn: " -–:"))
+        let words = { (s: String) in Set(TitleNames.normalize(s).split(separator: " ").map(String.init)) }
+        let same = TMDB.matchKey(base) == TMDB.matchKey(official)
+        let fileWords = words(base), officialWords = words(official)
+        // Cut short: a single word that is part of a much longer name ("Breaking"). Longer names that are part of
+        // another ("Dragon Ball Super" in "Dragon Ball Super: Beerus") are a different title more often than not.
+        let cutShort = fileWords.count == 1 && officialWords.count >= 3 && fileWords.isSubset(of: officialWords)
+        guard same || cutShort else { return nil }
+        let tag = tags.first.map { t -> String in
+            let low = t.lowercased()
+            return low.hasPrefix("blu") ? "Blu-ray" : low == "4k" ? "4K" : t.capitalized
+        }
+        let out = tag.map { "\(official) (\($0))" } ?? official
+        return out == file ? nil : out
     }
 
     /// A folder's contents: as read in the last minute, else read again and kept (as kept when Drive can't be reached:
@@ -697,17 +833,17 @@ final class DriveLibrary: WatchSource {
     private func filmPlay(_ e: Entry) -> [String: Any]? {
         guard let f = e.file else { return nil }
         let key = "drive:\(f)"
-        context[key] = Spot(title: e.title, pos: 0, dur: 0, at: 0, titleId: e.id, kind: "movie", name: e.title, poster: e.poster)
+        context[key] = Spot(title: e.shown, pos: 0, dur: 0, at: 0, titleId: e.id, kind: "movie", name: e.shown, poster: e.poster)
         let (pos, dur) = progress(key)
         let resume = resumable(pos, dur)
-        var p: [String: Any] = ["key": key, "title": e.title, "position": resume ? pos : 0,
+        var p: [String: Any] = ["key": key, "title": e.shown, "position": resume ? pos : 0,
                                 "label": resume ? "Resume from \(duration(pos))" : "Play", "resume": true]
         if dur > 0 { p["duration"] = dur }
         return p
     }
 
     private func titleJSON(_ e: Entry) -> [String: Any] {
-        var t: [String: Any] = ["id": e.id, "kind": e.kind == "show" ? "show" : "movie", "title": e.title, "genres": e.genres, "added": e.added]
+        var t: [String: Any] = ["id": e.id, "kind": e.kind == "show" ? "show" : "movie", "title": e.shown, "genres": e.genres, "added": e.added]
         if let y = e.year { t["year"] = y }
         if let p = e.poster { t["poster"] = p }
         if let b = e.backdrop { t["backdrop"] = b }
@@ -889,8 +1025,8 @@ final class DriveLibrary: WatchSource {
 
     /// A title's names for searching and sorting, worked out again only when its title changes.
     private func names(_ e: Entry) -> Names {
-        if let n = named[e.id], n.title == e.title { return n }
-        let n = Names(title: e.title, norm: TitleNames.normalize(e.title), sort: TitleNames.sortKey(e.title))
+        if let n = named[e.id], n.title == e.shown { return n }
+        let n = Names(title: e.shown, norm: TitleNames.normalize(e.shown), sort: TitleNames.sortKey(e.shown))
         named[e.id] = n
         return n
     }
@@ -899,7 +1035,7 @@ final class DriveLibrary: WatchSource {
     /// one of them), worked out off the main thread: each is a few string foldings, and a section's few hundred held
     /// the main thread for several milliseconds just as Watch first showed its rows.
     private func nameAll(_ list: [Entry]) async {
-        let missing = list.compactMap { e -> (id: String, title: String)? in named[e.id]?.title == e.title ? nil : (e.id, e.title) }
+        let missing = list.compactMap { e -> (id: String, title: String)? in named[e.id]?.title == e.shown ? nil : (e.id, e.shown) }
         guard !missing.isEmpty else { return }
         let made = await Task.detached(priority: .userInitiated) {
             missing.map { m in (id: m.id, names: Names(title: m.title, norm: TitleNames.normalize(m.title), sort: TitleNames.sortKey(m.title))) }
@@ -1003,7 +1139,7 @@ final class DriveLibrary: WatchSource {
                 let eps = try await episodeList(e, season: s)
                 if let first = eps.first, let key = first["key"] as? String {
                     let code = first["code"] as? String
-                    let title: Any = first["playTitle"] ?? e.title
+                    let title: Any = first["playTitle"] ?? e.shown
                     t["play"] = ["key": key, "title": title, "position": 0,
                                  "label": code.map { "Play \($0)" } ?? "Play First Episode", "resume": true] as [String: Any]
                 }
@@ -1065,9 +1201,9 @@ final class DriveLibrary: WatchSource {
             let name = m?.name ?? TitleNames.nameAfterCode(ep.file.name) ?? ep.number.map { "Episode \($0)" } ?? (ep.file.name as NSString).deletingPathExtension
             let playTitle: String = {
                 guard let s = ep.season, let n = ep.number else { return (ep.file.name as NSString).deletingPathExtension }
-                return String(format: "%@ S%02dE%02d %@", show.title, s, n, m?.name ?? "").trimmingCharacters(in: .whitespaces)
+                return String(format: "%@ S%02dE%02d %@", show.shown, s, n, m?.name ?? "").trimmingCharacters(in: .whitespaces)
             }()
-            context[key] = Spot(title: playTitle, pos: 0, dur: 0, at: 0, titleId: show.id, kind: "show", name: show.title,
+            context[key] = Spot(title: playTitle, pos: 0, dur: 0, at: 0, titleId: show.id, kind: "show", name: show.shown,
                                 code: code, episode: name, poster: show.poster)
             let spot = saved.spots[key]
             let watched = saved.watched[key] != nil
@@ -1089,7 +1225,7 @@ final class DriveLibrary: WatchSource {
     func otherFiles(than id: String) -> [(id: String, title: String)] {
         var all: [(id: String, title: String)] = []
         for e in saved.movies {
-            if let file = e.file, file != id { all.append((file, e.title)) }
+            if let file = e.file, file != id { all.append((file, e.shown)) }
         }
         guard all.count > 3 else { return all }
         return [all[0], all[all.count / 2], all[all.count - 1]]
@@ -1100,7 +1236,7 @@ final class DriveLibrary: WatchSource {
     func films() -> [(id: String, title: String)] {
         var all: [(id: String, title: String)] = []
         for e in saved.movies {
-            if let file = e.file { all.append((id: file, title: e.title)) }
+            if let file = e.file { all.append((id: file, title: e.shown)) }
         }
         return all
     }
@@ -1479,7 +1615,7 @@ final class DriveLibrary: WatchSource {
         for (key, s) in saved.spots where s.titleId == nil && !unresolved.contains(key) {
             let file = String(key.dropFirst(6))
             if let e = saved.movies.first(where: { $0.file == file }) {
-                saved.spots[key]?.titleId = e.id; saved.spots[key]?.kind = "movie"; saved.spots[key]?.name = e.title
+                saved.spots[key]?.titleId = e.id; saved.spots[key]?.kind = "movie"; saved.spots[key]?.name = e.shown
                 saved.spots[key]?.poster = e.poster
                 changed = true
                 continue
@@ -1496,7 +1632,7 @@ final class DriveLibrary: WatchSource {
                 guard let parent = (j["parents"] as? [String])?.first else { break }
                 if let show = saved.shows.first(where: { $0.id == parent }) {
                     let n = TitleNames.episodeNumber(s.title, season: nil)
-                    saved.spots[key]?.titleId = show.id; saved.spots[key]?.kind = "show"; saved.spots[key]?.name = show.title
+                    saved.spots[key]?.titleId = show.id; saved.spots[key]?.kind = "show"; saved.spots[key]?.name = show.shown
                     saved.spots[key]?.poster = show.poster
                     if let n { saved.spots[key]?.code = n.season.map { "S\($0) E\(n.number)" } ?? "E\(n.number)" }
                     changed = true
@@ -1544,11 +1680,11 @@ extension DriveLibrary {
               let e = s.titleId.flatMap({ entry($0) }) else { return nil }
         switch e.kind {
         case "movie":
-            return PlayerInfo(title: e.title, subtitle: e.year.map { String($0) }, story: e.overview, genres: e.genres)
+            return PlayerInfo(title: e.shown, subtitle: e.year.map { String($0) }, story: e.overview, genres: e.genres)
         case "show":
             let which = [s.code, s.episode].compactMap { $0?.isEmpty == false ? $0 : nil }.joined(separator: " · ")
             guard !which.isEmpty else { return nil }
-            return PlayerInfo(title: e.title, subtitle: which, story: e.overview, genres: e.genres, year: e.year)
+            return PlayerInfo(title: e.shown, subtitle: which, story: e.overview, genres: e.genres, year: e.year)
         default:
             return nil
         }
@@ -1595,6 +1731,7 @@ extension DriveLibrary.Entry {
         tmdb = try c.decodeIfPresent(Int.self, forKey: .tmdb)
         added = try c.decodeIfPresent(Double.self, forKey: .added) ?? 0
         file = try c.decodeIfPresent(String.self, forKey: .file)
+        label = try c.decodeIfPresent(String.self, forKey: .label)
     }
 }
 

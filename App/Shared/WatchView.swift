@@ -158,6 +158,10 @@ struct WatchView: View {
             #if !os(tvOS)
             .sharedBackgroundVisibility(.hidden)
             #endif
+            // The paintbrush (the Drive library's): cleans up posters and names.
+            if source == "drive" {
+                ToolbarItem(placement: .topBarTrailing) { WatchCleanupButton() }
+            }
         }
         #else
         // The window's own bar has the search; the TV that plays is picked at the top of the page.

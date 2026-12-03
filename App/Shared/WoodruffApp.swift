@@ -950,6 +950,8 @@ struct MacRoot: View {
 
     /// Watch's library showing: Movies or TV Shows (picked in the row above Watch's first page).
     @AppStorage("watch.section") private var watchSection = "movies"
+    /// Where Watch's titles come from (Settings → Watch): the paintbrush is the Drive library's.
+    @AppStorage("watch.source") private var watchSource = "tv"
 
     /// Watch and anything opened from it (its lists, its search): Watch's blue background.
     private var inWatch: Bool { section == .watch && tvSelection == nil && deviceSelection == nil }
@@ -1227,6 +1229,11 @@ struct MacRoot: View {
         if onHome {
             ToolbarItem(placement: .primaryAction) { editHomeButton }
             // Apart from the remote's button: the two aren't a pair.
+            ToolbarSpacer(.fixed, placement: .primaryAction)
+        }
+        // Watch's first page (the Drive library): the paintbrush, which cleans up posters and names.
+        if inWatch && nav.path.isEmpty && watchSource == "drive" {
+            ToolbarItem(placement: .primaryAction) { WatchCleanupButton() }
             ToolbarSpacer(.fixed, placement: .primaryAction)
         }
         ToolbarItem(placement: .primaryAction) {
