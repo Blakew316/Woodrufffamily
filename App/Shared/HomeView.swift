@@ -89,6 +89,12 @@ struct HomeView: View {
     #endif
     /// The Mac's toolbar has the rooms (`MacHomeRoomMenu`): Home's own row of room tabs is left out.
     @Environment(\.homeRoomsInBar) private var roomsInBar
+    #if os(iOS)
+    // iPad: whether there's room for the weather and the thermostat beside the greeting (`PadBar`).
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.tabBarPlacement) private var tabs
+    @Environment(\.windowWidth) private var windowWidth
+    #endif
 
     var body: some View {
         // Read here, so Home redraws the moment any of these changes (Rooms & Sections, a tapped TV, Edit).
@@ -122,6 +128,22 @@ struct HomeView: View {
                 // The greeting with its one-liner floating at the top, then the weather and Edit on the left and the thermostat
                 // on the right under it. (While arranging, Done stays pinned at the top right instead.)
                 VStack(spacing: 14) {
+                    if PadBar.ends(sizeClass, tabs, windowWidth), tabs != .sidebar {
+                        // iPad with room across the page: the weather, the greeting and the thermostat on one row
+                        // (as the Mac's bar has them), so everything under them starts a row higher.
+                        ZStack {
+                            GreetingText()
+                                .padding(.horizontal, 300)
+                                .shadow(color: .black.opacity(0.35), radius: 8, y: 2)
+                            HStack(alignment: .center, spacing: 10) {
+                                WeatherPill(height: Self.pillHeight)
+                                    .fixedSize()
+                                Spacer(minLength: 8)
+                                if !arranging { ThermostatChip(compact: true, steppers: true, height: Self.pillHeight) }
+                            }
+                        }
+                        .frame(maxWidth: .infinity, minHeight: Self.pillHeight)
+                    } else {
                     // Floating on the background (no card behind it), with a soft shadow to keep it crisp.
                     GreetingText()
                         .frame(maxWidth: .infinity)
@@ -137,6 +159,7 @@ struct HomeView: View {
                         if !arranging { ThermostatChip(compact: true, steppers: true, height: Self.pillHeight) }
                     }
                     .frame(minHeight: Self.pillHeight)
+                    }
                     // Movie Night, Bedtime and the family's own scenes: one tap each.
                     if !arranging { ScenesStrip() }
                     // Away from home most things can't be reached from here: said once, not on every tile.

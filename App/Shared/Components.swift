@@ -59,6 +59,28 @@ extension EnvironmentValues {
 }
 
 private struct HomeRoomsInBarKey: EnvironmentKey { static let defaultValue = false }
+
+#if os(iOS)
+/// The app's window, how wide (iPhone and iPad; 0 until it's measured): said once by the tabs (`RootView`).
+private struct WindowWidthKey: EnvironmentKey { static let defaultValue: CGFloat = 0 }
+extension EnvironmentValues {
+    var windowWidth: CGFloat {
+        get { self[WindowWidthKey.self] }
+        set { self[WindowWidthKey.self] = newValue }
+    }
+}
+
+/// iPad: the tabs float in the middle of the top bar, and a page's own controls (the TV it's on, Movies | TV Shows)
+/// go at that bar's two ends, on the same row. There's room for them there in a wide window (an iPad on its side),
+/// or once the tabs are a sidebar and the bar is the page's alone. Otherwise (an iPad upright, a narrow window, an
+/// iPhone) they keep the middle of the bar.
+enum PadBar {
+    static func ends(_ sizeClass: UserInterfaceSizeClass?, _ tabs: TabBarPlacement?, _ width: CGFloat) -> Bool {
+        guard UIDevice.current.userInterfaceIdiom == .pad, sizeClass == .regular else { return false }
+        return tabs == .sidebar || width >= 1000
+    }
+}
+#endif
 extension EnvironmentValues {
     /// The Mac window's toolbar has Home's rooms (one pill with a menu: `MacHomeRoomMenu`), so Home leaves out its
     /// own row of room tabs.

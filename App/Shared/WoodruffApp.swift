@@ -679,9 +679,9 @@ struct RootView: View {
                 #endif
             }
             #if os(iOS)
-            // Search. On iPad it's the tab view's own Search tab: its field sits in the top bar, whichever tab is
-            // showing. On iPhone it's a tab like the others, with its field at the top of its page: an iPhone's own
-            // Search tab needs the tab view itself to be searchable, and iOS then shows that field on Watch's page too.
+            // Search. On iPad it's the magnifying glass at the end of the tabs; on iPhone a tab like the others. Its
+            // field is at the top of its own page and nowhere else (`SearchPage`): no search field on the other tabs.
+            // (The tab view itself isn't searchable: that put a field in the top bar of every tab on iPad.)
             Tab("Search", systemImage: "magnifyingglass", value: AppSection.search, role: Self.pad ? .search : nil) {
                 PhoneTabPage(section: .search)
             }
@@ -690,11 +690,8 @@ struct RootView: View {
         // On iPad the tabs float at the top and turn into a sidebar, like the Mac's; on iPhone, the usual tab bar.
         .tabViewStyle(.sidebarAdaptable)
         #if os(iOS)
-        // iPad: the Search tab's field is the tab view's own (`searchable` on the tab view: the tab with the search
-        // role gets it). Picking the tab starts a search; closing the search goes back to the tab before.
-        .modifier(TabViewSearch(onSearch: selection.wrappedValue == .search))
-        // iPad: what's typed in that field on another tab's page goes to Search, where it finds its titles.
-        .modifier(TypedGoesToSearch(selection: selection))
+        // How wide the window is, for the pages' top bars (`PadBar`).
+        .modifier(SaysWindowWidth())
         // iPhone: the tab bar tucks away while a page scrolls down, and comes back on the way up.
         .modifier(TabBarTucksAway())
         // What's playing, as the tab bar's own accessory: above it, and in line with it once it has tucked away.
@@ -706,43 +703,15 @@ struct RootView: View {
     /// An iPad (whatever its window's width).
     private static let pad = UIDevice.current.userInterfaceIdiom == .pad
 
-    /// iPad: the tab view's search field, for its Search tab. (Not on iPhone, whose Search page has its own field:
-    /// `SearchPage`.) A modifier of its own, so typing redraws this and the Search page, not the window's root.
-    private struct TabViewSearch: ViewModifier {
-        /// The Search tab is the one showing.
-        var onSearch: Bool
-        @Bindable private var search = PhoneSearch.shared
+    /// Tells the pages how wide the window is (`\.windowWidth`). A modifier of its own, so turning the iPad redraws
+    /// the pages that read it, not the window's root.
+    private struct SaysWindowWidth: ViewModifier {
+        @State private var width: CGFloat = 0
 
         func body(content: Content) -> some View {
-            if UIDevice.current.userInterfaceIdiom == .pad {
-                content
-                    .searchable(text: $search.query, prompt: "Movies and TV Shows")
-                    // Names of films and shows: no corrections while the Search tab is the one typed in. (Only then:
-                    // this reaches every field in the tabs.)
-                    .autocorrectionDisabled(onSearch)
-                    .tabViewSearchActivation(.searchTabSelection)
-            } else {
-                content
-            }
-        }
-    }
-
-    /// iPad: the tab view's search field is at the top of every tab's page (Watch's, its Movies and TV Shows too), and
-    /// only the Search tab reads what's typed in it. Typed on another tab, it was read by nothing: the search did
-    /// nothing at all. Now the first letter typed there opens Search, with the results of what's typed.
-    private struct TypedGoesToSearch: ViewModifier {
-        var selection: Binding<AppSection>
-        @Bindable private var search = PhoneSearch.shared
-
-        func body(content: Content) -> some View {
-            if UIDevice.current.userInterfaceIdiom == .pad {
-                content.onChange(of: search.query) { _, typed in
-                    guard !typed.trimmingCharacters(in: .whitespaces).isEmpty, selection.wrappedValue != .search else { return }
-                    selection.wrappedValue = .search
-                }
-            } else {
-                content
-            }
+            content
+                .environment(\.windowWidth, width)
+                .onGeometryChange(for: CGFloat.self, of: { $0.size.width.rounded() }) { width = $0 }
         }
     }
 

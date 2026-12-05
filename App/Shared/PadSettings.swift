@@ -6,7 +6,11 @@ import WoodruffKit
 // An iPad wide enough for two columns shows Settings as the system's own Settings does: the list down the left, and
 // the page picked there on the right, where everything opened from it stays. iPhone, and an iPad window too narrow
 // for two columns (Slide Over, a small window), keep the one list that pushes its pages (`SettingsView`), unchanged.
-// So does an iPad while its tabs are shown as a sidebar: one sidebar at a time.
+//
+// The two columns are the page's own (a list beside a navigation stack), not a split view: the app has one sidebar,
+// the tabs', and one button for it, in the tab bar. A split view here was a second sidebar under the first, and
+// Settings had to swap to its single list whenever the tabs' sidebar came out: the swap left the old page drawn
+// under the new one. Now the tabs' sidebar slides out beside Settings, which stays as it is.
 //
 // The pages need nothing new: a `PageLink` on iPhone and iPad is a plain navigation link, so on the right it pushes
 // onto that column's own stack. (The Mac's Settings opens pages through `macPanePush` because its right-hand side
@@ -23,10 +27,6 @@ struct PhoneTabStack: View {
         // An iPad only: a large iPhone on its side is regular width too, and keeps its single list.
         if section == .settings && pad {
             PadSettingsTab()
-        } else if pad && section != .search {
-            // iPad: the tab view's search field is the Search tab's alone (it's the tab view that's searchable, for
-            // that tab's sake). Shown at the top of Watch's page too, what was typed there was read by nothing.
-            NavigationStack { section.view.toolbar(removing: .search) }
         } else {
             NavigationStack { section.view }
         }
@@ -38,13 +38,13 @@ struct PhoneTabStack: View {
 #endif
 
 #if os(iOS)
-/// Settings on an iPad: two columns while there's room for them (regular width: full screen either way up, or a wide
-/// window, with the tabs along the top), and the iPhone's single list otherwise.
+/// Settings on an iPad: two columns while there's room for them (the tabs along the top or in their sidebar, either
+/// way), and the iPhone's single list in a window too narrow for both.
 private struct PadSettingsTab: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
-    /// Where the tabs are: along the top, or in a sidebar of their own once someone has turned them into one.
-    @Environment(\.tabBarPlacement) private var tabs
     @Environment(\.scenePhase) private var phase
+    /// How wide Settings' own room is (beside the tabs' sidebar, when that's out). 0 until it's measured.
+    @State private var width: CGFloat = 0
     /// In two columns, as last decided with the app in front. Away from the front it stays as it was: iPadOS lays
     /// the app out at other widths there (for the pictures the app switcher shows), and following those would swap
     /// the two layouts back and forth, closing whatever page was open.
@@ -53,19 +53,24 @@ private struct PadSettingsTab: View {
     /// one launch to the next, as on the Mac (it opened on TVs every time).
     @AppStorage("pad.settingsPage") private var picked = PadSettingsPage.tvs
 
+    /// The narrowest Settings that still has two columns: the list and a page no narrower than an iPhone's.
+    private static let twoColumns: CGFloat = PadSettingsSplit.listWidth + 340
+
     var body: some View {
-        // Room for two columns: a regular width, and the tabs not in a sidebar of their own. (iPadOS lays the tabs'
-        // sidebar over the list of a split view inside a tab; beside it, Settings keeps its single list.)
-        let roomy = sizeClass == .regular && tabs != .sidebar
+        let roomy = sizeClass == .regular && (width == 0 || width >= Self.twoColumns)
         let front = phase == .active
+        let two = front ? roomy : (split ?? roomy)
         Group {
-            if front ? roomy : (split ?? roomy) {
+            if two {
                 PadSettingsSplit(picked: $picked)
             } else {
                 // The iPhone's Settings, as it is.
                 NavigationStack { AppSection.settings.view }
             }
         }
+        // One takes the other's place at once: nothing of the old one left fading under the new.
+        .animation(nil, value: two)
+        .onGeometryChange(for: CGFloat.self, of: { $0.size.width.rounded() }) { width = $0 }
         .onChange(of: roomy, initial: true) { _, now in if front { split = now } }
         .onChange(of: front) { _, now in if now { split = roomy } }
     }
@@ -104,28 +109,32 @@ private struct PadSettingsSplit: View {
     /// The TV whose alert was just tapped (`NotificationHandler`): its page opens, and this is emptied.
     @AppStorage("settingsTV") private var alertTV = ""
 
+    /// How wide the list on the left is.
+    static let listWidth: CGFloat = 320
+
     var body: some View {
-        // What the list goes by: the system highlights this page's row, and a tap on another row shows that page.
+        // What the list goes by: this page's row is the one lit, and a tap on another row shows that page.
         // (Always one of them: there is never nothing picked.)
         let selection = Binding<PadSettingsPage?>(get: { picked }, set: { page in
             guard let page, page != picked else { return }
             tv = nil
             picked = page
         })
-        // Both columns, always: side by side in portrait too, as the system's Settings has them.
-        NavigationSplitView(columnVisibility: .constant(.all)) {
-            PadSettingsList(picked: selection)
-        } detail: {
+        // Both columns, side by side: the list, and the page picked there in a navigation stack of its own.
+        HStack(spacing: 0) {
+            NavigationStack { PadSettingsList(picked: selection) }
+                .frame(width: Self.listWidth)
+            Divider().ignoresSafeArea()
             NavigationStack {
                 picked.view
                     // A tapped TV alert opens that TV's page, not just TVs (as on iPhone).
                     .navigationDestination(item: $tv) { TVDetailView(tvID: $0) }
             }
             // A page picked in the list starts at its first page: nothing opened from the last one is left on top.
-            .id(picked)
-            .id(visit)
+            .id("\(picked.rawValue)|\(visit)")
+            // The new page takes the old one's place at once.
+            .transition(.identity)
         }
-        .navigationSplitViewStyle(.balanced)
         .onAppear {
             if tv != nil { picked = .tvs }
             // Needs Attention, kept from the last launch with nothing in it now: TVs instead, as on the Mac. Only as
@@ -146,7 +155,7 @@ private struct PadSettingsSplit: View {
 }
 
 /// The list on the left: Settings' rows as the iPhone's list has them (`SettingsView`), each with what it says beside
-/// its name. Here a row is picked, not pushed: the system highlights it and its page shows on the right.
+/// its name. Here a row is picked, not pushed: it's lit and its page shows on the right.
 private struct PadSettingsList: View {
     @Environment(Fleet.self) private var fleet
     @Binding var picked: PadSettingsPage?
@@ -157,34 +166,42 @@ private struct PadSettingsList: View {
     @AppStorage("watch.source") private var watchSource = "tv"
 
     var body: some View {
-        List(selection: $picked) {
+        List {
             // (What a row says beside its name is light on the row that's picked, to read on the highlight.)
-            PadAttentionRow(showing: picked == .attention)
+            PadAttentionRow(showing: picked == .attention) { picked = .attention }
             Section {
-                TVsSummaryRow(compact: true, picked: picked == .tvs).tag(PadSettingsPage.tvs)
-                SmartHomeSummaryRow(picked: picked == .smartHome).tag(PadSettingsPage.smartHome)
-                IconRow(symbol: "", color: .clear, title: "Watch", value: watchSource == "drive" && WatchSources.usesDrive ? "Google Drive" : "TV",
-                        valueColor: said(.watch))
-                    .tag(PadSettingsPage.watch)
+                row(.tvs) { TVsSummaryRow(compact: true, picked: picked == .tvs) }
+                row(.smartHome) { SmartHomeSummaryRow(picked: picked == .smartHome) }
+                row(.watch) {
+                    IconRow(symbol: "", color: .clear, title: "Watch", value: watchSource == "drive" && WatchSources.usesDrive ? "Google Drive" : "TV",
+                            valueColor: said(.watch))
+                }
             }
             Section {
-                IconRow(symbol: "", color: .clear, title: "Notifications", value: notifyFleet ? "On" : "Off", valueColor: said(.notifications))
-                    .tag(PadSettingsPage.notifications)
-                IconRow(symbol: "", color: .clear, title: "Accounts", value: accounts, valueColor: said(.accounts))
-                    .tag(PadSettingsPage.accounts)
+                row(.notifications) {
+                    IconRow(symbol: "", color: .clear, title: "Notifications", value: notifyFleet ? "On" : "Off", valueColor: said(.notifications))
+                }
+                row(.accounts) {
+                    IconRow(symbol: "", color: .clear, title: "Accounts", value: accounts, valueColor: said(.accounts))
+                }
             }
             Section {
-                IconRow(symbol: "", color: .clear, title: "General", value: crashed ? "Crash Report" : nil, valueColor: said(.general, Palette.attention))
-                    .tag(PadSettingsPage.general)
+                row(.general) {
+                    IconRow(symbol: "", color: .clear, title: "General", value: crashed ? "Crash Report" : nil, valueColor: said(.general, Palette.attention))
+                }
             }
         }
-        .listStyle(.sidebar)
-        .screenTitle("Settings")
-        // The list is always there (as in the system's Settings): no button that hides it.
-        .toolbar(removing: .sidebarToggle)
+        .listStyle(.insetGrouped)
+        .navigationTitle("Settings")
+        .inlineTitle()
         // Reads the TVs' settings from behind the list, as the iPhone's list does.
         .background { HubSettingsLoader(hub: hub) }
         .refreshable { await hub.load(fleet.hubClient()); await fleet.refresh() }
+    }
+
+    /// One row of the list: a tap picks its page, and the row of the page showing is lit.
+    private func row<Label: View>(_ page: PadSettingsPage, @ViewBuilder label: () -> Label) -> some View {
+        PadSettingsRow(lit: picked == page, pick: { picked = page }, label: label)
     }
 
     /// The colour of what a row says beside its name: light on the row that's picked, else [other].
@@ -203,21 +220,45 @@ private struct PadSettingsList: View {
     private var crashed: Bool { !(hub.s?.crash ?? "").isEmpty }
 }
 
+/// A row of Settings' list on iPad: the whole row is the button, and the one whose page is showing is lit in the
+/// app's colour, its words white.
+private struct PadSettingsRow<Label: View>: View {
+    var lit: Bool
+    var pick: () -> Void
+    @ViewBuilder var label: () -> Label
+
+    var body: some View {
+        Button(action: pick) {
+            label()
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .environment(\.colorScheme, lit ? .dark : scheme)
+        }
+        .buttonStyle(.plain)
+        .listRowBackground(lit ? Color.accentColor : nil)
+        .accessibilityAddTraits(lit ? .isSelected : [])
+    }
+
+    @Environment(\.colorScheme) private var scheme
+}
+
 /// "Needs Attention" at the top of the list, with how many things: only while something isn't working on this
 /// device, and for as long as its page is the one showing (so the page isn't taken away as the last one is put
 /// right). A view of its own: what it reads changes as the TVs report, and only this row redraws then.
 private struct PadAttentionRow: View {
     @Environment(Fleet.self) private var fleet
     var showing: Bool
+    var pick: () -> Void
 
     var body: some View {
         let count = NeedsAttentionSection.issues(fleet).count
         if count > 0 || showing {
             Section {
-                // In the warning colour; on the row that's picked, the row's own colour (it was orange on the highlight).
-                Text("Needs Attention").foregroundStyle(showing ? AnyShapeStyle(.primary) : AnyShapeStyle(Palette.attention))
-                    .badge(count)
-                    .tag(PadSettingsPage.attention)
+                PadSettingsRow(lit: showing, pick: pick) {
+                    // In the warning colour; on the row that's picked, the row's own colour (it was orange on the highlight).
+                    Text("Needs Attention").foregroundStyle(showing ? AnyShapeStyle(.primary) : AnyShapeStyle(Palette.attention))
+                        .badge(count)
+                }
             }
         }
     }

@@ -30,6 +30,9 @@ struct RemoteView: View {
     #endif
     #if os(iOS)
     @Environment(\.verticalSizeClass) private var heightClass
+    // iPad: whether the top bar has room for the TV's name at its left end (`PadBar`).
+    @Environment(\.tabBarPlacement) private var tabs
+    @Environment(\.windowWidth) private var windowWidth
     /// iPhone on its side: the clickpad and the keys sit side by side, and what's playing is named in the top bar.
     private var lowLayout: Bool { heightClass == .compact }
     #else
@@ -44,6 +47,25 @@ struct RemoteView: View {
     private var titleInBar: Bool {
         guard padLayout || lowLayout, !all, let tv, tv.online, tv.link != "refused" else { return false }
         return tv.playing != nil
+    }
+
+    /// The TV the remote is on, in the top bar. Swipe sideways on its name to move to the next or previous TV.
+    private var barPicker: some View {
+        TVPicker(allowAll: true)
+            .simultaneousGesture(DragGesture(minimumDistance: 24).onEnded { v in
+                guard abs(v.translation.width) > abs(v.translation.height) else { return }
+                stepTV(v.translation.width < 0 ? 1 : -1)
+            })
+    }
+
+    /// What's playing, in the top bar (tap for its controls).
+    private func barTitle(_ title: String) -> some View {
+        Button { nowPlaying = true } label: {
+            Text(title).font(.headline).lineLimit(1)
+                .padding(.horizontal, 16).padding(.vertical, 9)
+                .glass(Capsule())
+        }
+        .buttonStyle(.plain)
     }
 
     var body: some View {
@@ -148,29 +170,32 @@ struct RemoteView: View {
         #endif
         .toolbar {
             if !embedded {
-            ToolbarItem(placement: .principal) {
-                HStack(spacing: 10) {
-                    TVPicker(allowAll: true)
-                        // Swipe sideways on the TV's name to move to the next or previous TV.
-                        .simultaneousGesture(DragGesture(minimumDistance: 24).onEnded { v in
-                            guard abs(v.translation.width) > abs(v.translation.height) else { return }
-                            stepTV(v.translation.width < 0 ? 1 : -1)
-                        })
-                    // iPad: what's playing, beside the TV's name (tap for its controls).
-                    if titleInBar, let p = tv?.playing {
-                        Button { nowPlaying = true } label: {
-                            Text(p.title).font(.headline).lineLimit(1)
-                                .padding(.horizontal, 16).padding(.vertical, 9)
-                                .glass(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .frame(maxWidth: 380)
+            #if os(iOS)
+            if PadBar.ends(sizeClass, tabs, windowWidth) {
+                // iPad with room in the top bar: the TV at the bar's left end, on the tabs' own row, and what's
+                // playing at its right. (They were a row of their own under the tabs.)
+                ToolbarItem(placement: .topBarLeading) { barPicker }
+                    .sharedBackgroundVisibility(.hidden)
+                if titleInBar, let p = tv?.playing {
+                    ToolbarItem(placement: .topBarTrailing) { barTitle(p.title).frame(maxWidth: 240) }
+                        .sharedBackgroundVisibility(.hidden)
+                }
+            } else {
+                ToolbarItem(placement: .principal) {
+                    HStack(spacing: 10) {
+                        barPicker
+                        // iPad: what's playing, beside the TV's name (tap for its controls).
+                        if titleInBar, let p = tv?.playing { barTitle(p.title).frame(maxWidth: 380) }
                     }
                 }
+                .sharedBackgroundVisibility(.hidden)
             }
+            #else
+            ToolbarItem(placement: .principal) { barPicker }
                 #if !os(tvOS)
                 .sharedBackgroundVisibility(.hidden)
                 #endif
+            #endif
             if let tv, !all, fleet.lg(for: tv) != nil {
                 ToolbarItem(placement: .primaryAction) { LGMenu(tv: tv) }
             }

@@ -61,6 +61,11 @@ struct WatchView: View {
     #if os(iOS) || os(tvOS)
     @Environment(\.horizontalSizeClass) private var sizeClass
     #endif
+    #if os(iOS)
+    // iPad: whether the top bar has room for this page's controls at its two ends (`PadBar`).
+    @Environment(\.tabBarPlacement) private var tabs
+    @Environment(\.windowWidth) private var windowWidth
+    #endif
 
     /// Posters sized so each row fills the page: on the Mac and iPad about 150 points each, as many as fit; 112 on
     /// iPhone. (Apple TV: always `TVWatch.poster`, whatever the page's width. They were fitted as on iPad, about
@@ -148,16 +153,23 @@ struct WatchView: View {
         #endif
         #if os(iOS)
         .toolbar {
-            ToolbarItem(placement: .principal) {
-                // iPad: Movies | TV Shows on the same row as the TV.
-                HStack(spacing: 12) {
-                    TVPicker()
-                    if sizeClass == .regular { sectionPicker.frame(width: 260) }
+            if PadBar.ends(sizeClass, tabs, windowWidth) {
+                // iPad with room in the top bar: the TV it plays on at the bar's left end and Movies | TV Shows at
+                // its right, on the tabs' own row. (They were a row of their own under the tabs.)
+                ToolbarItem(placement: .topBarLeading) { TVPicker() }
+                    .sharedBackgroundVisibility(.hidden)
+                ToolbarItem(placement: .topBarTrailing) { sectionPicker.frame(width: 240) }
+                    .sharedBackgroundVisibility(.hidden)
+            } else {
+                ToolbarItem(placement: .principal) {
+                    // iPad: Movies | TV Shows on the same row as the TV.
+                    HStack(spacing: 12) {
+                        TVPicker()
+                        if sizeClass == .regular { sectionPicker.frame(width: 260) }
+                    }
                 }
+                .sharedBackgroundVisibility(.hidden)
             }
-            #if !os(tvOS)
-            .sharedBackgroundVisibility(.hidden)
-            #endif
             // The paintbrush (the Drive library's): cleans up posters and names.
             if source == "drive" {
                 ToolbarItem(placement: .topBarTrailing) { WatchCleanupButton() }
@@ -3181,14 +3193,13 @@ struct LibraryGrid: View {
     }
 }
 
-/// Search Movies and TV Shows: the Search tab's page on iPhone and iPad. On iPhone its field is under the page's name
-/// (`PhoneSearchField`); on iPad it's the tab view's own, in the top bar (`RootView`). What's typed shows its results
-/// here as shelves.
+/// Search Movies and TV Shows: the Search tab's page on iPhone and iPad. Its field is under the page's name
+/// (`PhoneSearchField`), on this page only. What's typed shows its results here as shelves.
 struct SearchPage: View {
     @Environment(Fleet.self) private var fleet
     @Environment(\.watchChanged) private var watchChanged
     #if os(iOS)
-    /// What's typed in the tab view's search field (`PhoneSearch`: the field is the tab view's, not this page's).
+    /// What's typed in the page's search field (`PhoneSearchField`).
     private let search = PhoneSearch.shared
     #else
     @State private var query = ""
@@ -3212,7 +3223,7 @@ struct SearchPage: View {
         }
         .navigationTitle("Search")
         #if os(iOS)
-        // iPhone: the field under the page's name, always there. (iPad's is the tab view's own, in the top bar.)
+        // The field under the page's name, always there.
         .modifier(PhoneSearchField())
         // Scrolling the results puts the keyboard away.
         .scrollDismissesKeyboard(.immediately)
@@ -3250,19 +3261,23 @@ struct SearchPage: View {
 }
 
 #if os(iOS)
-/// iPhone's search field for the Search tab: under the page's name, always showing. (On iPad the field is the tab
-/// view's own: `RootView`.)
+/// The Search tab's field, on iPhone and iPad: under the page's name, always showing, and only on this page. On iPad
+/// it takes the keyboard as the page opens (the magnifying glass in the tabs goes straight to typing).
 private struct PhoneSearchField: ViewModifier {
     @Bindable private var search = PhoneSearch.shared
+    @FocusState private var typing: Bool
 
     func body(content: Content) -> some View {
-        if UIDevice.current.userInterfaceIdiom == .pad {
-            content
-        } else {
-            content
-                .searchable(text: $search.query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Movies and TV Shows")
-                .autocorrectionDisabled()
-        }
+        content
+            .searchable(text: $search.query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Movies and TV Shows")
+            .searchFocused($typing)
+            .autocorrectionDisabled()
+            .task {
+                guard UIDevice.current.userInterfaceIdiom == .pad, search.query.isEmpty else { return }
+                // Once the page is up: asked for as it appears, the field isn't there yet to take it.
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                if !Task.isCancelled { typing = true }
+            }
     }
 }
 #endif
