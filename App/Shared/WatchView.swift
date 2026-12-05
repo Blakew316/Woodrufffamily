@@ -3268,12 +3268,16 @@ private struct PhoneSearchField: ViewModifier {
     @FocusState private var typing: Bool
 
     func body(content: Content) -> some View {
+        let pad = UIDevice.current.userInterfaceIdiom == .pad
         content
             .searchable(text: $search.query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Movies and TV Shows")
             .searchFocused($typing)
             .autocorrectionDisabled()
+            // iPad: no large "Search" over the field (the tabs' magnifying glass is lit): the field is right under
+            // the tabs. iPhone keeps the page's name over it.
+            .navigationBarTitleDisplayMode(pad ? .inline : .automatic)
             .task {
-                guard UIDevice.current.userInterfaceIdiom == .pad, search.query.isEmpty else { return }
+                guard pad, search.query.isEmpty else { return }
                 // Once the page is up: asked for as it appears, the field isn't there yet to take it.
                 try? await Task.sleep(nanoseconds: 350_000_000)
                 if !Task.isCancelled { typing = true }

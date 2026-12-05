@@ -71,13 +71,13 @@ extension EnvironmentValues {
 }
 
 /// iPad: the tabs float in the middle of the top bar, and a page's own controls (the TV it's on, Movies | TV Shows)
-/// go at that bar's two ends, on the same row. There's room for them there in a wide window (an iPad on its side),
-/// or once the tabs are a sidebar and the bar is the page's alone. Otherwise (an iPad upright, a narrow window, an
-/// iPhone) they keep the middle of the bar.
+/// go at that bar's two ends, on the same row. There's room for them there in a wide window (an iPad on its side:
+/// 1,100 points or more), or once the tabs are a sidebar and the bar is the page's alone. Otherwise (an iPad
+/// upright, a narrow window, an iPhone) they keep the middle of the bar.
 enum PadBar {
     static func ends(_ sizeClass: UserInterfaceSizeClass?, _ tabs: TabBarPlacement?, _ width: CGFloat) -> Bool {
         guard UIDevice.current.userInterfaceIdiom == .pad, sizeClass == .regular else { return false }
-        return tabs == .sidebar || width >= 1000
+        return tabs == .sidebar || width >= 1100
     }
 }
 #endif

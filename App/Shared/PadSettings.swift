@@ -200,7 +200,7 @@ private struct PadSettingsList: View {
     }
 
     /// One row of the list: a tap picks its page, and the row of the page showing is lit.
-    private func row<Label: View>(_ page: PadSettingsPage, @ViewBuilder label: () -> Label) -> some View {
+    private func row<Label: View>(_ page: PadSettingsPage, @ViewBuilder label: @escaping () -> Label) -> some View {
         PadSettingsRow(lit: picked == page, pick: { picked = page }, label: label)
     }
 
