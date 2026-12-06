@@ -3195,8 +3195,9 @@ struct LibraryGrid: View {
     }
 }
 
-/// Search Movies and TV Shows: the Search tab's page on iPhone and iPad. Its field is under the page's name
-/// (`PhoneSearchField`), on this page only. What's typed shows its results here as shelves.
+/// Search Movies and TV Shows: the Search tab's page on iPhone and iPad. Its field is on this page only
+/// (`PhoneSearchField`): under the page's name on iPhone, right under the tabs on iPad. What's typed shows its
+/// results here as shelves.
 struct SearchPage: View {
     @Environment(Fleet.self) private var fleet
     @Environment(\.watchChanged) private var watchChanged
