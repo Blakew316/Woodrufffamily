@@ -1352,10 +1352,35 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
                 }
             }
             guard let self, self.player === p else { return }
+            // In the Macs' log: a film that never started here left no line at all.
+            let opened = (self.item ?? item).status == .readyToPlay ? "its file open" : "its file not open yet"
+            Diagnostics.shared.notePlayback("\(play.title): Apple’s player didn’t start it within \(PhonePlayback.startLimit) seconds (\(opened); the stream: \(self.stream?.askedNow() ?? "none"))")
+            #if os(iOS)
+            // An iPad, with everything Apple's player asked for handed to it (it isn't the connection that it waits
+            // for): the app's own player has the film, as it has one that stops part-way, instead of the film not
+            // playing at all. (It stood there on its picture with a Play button that did nothing, then said it hadn't
+            // started; on the iPad Apple's player is the one that can't keep the family's films going.)
+            if UIDevice.current.userInterfaceIdiom == .pad,
+               self.toOwnPlayer(play, at: play.start, asks: nil, why: "didn’t start within \(PhonePlayback.startLimit) seconds") {
+                self.gaveUnstarted = play.id
+                return
+            }
+            #endif
             self.failed(PhonePlayback.slowerThanFilm(self.stream, self.item ?? item) ?? PhonePlayback.tooSlow)
         }
         show(c, tries: 0)
     }
+
+    #if os(iOS)
+    /// The film Apple's player last handed to the app's own player without having started it (`present`'s watch on
+    /// its start).
+    private var gaveUnstarted: UUID?
+
+    /// Whether [play] is one Apple's player couldn't start and handed to the app's own player: if that one can't start
+    /// it either, it says so, instead of passing the film back here for another half minute of nothing
+    /// (`PhoneOwnPlayer.giveToApple`).
+    func couldntStart(_ play: PhonePlay) -> Bool { gaveUnstarted == play.id }
+    #endif
 
     /// Hears [item] stop to wait for more of itself: written in the Macs' log with what the stream was waiting for.
     private func watchStalls(_ item: AVPlayerItem, _ p: AVPlayer, _ play: PhonePlay) {
@@ -2055,10 +2080,22 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
     }
 
     /// Offers to make a copy of the film in Google Drive and play that.
-    private func offerCopy(_ play: PhonePlay, id: String, words: String?) {
+    private func offerCopy(_ play: PhonePlay, id: String, words: String?, landedNow: Bool = false) {
         guard let c = controller, current?.id == play.id else { return }
         // Not on screen yet: offered as soon as it is.
         guard c.presentingViewController != nil else { pendingOffer = (play, id, words); return }
+        #if os(iOS)
+        // Still on its way up: offered once it has landed (an offer put up over a screen still coming up is refused
+        // without a word, as `failed`'s note is).
+        if !landedNow, comingUp(c) {
+            Task { @MainActor [weak self, weak c] in
+                await self?.landed(c)
+                guard let self, let c, self.controller === c, self.current?.id == play.id else { return }
+                self.offerCopy(play, id: id, words: words, landedNow: true)
+            }
+            return
+        }
+        #endif
         guard c.presentedViewController == nil else { return }
         let alert = UIAlertController(title: PhonePlayback.limitTitle, message: words ?? PhonePlayback.copyOffer, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "Play a Copy", style: .default) { [weak self] _ in self?.makeCopy(play, id: id) })
@@ -2095,7 +2132,7 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
     /// Says why it can't play, over the player; OK closes the player. What was playing stops first, where it got to
     /// kept: left as it was, a film slow to start began playing under "It didn't start within 30 seconds" (and one
     /// opened again under "It stopped and couldn't be started again"), whose only button closes it.
-    private func failed(_ words: String) {
+    private func failed(_ words: String, again: Int = 0, landedNow: Bool = false) {
         guard let c = controller else { return }
         report()
         startAnyway?.cancel()
@@ -2105,6 +2142,24 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         player?.replaceCurrentItem(with: nil)
         // Not on screen yet: said as soon as it is.
         guard c.presentingViewController != nil else { pendingFailure = words; return }
+        #if os(iOS)
+        // Still on its way up: said once it has landed. UIKit refuses a note put up over a screen that's still coming
+        // up, without a word: a film that failed in that half second (one Google refused at once, one handed here by
+        // the app's own player that couldn't be opened here either) left the player up with nothing in it, its Play
+        // button doing nothing and nothing said, for good.
+        if !landedNow, comingUp(c) {
+            guard pendingFailure == nil else { return }
+            pendingFailure = words
+            Task { @MainActor [weak self, weak c] in
+                await self?.landed(c)
+                // (Said meanwhile as the player landed, `show`: then there's nothing left to say.)
+                guard let self, let c, self.controller === c, let w = self.pendingFailure else { return }
+                self.pendingFailure = nil
+                self.failed(w, again: again, landedNow: true)
+            }
+            return
+        }
+        #endif
         guard c.presentedViewController == nil else {
             // Something of the player's own is up over it (AirPlay's list, say): said once that has gone, rather
             // than never. (Not a second failure behind one of these notes: that one is enough.)
@@ -2123,7 +2178,33 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         let alert = UIAlertController(title: "Can’t Play This Here", message: words, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "OK", style: .default) { [weak c] _ in c?.dismiss(animated: true) })
         c.present(alert, animated: true)
+        #if os(iOS)
+        // Looked at a moment later: a note UIKit refused all the same is put up again (a few times at most), rather
+        // than the player left up with nothing in it and nothing said.
+        guard again < 3 else { return }
+        Task { @MainActor [weak self, weak c, weak alert] in
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            guard let self, let c, self.controller === c, c.presentingViewController != nil, !c.isBeingDismissed,
+                  c.presentedViewController == nil, alert?.presentingViewController == nil else { return }
+            self.failed(words, again: again + 1)
+        }
+        #endif
     }
+
+    #if os(iOS)
+    /// Whether the player is still on its way up: nothing can be put up over it until it has landed.
+    private func comingUp(_ c: UIViewController) -> Bool {
+        c.isBeingPresented || c.transitionCoordinator != nil
+    }
+
+    /// Waits for the player to land (three seconds at most: nothing waits on a screen that never says it has).
+    private func landed(_ c: UIViewController?) async {
+        for _ in 0..<30 {
+            guard let c, comingUp(c) else { return }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+    }
+    #endif
 
     /// The screen to show it over: the topmost one. (A camera asked for by a tapped alert goes over it too:
     /// `CameraRequest`.)

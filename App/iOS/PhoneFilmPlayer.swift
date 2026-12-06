@@ -110,6 +110,9 @@ final class PhoneOwnPlayer {
         return true
     }
 
+    /// Said when neither player here could start a film, with the connection and Google sound.
+    private static let neither = "It couldn’t be started here. Try again, or play it on a TV."
+
     /// Whether [play] is one for the app's own player.
     static func plays(_ play: PhonePlay) -> Bool {
         guard case .drive = play.source, !hasGivenUp(on: play.key) else { return false }
@@ -124,13 +127,32 @@ final class PhoneOwnPlayer {
     /// it has given up twice running without playing it in between: that one waits out its ten minutes.
     static func start(_ play: PhonePlay) {
         if (gaveUpTimes[play.key] ?? 0) < 2 { gaveUp[play.key] = nil }
-        if plays(play) {
+        let here = plays(play)
+        noteStart(play, here: here)
+        if here {
             NativePlayer.shared.closeForAnother(for: play)
             shared.present(play)
         } else {
             shared.closeForAnother(for: play)
             NativePlayer.shared.present(play)
         }
+    }
+
+    /// Which player a Drive film pressed on an iPad starts in, and why, in the Macs' log: a film that then doesn't
+    /// start says there which of the two had it. (An iPad only: it's the one device whose films mostly start in the
+    /// app's own player, and the one where a film sometimes didn't start.)
+    private static func noteStart(_ play: PhonePlay, here: Bool) {
+        guard UIDevice.current.userInterfaceIdiom == .pad, case .drive = play.source else { return }
+        let why: String
+        if here {
+            why = startsHere ? "every Drive film starts there on this iPad" : "Apple’s player handed this film over before"
+        } else if let at = gaveUp[play.key] {
+            why = "the app’s own player gave it up \(Int(Date().timeIntervalSince(at))) s ago, \(gaveUpTimes[play.key] ?? 0) times running"
+        } else {
+            let proven = (UserDefaults.standard.stringArray(forKey: provenKey) ?? []).count
+            why = "not one of the app’s own player’s films (\(proven) of 2 handed over and played there so far)"
+        }
+        Diagnostics.shared.notePlayback("\(play.title): Play pressed at \(PhonePlayback.clock(play.start)); \(here ? "the app’s own player" : "Apple’s player") has it (\(why))")
     }
 
     /// A film handed over by Apple's player part-way (`NativePlayer.toOwnPlayer`, which has made sure this player
@@ -279,8 +301,11 @@ final class PhoneOwnPlayer {
 
     /// The film's index (kept on this device, or read from Google and kept), then the film from where it was left off.
     private func open(_ play: PhonePlay, id: String, stream: DriveStream, screen: PhoneFilmScreen) async {
+        /// The index was the one kept on this device, not read from Google just now.
+        var kept = false
         do {
             let index = try await FilmIndex.open(stream, id: id)
+            kept = index.file != nil && !index.fresh
             guard current?.id == play.id, self.screen === screen else { return }
             let player = FilmPlayer(asset: index.asset, bytes: stream)
             if PhoneFilmCheck.on, PhoneFilmCheck.mute { player.mute(true) }
@@ -327,19 +352,36 @@ final class PhoneOwnPlayer {
             if reopenSavedOver(play) { return }
             // The connection or Google failed while the film was being read: said on the film's screen.
             if stream.recentFailure != nil || stream.refusalNow() != nil || error is URLError || error is GoogleDrive.Failure {
-                let words = why(error)
-                Task { @MainActor [weak self, weak screen] in
-                    // Said once the screen is up: an alert put up while it's still coming is refused without a word.
-                    for _ in 0..<50 {
-                        guard let screen, screen.presentingViewController == nil || screen.isBeingPresented else { break }
-                        try? await Task.sleep(nanoseconds: 100_000_000)
-                    }
-                    guard let self, let screen, self.current?.id == play.id, self.screen === screen else { return }
-                    self.failed(words)
-                }
+                sayOnceUp(why(error), play, screen)
+                return
+            }
+            // It wouldn't open from the index kept on this device: that one is let go, and the film opened again with
+            // its index read from Google, before Apple's player has it. (A kept index the film no longer opens from
+            // failed the same way at every Play, and each time the film went to Apple's player; one that fails while
+            // it plays is let go the same way, `openAgainOrGive`.) Once: the index is fresh the next time round. Not
+            // for a picture of a kind this device can't show: that's the film's, whatever index it's read from.
+            var cantShow = false
+            if let failure = error as? FilmPlayer.Failure, case .cantShow = failure { cantShow = true }
+            if kept, !cantShow {
+                FilmIndex.forget(id)
+                Diagnostics.shared.notePlayback("\(play.title), the app’s own player: couldn’t open it from the index kept here (\(PlayCrumb.trail(error))); its index is read from Google again")
+                present(play, chosen: chosen)
                 return
             }
             giveToApple(play, at: play.start, "couldn’t open it", error)
+        }
+    }
+
+    /// Says [words] over the film's screen once the screen is up: an alert put up while it's still coming is refused
+    /// without a word.
+    private func sayOnceUp(_ words: String, _ play: PhonePlay, _ screen: PhoneFilmScreen) {
+        Task { @MainActor [weak self, weak screen] in
+            for _ in 0..<50 {
+                guard let screen, screen.presentingViewController == nil || screen.isBeingPresented else { break }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            guard let self, let screen, self.current?.id == play.id, self.screen === screen else { return }
+            self.failed(words)
         }
     }
 
@@ -348,6 +390,13 @@ final class PhoneOwnPlayer {
     private func giveToApple(_ play: PhonePlay, at seconds: Double, _ what: String, _ error: Error?) {
         Self.gaveUp[play.key] = Date()
         Self.gaveUpTimes[play.key, default: 0] += 1
+        // One Apple's player handed here because it couldn't start it, and this player can't either: said, on the
+        // film's screen. (Passed back, it was another half minute of a player that showed nothing before a word.)
+        if !started, NativePlayer.shared.couldntStart(play), let screen {
+            Diagnostics.shared.notePlayback("\(play.title): the app’s own player \(what) (\(PlayCrumb.trail(error))), and Apple’s player couldn’t start it before: said")
+            sayOnceUp(Self.neither, play, screen)
+            return
+        }
         Diagnostics.shared.notePlayback("\(play.title): the app’s own player \(what) (\(PlayCrumb.trail(error))); Apple’s player has it for now")
         // (The same play, from there: a catch-up with the family's place that is still asking after it finds it in
         // the other player, `PhonePlayback.catchUp`.)

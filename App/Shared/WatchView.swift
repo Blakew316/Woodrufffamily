@@ -158,7 +158,9 @@ struct WatchView: View {
                 // its right, on the tabs' own row. (They were a row of their own under the tabs.)
                 ToolbarItem(placement: .topBarLeading) { TVPicker() }
                     .sharedBackgroundVisibility(.hidden)
-                ToolbarItem(placement: .topBarTrailing) { sectionPicker.frame(width: 240) }
+                // (200 points: with the paintbrush beside it, it stays clear of the tabs in the middle of the bar on
+                // an 11-inch iPad on its side, where each end of the bar has about 300.)
+                ToolbarItem(placement: .topBarTrailing) { sectionPicker.frame(width: 200) }
                     .sharedBackgroundVisibility(.hidden)
             } else {
                 ToolbarItem(placement: .principal) {

@@ -177,7 +177,7 @@ struct RemoteView: View {
                 ToolbarItem(placement: .topBarLeading) { barPicker }
                     .sharedBackgroundVisibility(.hidden)
                 if titleInBar, let p = tv?.playing {
-                    ToolbarItem(placement: .topBarTrailing) { barTitle(p.title).frame(maxWidth: 240) }
+                    ToolbarItem(placement: .topBarTrailing) { barTitle(p.title).frame(maxWidth: 200) }
                         .sharedBackgroundVisibility(.hidden)
                 }
             } else {
