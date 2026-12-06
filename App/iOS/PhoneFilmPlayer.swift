@@ -906,6 +906,30 @@ final class PhoneFilmScreen: UIViewController {
     override var prefersHomeIndicatorAutoHidden: Bool { controls.alpha == 0 }
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .allButUpsideDown }
 
+    // A keyboard (an iPad in a keyboard case): Space plays and pauses, the arrows go ten seconds back and on, and
+    // Escape closes, as in Apple's player. (Its Play/Pause and skip keys come through the Lock Screen's controls:
+    // `PhoneOwnPlayer.commandsOn`.)
+    override var canBecomeFirstResponder: Bool { true }
+
+    override var keyCommands: [UIKeyCommand]? {
+        let keys: [(String, Selector)] = [
+            (" ", #selector(playPause)), (UIKeyCommand.inputLeftArrow, #selector(back)),
+            (UIKeyCommand.inputRightArrow, #selector(forward)), (UIKeyCommand.inputEscape, #selector(close)),
+        ]
+        return keys.map { key, action in
+            let command = UIKeyCommand(input: key, modifierFlags: [], action: action)
+            // (Ahead of what the system does with these keys: moving the focus, scrolling.)
+            command.wantsPriorityOverSystemBehavior = true
+            return command
+        }
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        // (So the keys above reach this screen.)
+        becomeFirstResponder()
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
