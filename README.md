@@ -267,12 +267,18 @@ summary of what was installed where, and names the temporary folder its logs are
     A film Apple's player can't be trusted with goes on in the app's own player, from where it was, and starts there
     from then on (`App/iOS/PhoneFilmPlayer.swift`: `PhoneOwnPlayer` and its touch screen, `PhoneFilmScreen`): one it
     reads from two places far apart, one that froze or failed with its stream sound, one that stopped to wait three
-    times on a connection twice as fast as the film. After two such films on an iPhone or iPad that the app's own
-    player then played for a minute or more, every Drive film starts in the app's own player there. With the
-    connection gone the film stays in Apple's player and is opened again there. The Mac does the same in a window of
-    its own (`App/macOS/MacFilmPlayer.swift`: `MacOwnPlayer`, `MacFilmView`), film by film; the Apple TV, which plays
-    every Drive film in its own player already, does it for the films that player had handed to Apple's.
+    times on a connection twice as fast as the film. On an iPad every Drive film starts in the app's own player
+    from the first; on an iPhone, after two such films that the app's own player then played for a minute or more.
+    With the connection gone the film stays in Apple's player and is opened again there. The Mac does the same in a
+    window of its own (`App/macOS/MacFilmPlayer.swift`: `MacOwnPlayer`, `MacFilmView`), film by film; the Apple TV,
+    which plays every Drive film in its own player already, does it for the films that player had handed to Apple's.
     A film the app's own player can't go on with is opened again there once, then handed back to Apple's player.
+    On an iPad a Drive film Apple's player hasn't started in half a minute, with everything it asked for handed to
+    it, goes to the app's own player too; if that one can't start it either, it says so on the film's screen and
+    doesn't pass it back. A film that won't open from the index kept on the device has that index read from Google
+    again first. Whatever a player says ("Can't Play This Here") waits for the player to finish coming up: UIKit
+    refuses a note put up over a screen that's still sliding in, and the player stayed up, empty, with nothing said.
+    Each Play of a Drive film on an iPad is a "Playback" line in `diagnostics.log` saying which player has it and why.
     The sound track, the subtitles and the speed chosen go with a film from one player to the other, and on the Mac
     the film stays in the window it was in (`MacPlayer.giveWindow`, `MacOwnPlayer.giveWindow`: in full screen it
     stays in full screen), unless Apple's picture has left that window (picture in picture).
