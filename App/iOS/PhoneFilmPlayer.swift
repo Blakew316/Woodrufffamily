@@ -19,7 +19,10 @@ import WoodruffKit
 /// (`NativePlayer.toOwnPlayer`), from where it is, and the film starts here from then on. Once that has happened to
 /// two films on a device, every Drive film starts here on it (`startsHere`): the trouble is that device's player's,
 /// not the films' (on the one iPad it was every film played, and each would otherwise stop once before it was
-/// handed over). A film it can't open, or can't go on with, goes back to Apple's player.
+/// handed over). On an iPad every Drive film starts here from the first: what the iPad had learned went with the
+/// app whenever it was installed afresh, and until two films had failed in Apple's player again and been waited
+/// out, a film there could stand on its picture and never start. A film it can't open, or can't go on with, goes
+/// back to Apple's player.
 @MainActor
 final class PhoneOwnPlayer {
     static let shared = PhoneOwnPlayer()
@@ -47,10 +50,12 @@ final class PhoneOwnPlayer {
         (UserDefaults.standard.stringArray(forKey: filmsKey) ?? []).contains(key)
     }
 
-    /// Whether every Drive film starts in the app's own player on this device: Apple's player has had to hand over
-    /// two different films here, and the app's own player went on to play each for a minute or more (`proved`).
+    /// Whether every Drive film starts in the app's own player on this device: an iPad, always; an iPhone, once
+    /// Apple's player has had to hand over two different films here, and the app's own player went on to play each
+    /// for a minute or more (`proved`). (Not for the film check, which asks for each player by name.)
     static var startsHere: Bool {
-        (UserDefaults.standard.stringArray(forKey: provenKey) ?? []).count >= 2
+        if UIDevice.current.userInterfaceIdiom == .pad, !PhoneFilmCheck.on { return true }
+        return (UserDefaults.standard.stringArray(forKey: provenKey) ?? []).count >= 2
     }
     private static let provenKey = "watch.ownPlayerProven"
 
@@ -145,7 +150,7 @@ final class PhoneOwnPlayer {
         guard UIDevice.current.userInterfaceIdiom == .pad, case .drive = play.source else { return }
         let why: String
         if here {
-            why = startsHere ? "every Drive film starts there on this iPad" : "Apple’s player handed this film over before"
+            why = startsHere ? "every Drive film starts there on an iPad" : "Apple’s player handed this film over before"
         } else if let at = gaveUp[play.key] {
             why = "the app’s own player gave it up \(Int(Date().timeIntervalSince(at))) s ago, \(gaveUpTimes[play.key] ?? 0) times running"
         } else {
