@@ -690,6 +690,9 @@ struct RootView: View {
         // On iPad the tabs float at the top and turn into a sidebar, like the Mac's; on iPhone, the usual tab bar.
         .tabViewStyle(.sidebarAdaptable)
         #if os(iOS)
+        // iPad: the tabs start along the top, where the pages' top bars are laid out around them, and the one button
+        // in them brings the sidebar out. (Left to iPadOS, an iPad on its side started with the sidebar out.)
+        .defaultAdaptableTabBarPlacement(Self.sidebarFirst ? .sidebar : .tabBar)
         // How wide the window is, for the pages' top bars (`PadBar`).
         .modifier(SaysWindowWidth())
         // iPhone: the tab bar tucks away while a page scrolls down, and comes back on the way up.
@@ -702,6 +705,10 @@ struct RootView: View {
     #if os(iOS)
     /// An iPad (whatever its window's width).
     private static let pad = UIDevice.current.userInterfaceIdiom == .pad
+
+    /// The screenshot run's (-tabs sidebar): the iPad starts with the tabs in their sidebar, for the pictures of the
+    /// pages beside it.
+    private static let sidebarFirst = UserDefaults.standard.string(forKey: "tabs") == "sidebar"
 
     /// Tells the pages how wide the window is (`\.windowWidth`). A modifier of its own, so turning the iPad redraws
     /// the pages that read it, not the window's root.

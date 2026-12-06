@@ -90,10 +90,14 @@ struct HomeView: View {
     /// The Mac's toolbar has the rooms (`MacHomeRoomMenu`): Home's own row of room tabs is left out.
     @Environment(\.homeRoomsInBar) private var roomsInBar
     #if os(iOS)
-    // iPad: whether there's room for the weather and the thermostat beside the greeting (`PadBar`).
     @Environment(\.horizontalSizeClass) private var sizeClass
-    @Environment(\.tabBarPlacement) private var tabs
-    @Environment(\.windowWidth) private var windowWidth
+    /// How wide Home's header is (0 until it's measured).
+    @State private var headerWidth: CGFloat = 0
+    /// iPad with room across the header for the weather, the greeting and the thermostat on one row: on its side or
+    /// upright, the tabs along the top or in their sidebar. (Not yet measured: an iPad's full window has the room.)
+    private var headerInRow: Bool {
+        UIDevice.current.userInterfaceIdiom == .pad && sizeClass == .regular && (headerWidth == 0 || headerWidth >= 700)
+    }
     #endif
 
     var body: some View {
@@ -128,19 +132,21 @@ struct HomeView: View {
                 // The greeting with its one-liner floating at the top, then the weather and Edit on the left and the thermostat
                 // on the right under it. (While arranging, Done stays pinned at the top right instead.)
                 VStack(spacing: 14) {
-                    if PadBar.ends(sizeClass, tabs, windowWidth), tabs != .sidebar {
+                    if headerInRow {
                         // iPad with room across the page: the weather, the greeting and the thermostat on one row
-                        // (as the Mac's bar has them), so everything under them starts a row higher.
-                        ZStack {
+                        // (as the Mac's bar has them), so everything under them starts a row higher. The two ends
+                        // share what the greeting leaves, so it stays in the middle whatever is at either end (the
+                        // weather isn't there until it's known; the thermostat steps aside while Home is arranged).
+                        HStack(alignment: .center, spacing: 12) {
+                            ZStack { WeatherPill(height: Self.pillHeight).fixedSize() }
+                                .frame(maxWidth: .infinity, alignment: .leading)
                             GreetingText()
-                                .padding(.horizontal, 300)
                                 .shadow(color: .black.opacity(0.35), radius: 8, y: 2)
-                            HStack(alignment: .center, spacing: 10) {
-                                WeatherPill(height: Self.pillHeight)
-                                    .fixedSize()
-                                Spacer(minLength: 8)
+                                .layoutPriority(1)
+                            ZStack {
                                 if !arranging { ThermostatChip(compact: true, steppers: true, height: Self.pillHeight) }
                             }
+                            .frame(maxWidth: .infinity, alignment: .trailing)
                         }
                         .frame(maxWidth: .infinity, minHeight: Self.pillHeight)
                     } else {
@@ -169,6 +175,8 @@ struct HomeView: View {
                             .frame(maxWidth: .infinity)
                     }
                 }
+                // How wide the header is (the page beside the tabs' sidebar, when that's out): `headerInRow`.
+                .onGeometryChange(for: CGFloat.self, of: { $0.size.width.rounded() }) { headerWidth = $0 }
                 .padding(.bottom, -10)
                 #else
                 if !arranging { ScenesStrip().padding(.bottom, -14) }
