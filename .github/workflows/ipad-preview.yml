@@ -62,36 +62,43 @@ jobs:
             xcrun simctl terminate "$UDID" "$BID" || true
             sleep 1
           }
-          batch() {
-            for tab in home remote watch settings search; do shoot "$1-$tab" -section "$tab"; done
-            shoot "$1-watch-shows" -section watch -watch.section shows
-            shoot "$1-watch-title" -section watch -route title
-            shoot "$1-settings-tv" -section settings -route tv
-          }
           # The first launch after an install is the slow one.
           WAIT=30 shoot warm-up -section home
           rm -f shots/warm-up.png
           # Upright: as the simulator starts.
-          batch upright
-          # On its side. Only the Simulator's own window turns an iPad: it's opened with the iPad already on its
-          # side in its settings (a), and then told Device > Rotate Left (b). Whichever of the two worked is the
-          # set to look at; simctl may write a turned screen sideways.
-          xcrun simctl shutdown "$UDID" || true
-          defaults write com.apple.iphonesimulator DevicePreferences -dict-add "$UDID" \
-            '<dict><key>SimulatorWindowOrientation</key><string>LandscapeLeft</string><key>SimulatorWindowRotationAngle</key><real>90</real></dict>' || true
+          for tab in home remote watch settings search; do shoot "upright-$tab" -section "$tab"; done
+          # On its side. Only the Simulator's own window turns an iPad (Device > Rotate Left); its window is wider
+          # than tall once it has. (simctl writes a turned screen sideways: the pictures are turned back afterwards.)
+          turn() {
+            osascript -e 'tell application "Simulator" to activate' -e 'delay 2' \
+              -e 'tell application "System Events" to tell process "Simulator" to click menu item "Rotate Left" of menu "Device" of menu bar 1' || true
+            sleep 4
+          }
+          wide() {
+            osascript -e 'tell application "System Events" to tell process "Simulator" to get size of window 1' 2>/dev/null \
+              | awk -F', ' '{ exit !($1 > $2) }'
+          }
           open -a Simulator --args -CurrentDeviceUDID "$UDID" || true
-          sleep 15
-          xcrun simctl bootstatus "$UDID" -b
-          sleep 10
-          batch side-a
-          osascript -e 'tell application "Simulator" to activate' \
-            -e 'delay 2' \
-            -e 'tell application "System Events" to tell process "Simulator" to click menu item "Rotate Left" of menu "Device" of menu bar 1' \
-            || osascript -e 'tell application "Simulator" to activate' -e 'delay 1' -e 'tell application "System Events" to key code 123 using command down' \
-            || echo "the simulator's window could not be told to turn"
-          sleep 5
-          batch side-b
-          defaults read com.apple.iphonesimulator DevicePreferences || true
+          sleep 25
+          turn
+          if ! wide; then
+            echo "not turned: the simulator is started again by its own window, then turned"
+            xcrun simctl shutdown "$UDID" || true
+            osascript -e 'tell application "Simulator" to quit' || true
+            sleep 5
+            open -a Simulator --args -CurrentDeviceUDID "$UDID" || true
+            sleep 15
+            xcrun simctl bootstatus "$UDID" -b
+            sleep 10
+            turn
+          fi
+          if wide; then echo "the iPad is on its side"; else echo "the iPad is still upright"; fi
+          for tab in home remote watch settings search; do shoot "side-$tab" -section "$tab"; done
+          shoot side-watch-shows -section watch -watch.section shows
+          shoot side-watch-title -section watch -route title
+          shoot side-settings-tv -section settings -route tv
+          # The same beside the tabs' sidebar.
+          for tab in home remote watch settings search; do shoot "sidebar-$tab" -section "$tab" -tabs sidebar; done
           for f in shots/*.png; do sips -g pixelWidth -g pixelHeight "$f" | tr '\n' ' '; echo; done
       - name: Errors
         if: failure()
