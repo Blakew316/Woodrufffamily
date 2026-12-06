@@ -3223,15 +3223,17 @@ struct SearchPage: View {
         ScrollView {
             WatchSearchResults(query: query, again: again).padding(.vertical)
         }
-        .navigationTitle("Search")
         #if os(iOS)
-        // The field under the page's name, always there.
+        // iPad: no name over the page (the tabs' magnifying glass is lit, or Search in their sidebar).
+        .navigationTitle(UIDevice.current.userInterfaceIdiom == .pad ? "" : "Search")
+        // The page's own field: under its name on iPhone, right under the tabs on iPad.
         .modifier(PhoneSearchField())
         // Scrolling the results puts the keyboard away.
         .scrollDismissesKeyboard(.immediately)
         .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { w in fitPosters(w) }
         .environment(\.posterWidth, posterWidth)
         #else
+        .navigationTitle("Search")
         .pageSearch(text: $query, prompt: "Movies and TV Shows")
         #endif
         // Before what follows, so a title's sheet has them too (marked watched there, the results are asked again).
@@ -3263,27 +3265,67 @@ struct SearchPage: View {
 }
 
 #if os(iOS)
-/// The Search tab's field, on iPhone and iPad: under the page's name, always showing, and only on this page. On iPad
-/// it takes the keyboard as the page opens (the magnifying glass in the tabs goes straight to typing).
+/// The Search tab's field, on this page only. On iPhone it's the page's search field, under its name, always showing.
+/// On iPad it's a field of the page's own, right under the tabs, which stay where they are: iPadOS puts a search
+/// field that's being typed in where the tabs were, with nothing left to go back to them with. It takes the keyboard
+/// as the page opens (the magnifying glass in the tabs goes straight to typing).
 private struct PhoneSearchField: ViewModifier {
     @Bindable private var search = PhoneSearch.shared
     @FocusState private var typing: Bool
+    @Environment(\.tabBarPlacement) private var tabs
 
     func body(content: Content) -> some View {
-        let pad = UIDevice.current.userInterfaceIdiom == .pad
-        content
-            .searchable(text: $search.query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Movies and TV Shows")
-            .searchFocused($typing)
-            .autocorrectionDisabled()
-            // iPad: no large "Search" over the field (the tabs' magnifying glass is lit): the field is right under
-            // the tabs. iPhone keeps the page's name over it.
-            .navigationBarTitleDisplayMode(pad ? .inline : .automatic)
-            .task {
-                guard pad, search.query.isEmpty else { return }
-                // Once the page is up: asked for as it appears, the field isn't there yet to take it.
-                try? await Task.sleep(nanoseconds: 350_000_000)
-                if !Task.isCancelled { typing = true }
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            content
+                .safeAreaInset(edge: .top, spacing: 0) { field }
+                .navigationBarTitleDisplayMode(.inline)
+                // The tabs along the top are the page's top bar. With the tabs in their sidebar (or along the bottom
+                // of a narrow window) that bar would be an empty row over the field: left out.
+                .toolbar(tabs == .sidebar || tabs == .bottomBar ? .hidden : .automatic, for: .navigationBar)
+                .task {
+                    guard search.query.isEmpty else { return }
+                    // Once the page is up: asked for as it appears, the field isn't there yet to take it.
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    if !Task.isCancelled { typing = true }
+                }
+        } else {
+            content
+                .searchable(text: $search.query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Movies and TV Shows")
+                .autocorrectionDisabled()
+        }
+    }
+
+    /// iPad's field: what's typed, with a button that clears it.
+    private var field: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            TextField("Movies and TV Shows", text: $search.query)
+                .focused($typing)
+                .autocorrectionDisabled()
+                .submitLabel(.search)
+            if !search.query.isEmpty {
+                Button {
+                    search.query = ""
+                    typing = true
+                } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear")
             }
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 44)
+        .glass(Capsule(), interactive: false)
+        // A tap anywhere on it starts typing.
+        .contentShape(Capsule())
+        .onTapGesture { typing = true }
+        .frame(maxWidth: 560)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity)
     }
 }
 #endif
