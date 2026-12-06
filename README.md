@@ -322,7 +322,7 @@ summary of what was installed where, and names the temporary folder its logs are
   on the branch `filmsound-built`; the copy in this folder is the one the Apple TV app is built with, linked weakly so
   the app starts without it too. FFmpeg is under the LGPL 2.1 or later: its text, where the source is and how it was
   built are beside the framework (`COPYING.LGPLv2.1`, `BUILD-INFO.txt`).
-- `App/Shared`: the SwiftUI screens, the same on iPhone (tabs), iPad and Mac (sidebar). `AndroidTVRemote.swift` is Android's
+- `App/Shared`: the SwiftUI screens, the same on iPhone (tabs), iPad (tabs along the top, or their sidebar) and Mac (sidebar). `AndroidTVRemote.swift` is Android's
   own TV remote protocol (v2, as Google's TV remote app): pairing on port 6467, keys on 6466, over TLS with one client
   certificate built into the app (so a TV paired once takes every family device), the TV's certificate pinned per address. `App/iOS`: the QR scanner. `App/macOS`: the menu bar and commands.
 - `project.yml`: the Xcode project (XcodeGen), so there's no `.xcodeproj` to merge.
