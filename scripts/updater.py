@@ -482,6 +482,10 @@ class Env(object):
     def sleep(self, seconds):
         time.sleep(seconds)
 
+    def awake(self):
+        """Seconds this Mac has been awake since it started: macOS's clock that stands still while the Mac sleeps."""
+        return time.monotonic()
+
     # How many quick looks for a new release a run makes after its check (the tests make none).
     quick_looks = QUICK_LOOKS
 
@@ -703,6 +707,7 @@ def blank_state():
         "busy_runs": 0,   # checks in a row the Mac app was in use
         "app_closed_since": None,   # hub: when a check first found the Mac app installed but not running
         "app_stuck_since": None,    # hub: when a look first found it running but with nothing written for STUCK_AFTER
+        "app_stuck_awake": None,    # hub: how long the Mac had been awake at that look (Env.awake)
         "app_alive_seen": False,    # hub: it has been seen alive since it was last quit for being stuck (or ever)
         "last_check": None,
         "last_error": None,
@@ -2104,6 +2109,8 @@ class Updater(object):
         - once it has been seen alive (so an app that never writes, or can't, is quit once at most, not over and over);
         - when two looks CLOSED_GRACE to STUCK_WITHIN apart both find it so (a Mac just woken finds what was written
           before it slept, and the app writes again within 20 seconds: looks further apart than that start over);
+        - when the Mac was awake for CLOSED_GRACE between those two looks (one that slept between them, or woke for a
+          moment each time, gave the app no time to write: those looks start over too);
         - never while a deploy.sh runs (it replaces the app, and a build keeps the Mac busy)."""
         st = self.state
         wrote = self.app_alive_at()
@@ -2123,8 +2130,13 @@ class Updater(object):
             return
         since = parse_iso(st.get("app_stuck_since"))
         apart = None if since is None else (self.now - since).total_seconds()
-        if apart is None or apart < 0 or apart > STUCK_WITHIN:
+        awake_now = self.env.awake()
+        awake_then = st.get("app_stuck_awake")
+        awake = awake_now - awake_then if isinstance(awake_then, (int, float)) else None
+        slept = apart is not None and apart >= CLOSED_GRACE and (awake is None or awake < CLOSED_GRACE)
+        if apart is None or apart < 0 or apart > STUCK_WITHIN or slept:
             st["app_stuck_since"] = iso(self.now)
+            st["app_stuck_awake"] = awake_now
             self.log("Mac: Woodruff Family is running but has written nothing since %s; it's quit and opened again "
                      "at a look from %s if it still hasn't" % (clock(wrote),
                                                                clock(self.now + timedelta(seconds=CLOSED_GRACE))))

@@ -174,6 +174,7 @@ class FakeEnv(updater.Env):
         self.mac_opens = []              # when the Mac app was opened again, each time
         self.mac_kills = []              # (signal, pid) of each kill of the Mac app, in order
         self.ignores_term = False        # the Mac app, frozen, doesn't quit when asked (kill -TERM)
+        self.asleep = 0                  # seconds the Mac has spent asleep (the awake clock doesn't count them)
         self.script_check = None         # (status, stderr) for starting the release's scripts, instead of running them
 
     # ------------------------------------------------------------------ the world
@@ -184,6 +185,9 @@ class FakeEnv(updater.Env):
     def sleep(self, seconds):
         self.slept.append(seconds)
         self.clock += timedelta(seconds=seconds)
+
+    def awake(self):
+        return (self.clock - T0).total_seconds() - self.asleep
 
     def run(self, argv, timeout, cwd=None, env=None, output=None):
         if argv[-1] == "--help" and argv[1:2] == ["-I"] and os.path.basename(argv[2]) in ("updater.py", "signing.py"):
@@ -3358,6 +3362,31 @@ class HubAppStuck(UpdaterTest):
         self.run_once(201)
         self.assertEqual(self.env.mac_kills, [])
         self.assertIsNone(self.state()["app_stuck_since"])
+
+    def test_a_mac_asleep_between_two_looks_gave_it_no_time_to_write(self):
+        # Woken for a moment, twice, a minute apart: each look finds what was written before it slept.
+        self.wrote(5)
+        self.run_once(5)
+        self.run_once(9)
+        self.env.asleep += 55               # asleep for all but five seconds of the next minute
+        self.run_once(10)
+        self.assertEqual(self.env.mac_kills, [])
+        self.assertEqual(self.state()["app_stuck_since"], self.at(10))
+        self.env.asleep += 58
+        self.run_once(11)
+        self.assertEqual(self.env.mac_kills, [])
+        # Awake from here: a minute on and still nothing written, it's stuck.
+        self.run_once(12)
+        self.assertEqual(self.env.mac_kills, [("-TERM", "4242")])
+
+    def test_a_mac_started_again_between_two_looks_starts_over(self):
+        self.wrote(5)
+        self.run_once(5)
+        self.run_once(9)
+        self.env.asleep += 9 * 60           # (its awake clock starts from nothing again)
+        self.run_once(10)
+        self.assertEqual(self.env.mac_kills, [])
+        self.assertEqual(self.state()["app_stuck_since"], self.at(10))
 
     def test_never_while_a_deploy_runs(self):
         self.wrote(5)
