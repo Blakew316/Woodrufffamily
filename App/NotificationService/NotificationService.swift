@@ -352,8 +352,11 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
         if noting { CameraEventMedia.noteLastPush(note) }
         // Its line in the family's log, which the app passes on.
         if noting, let alert {
+            // Why the Mac Studio's own picture didn't come, when the alert goes with the push's small one or none.
+            let trouble = !pictured || picture.hasSuffix("small picture") ? CameraEventMedia.takeMacTrouble() : ""
+            let named = (pictured ? picture : "none") + (trouble.isEmpty ? "" : " (the Mac Studio’s: \(trouble))")
             CameraEventMedia.noteAlertLine(CameraEventMedia.alertLine(camera: alert.camera, title: alert.title, happened: alert.happened,
-                                                                      picture: pictured ? picture : "none", cut: close))
+                                                                      picture: named, cut: close))
         }
         deliver()
     }
