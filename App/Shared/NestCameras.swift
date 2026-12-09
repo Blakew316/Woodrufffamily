@@ -793,7 +793,7 @@ final class CameraStreams {
         openedFromAlertAt = Date()
         // Google's sign-in renewed now, while the view comes up, when it has run out (an app opened cold by the alert):
         // the stream's own ask then shares this one. It was renewed only once the stream asked, a second later.
-        Task { _ = try? await self.accessToken() }
+        Task { _ = try? await NestCameras.shared.accessToken() }
         openingEnds?.cancel()
         openingEnds = Task { [weak self] in
             // The view says it's up (`opened`); if it never comes, the tiles aren't held back for long.
