@@ -240,6 +240,7 @@ struct WoodruffApp: App {
                     // A film played in the film window by the app itself, when it was opened with -macFilmCheck (see
                     // `MacFilmCheck`).
                     MacFilmCheck.startIfAsked()
+                    MacTalkCheck.startIfAsked()
                     // Pictures of its own window, when it was opened with -macSnapshot (see `MacSnapshot`).
                     MacSnapshot.startIfAsked()
                     #endif
