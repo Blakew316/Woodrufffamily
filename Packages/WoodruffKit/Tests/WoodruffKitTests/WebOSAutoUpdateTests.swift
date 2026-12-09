@@ -19,6 +19,37 @@ final class WebOSAutoUpdateTests: XCTestCase {
         XCTAssertTrue(WebOSAutoUpdate.due(done, tag: "webos-34", now: now))
     }
 
+    func testATryIsCountedOnTopOfThoseBeforeForTheSameBuild() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        // Never tried: the first.
+        XCTAssertEqual(WebOSAutoUpdate.counted(nil, tag: "webos-62", now: now), WebOSAutoUpdate.Tried(tag: "webos-62", tries: 1, at: now))
+        // Tried for an older build only: a newer build starts afresh.
+        let older = WebOSAutoUpdate.Tried(tag: "webos-61", tries: 3, at: now.addingTimeInterval(-86_400))
+        XCTAssertEqual(WebOSAutoUpdate.counted(older, tag: "webos-62", now: now), WebOSAutoUpdate.Tried(tag: "webos-62", tries: 1, at: now))
+        // The same build again: one more, from now.
+        let third = WebOSAutoUpdate.Tried(tag: "webos-62", tries: 3, at: now.addingTimeInterval(-3600))
+        XCTAssertEqual(WebOSAutoUpdate.counted(third, tag: "webos-62", now: now), WebOSAutoUpdate.Tried(tag: "webos-62", tries: 4, at: now))
+    }
+
+    func testATryPutBackForAFilmLeavesTheTVDueAtTheNextLook() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        // The next look, ten minutes on.
+        let next = now.addingTimeInterval(600)
+        // Never tried: the try counted before the install holds the TV off for an hour.
+        let first = WebOSAutoUpdate.counted(nil, tag: "webos-62", now: now)
+        XCTAssertFalse(WebOSAutoUpdate.due(first, tag: "webos-62", now: next))
+        // A film started while the package came down, and the TV was left alone: what was there before (nothing) is
+        // put back, and the TV is due.
+        XCTAssertTrue(WebOSAutoUpdate.due(nil, tag: "webos-62", now: next))
+        // Three tries before, the last an hour ago: a fourth would hold it off for twelve hours.
+        let before = WebOSAutoUpdate.Tried(tag: "webos-62", tries: 3, at: now.addingTimeInterval(-3600))
+        let fourth = WebOSAutoUpdate.counted(before, tag: "webos-62", now: now)
+        XCTAssertFalse(WebOSAutoUpdate.due(fourth, tag: "webos-62", now: now.addingTimeInterval(3600)))
+        XCTAssertTrue(WebOSAutoUpdate.due(fourth, tag: "webos-62", now: now.addingTimeInterval(12 * 3600)))
+        // Put back, it's due at the next look.
+        XCTAssertTrue(WebOSAutoUpdate.due(before, tag: "webos-62", now: next))
+    }
+
     func testATVWhoseWoodruffDoesntAnswerIsLookedAtOverSSHOnceAnHourForEachBuild() {
         let now = Date(timeIntervalSince1970: 1_000_000)
         XCTAssertTrue(WebOSAutoUpdate.lookDue(nil, now: now))
@@ -146,5 +177,11 @@ final class WebOSAutoUpdateTests: XCTestCase {
         XCTAssertTrue(seen.remembered.isEmpty)
         seen = WebOSAutoUpdate.cameOn(["lg"], remembered: seen.remembered)
         XCTAssertEqual(seen.came, ["lg"])
+    }
+
+    func testTheMacStudioSeesToATVJustOnAtOnceAndAnyOtherMacTwoMinutesLater() {
+        // Every Mac that could get into the TV put the waiting build on within the same half minute.
+        XCTAssertEqual(WebOSAutoUpdate.justOnWait(hub: true), 0)
+        XCTAssertEqual(WebOSAutoUpdate.justOnWait(hub: false), 120)
     }
 }

@@ -10,6 +10,7 @@ import UniformTypeIdentifiers
 import UIKit
 #elseif os(macOS)
 import AppKit
+import IOKit.ps
 #endif
 
 /// Alerts that reach the iPhones even when Woodruff is closed, through Apple's push service.
@@ -114,6 +115,15 @@ final class PushRelay {
     /// And each one's word that it's a follower (the updater's role), with its own proof: a Mac that doesn't say so
     /// may be the Mac Studio.
     @ObservationIgnored private var heardFollower: [String: String] = [:]
+    /// And each follower's word that it sends in the Mac Studio's place now, with its own proof.
+    @ObservationIgnored private var heardStanding: [String: String] = [:]
+    /// And what each one says anew at every renewal ("" from a build from before it did).
+    @ObservationIgnored private var heardFresh: [String: String] = [:]
+    /// The last of those heard from each Mac, and when it last changed: a Mac that dropped off the network without a
+    /// word stays listed for minutes, saying the same thing. Kept when the search starts again or fails (the same
+    /// word shown again isn't a change).
+    @ObservationIgnored private var freshSaid: [String: String] = [:]
+    @ObservationIgnored private var freshChanged: [String: Date] = [:]
     /// The Mac, a follower: it sends in the Mac Studio's place, which can't be found from home (`PushStandIn`).
     private(set) var standingIn = false
     #if os(macOS)
@@ -122,8 +132,21 @@ final class PushRelay {
     @ObservationIgnored private var hubLast = Date()
     @ObservationIgnored private var hubHeard = false
     @ObservationIgnored private var followers: [String] = []
+    /// Of those followers: the ones that say they send in the Mac Studio's place now, and the ones on a build from
+    /// before a Mac could say so.
+    @ObservationIgnored private var standers: [String] = []
+    @ObservationIgnored private var quiet: [String] = []
     @ObservationIgnored private var standIn: Task<Void, Never>?
     @ObservationIgnored private var lastLook = Date()
+    /// A look for the Mac Studio is going on (one at a time).
+    @ObservationIgnored private var looking = false
+    /// How many looks running this Mac, sending in the Mac Studio's place, couldn't show it's at home.
+    @ObservationIgnored private var misses = 0
+    /// The iPhones have heard with a sound that the Mac Studio is away (until it's heard or reached again).
+    @ObservationIgnored private var outageTold = false
+    /// When this Mac last noted the router it's behind at home, and where it keeps the ones it has noted.
+    @ObservationIgnored private var routerNoted = Date.distantPast
+    private static let routersKey = "standin.routers"
     #endif
     /// Renews this Mac's proof and checks the others' again, every two minutes.
     @ObservationIgnored private var renewal: Task<Void, Never>?
@@ -800,15 +823,27 @@ final class PushRelay {
         FamilyCode.tag("woodruff-relay-follower|\(id)|\(window)", key)
     }
 
-    /// This Mac's advertisement, with its proof (none without the family code: then no other Mac counts it).
-    private static func advertisement() -> NWListener.Service {
+    /// A follower's word that it sends in the Mac Studio's place now, made the same way (so nothing on the Wi‑Fi can
+    /// make a Mac out to have the job, and have the others leave it there).
+    static func standingProof(_ id: String, window: Int, key: SymmetricKey) -> String {
+        FamilyCode.tag("woodruff-relay-standing|\(id)|\(window)", key)
+    }
+
+    /// This Mac's advertisement, with its proof (none without the family code: then no other Mac counts it), a
+    /// follower's word that it is one and, when [standing], that it sends in the Mac Studio's place now. And
+    /// something new every time ("t", the time): the others count this Mac only while that keeps changing (`recount`).
+    private static func advertisement(standing: Bool) -> NWListener.Service {
         var txt = NWTXTRecord()
         if let key = FamilyCode.savedKey() {
             txt["a"] = proof(DeviceID.value, window: window(), key: key)
             #if os(macOS)
-            if updaterRole() == "follower" { txt["f"] = followerProof(DeviceID.value, window: window(), key: key) }
+            if updaterRole() == "follower" {
+                txt["f"] = followerProof(DeviceID.value, window: window(), key: key)
+                if standing { txt["s"] = standingProof(DeviceID.value, window: window(), key: key) }
+            }
             #endif
         }
+        txt["t"] = String(Int(Date().timeIntervalSince1970))
         return NWListener.Service(name: DeviceID.value, type: service, txtRecord: txt)
     }
 
@@ -818,14 +853,28 @@ final class PushRelay {
     private func recount() {
         var ok: [String] = []
         var others: [String] = [], mayBeHub = false
+        var have: [String] = [], older: [String] = []
         if let key = FamilyCode.savedKey() {
             let w = Self.window()
+            let now = Date()
             for (name, proof) in heard where name != DeviceID.value && !proof.isEmpty {
                 guard (w - 1...w + 1).contains(where: { Self.proof(name, window: $0, key: key) == proof }) else { continue }
                 ok.append(name)
+                // As the Mac Studio, a follower or the Mac that has the job, it counts only while what it says anew at
+                // every renewal has changed lately: one that dropped off the network without a word stays listed, and
+                // its proof checks out, for minutes more. A Mac on a build from before that says nothing, and counts
+                // as it always did.
+                let says = !(heardFresh[name] ?? "").isEmpty
+                if says, now.timeIntervalSince(freshChanged[name] ?? .distantPast) >= PushStandIn.fresh { continue }
                 let f = heardFollower[name] ?? ""
                 if !f.isEmpty, (w - 1...w + 1).contains(where: { Self.followerProof(name, window: $0, key: key) == f }) {
                     others.append(name)
+                    let s = heardStanding[name] ?? ""
+                    if !says {
+                        older.append(name)
+                    } else if !s.isEmpty, (w - 1...w + 1).contains(where: { Self.standingProof(name, window: $0, key: key) == s }) {
+                        have.append(name)
+                    }
                 } else {
                     mayBeHub = true
                 }
@@ -835,11 +884,14 @@ final class PushRelay {
         if ok != otherRelays { otherRelays = ok }
         #if os(macOS)
         followers = others.sorted()
+        standers = have.sorted()
+        quiet = older.sorted()
         hubHeard = mayBeHub
         if mayBeHub {
             hubLast = Date()
-            // Heard again: this Mac stops sending for it at once.
-            if standingIn { Task { await self.lookForHub() } }
+            outageTold = false
+            // Heard again: this Mac stops sending for it at once (a look going on sees it too).
+            if standingIn, !looking { Task { await self.lookForHub() } }
         }
         #endif
         keepAwake()
@@ -861,25 +913,62 @@ final class PushRelay {
     }
 
     private func lookForHub() async {
+        // One look at a time: the Mac Studio heard again asks for one at once, perhaps while another is going on.
+        guard !looking else { return }
+        looking = true
+        defer { looking = false }
         let now = Date()
         // This Mac slept, or the app was held up: what it last knew of the Mac Studio is old, not the Mac Studio gone.
-        if now.timeIntervalSince(lastLook) > 90 { hubLast = now }
+        // (A Mac that has the job keeps what it knew: this Mac asleep isn't the Mac Studio back either.)
+        if now.timeIntervalSince(lastLook) > 90, !standingIn { hubLast = now }
         lastLook = now
         let role = Self.updaterRole()
         let ready = hasKey && sendsFromHere
         guard role == "follower", ready else {
-            if standingIn { await setStandingIn(false, why: "this Mac no longer sends") }
+            if standingIn { await setStandingIn(.stopped, why: "this Mac no longer sends") }
             return
         }
-        if hubHeard { hubLast = now } else if await Self.hubAnswers() { hubLast = Date() }
+        // A Mac Studio that has said nothing new for a while stops counting as heard here.
+        recount()
+        // Heard on the network, or reached at its address, at this look: that alone is the Mac Studio back.
+        var back = hubHeard
+        if !back, await Self.hubAnswers() { back = true }
+        if hubHeard { back = true }
+        if back {
+            hubLast = Date()
+            outageTold = false
+        }
         var seen = PushStandIn.Seen(role: role, ready: ready, atHome: false, hubLast: hubLast, hubHeard: hubHeard,
-                                    followers: followers, id: DeviceID.value)
-        if PushStandIn.nearlyDue(seen, now: Date()) { seen.atHome = await Self.atHome() }
+                                    followers: followers, id: DeviceID.value, standing: standingIn, standers: standers,
+                                    quiet: quiet, onBattery: Self.onBattery())
+        if !back, standingIn || PushStandIn.nearlyDue(seen, now: Date()) {
+            let shown = await Self.atHome()
+            if shown || !standingIn { misses = 0 } else { misses += 1 }
+            seen.atHome = PushStandIn.countsAsHome(atHome: shown, standing: standingIn, misses: misses)
+            // (What was heard while it asked counts too.)
+            if hubHeard { back = true }
+            seen.hubLast = hubLast
+            seen.hubHeard = hubHeard
+            seen.followers = followers
+            seen.standers = standers
+            seen.quiet = quiet
+        }
         let on = PushStandIn.standsIn(seen, now: Date())
-        guard on != standingIn else { return }
-        await setStandingIn(on, why: on ? "the Mac Studio hasn’t been heard or reached from home for \(Int(Date().timeIntervalSince(hubLast))) s"
-                                : (seen.hubHeard || Date().timeIntervalSince(hubLast) < PushStandIn.after ? "the Mac Studio is back"
-                                   : (!seen.atHome ? "this Mac isn’t at home now" : "another Mac sends for it")))
+        if on != standingIn {
+            if on {
+                await setStandingIn(.started(told: outageTold),
+                                    why: "the Mac Studio hasn’t been heard or reached from home for \(Int(Date().timeIntervalSince(hubLast))) s")
+            } else if back {
+                await setStandingIn(.hubBack, why: "the Mac Studio is back")
+            } else if !seen.atHome {
+                await setStandingIn(.stopped, why: "this Mac can’t show it’s at home")
+            } else if (seen.standers + seen.quiet).contains(where: { $0 < seen.id }) {
+                await setStandingIn(.anotherMac, why: "another Mac sends for it")
+            } else {
+                await setStandingIn(.stopped, why: "the Mac Studio was heard a moment ago, or the clock was set back")
+            }
+        }
+        await noteRouter()
     }
 
     /// The Mac Studio's own address answers (its camera share: the app is open there). Its home address is tried only
@@ -891,9 +980,16 @@ final class PushRelay {
         return false
     }
 
-    /// At home: on the network the family's TVs are on, with one of them answering.
+    /// At home: on the network the family's TVs are on, and behind a router this Mac noted while it heard the Mac
+    /// Studio there (`noteRouter`), or with one of the TVs answering. (With a TV's answer alone, no Mac was at home on
+    /// a night when every TV was off.)
     private static func atHome() async -> Bool {
         guard Fleet.shared.atHome else { return false }
+        let known = UserDefaults.standard.stringArray(forKey: routersKey) ?? []
+        if !known.isEmpty {
+            let behind = await router()
+            if HomeNetwork.isHome(known, behind) { return true }
+        }
         for hub in Fleet.shared.hubs {
             guard let host = hub.connection.base.host, CameraShareHosts.isPrivate(host) else { continue }
             if case .answers = await NetProbe.check(host: host, port: UInt16(hub.connection.base.port ?? 8090), timeout: 2) { return true }
@@ -901,26 +997,90 @@ final class PushRelay {
         return false
     }
 
+    /// While this Mac hears the Mac Studio on the Wi‑Fi (with its proof: that only happens at home; reaching it at
+    /// its address works from away too), it notes the router it's behind, every ten minutes at most. Behind one of
+    /// the last few noted, it's at home.
+    private func noteRouter() async {
+        guard hubHeard, Fleet.shared.atHome, Date().timeIntervalSince(routerNoted) >= 600 else { return }
+        routerNoted = Date()
+        guard let behind = await Self.router(), hubHeard else { return }
+        let known = UserDefaults.standard.stringArray(forKey: Self.routersKey) ?? []
+        let kept = HomeNetwork.learned(known, behind)
+        guard kept != known else { return }
+        UserDefaults.standard.set(kept, forKey: Self.routersKey)
+        Self.log.notice("sending in the Mac Studio’s place: noted the router this Mac is behind at home")
+    }
+
+    /// The hardware address of the router this Mac is behind now (`HomeNetwork` reads it from what macOS's `route`
+    /// and `arp` print); nil when it can't be told (no network, or a VPN has the way out).
+    private nonisolated static func router() async -> String? {
+        guard let route = await printed(by: "/sbin/route", ["-n", "get", "default"]),
+              let gateway = HomeNetwork.gateway(route: route),
+              let arp = await printed(by: "/usr/sbin/arp", ["-n", gateway]) else { return nil }
+        return HomeNetwork.hardware(arp: arp)
+    }
+
+    /// What a command prints, run and read off the main thread; nil when it can't be run, fails, or hasn't ended
+    /// after [limit] seconds (it's ended then: nothing waits on it for ever).
+    private nonisolated static func printed(by path: String, _ arguments: [String], limit: Double = 2) async -> String? {
+        await withCheckedContinuation { (c: CheckedContinuation<String?, Never>) in
+            DispatchQueue.global(qos: .utility).async {
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: path)
+                p.arguments = arguments
+                let out = Pipe()
+                p.standardInput = FileHandle.nullDevice
+                p.standardOutput = out
+                p.standardError = FileHandle.nullDevice
+                do { try p.run() } catch {
+                    c.resume(returning: nil)
+                    return
+                }
+                DispatchQueue.global().asyncAfter(deadline: .now() + limit) { if p.isRunning { p.terminate() } }
+                let data = out.fileHandleForReading.readDataToEndOfFile()
+                p.waitUntilExit()
+                c.resume(returning: p.terminationStatus == 0 ? String(decoding: data, as: UTF8.self) : nil)
+            }
+        }
+    }
+
+    /// A MacBook off its charger (a Mac with no battery never is): a desktop takes the job first.
+    private nonisolated static func onBattery() -> Bool {
+        // (When macOS can't say, it isn't taken for a MacBook on its battery.)
+        let sources: Unmanaged<CFTypeRef>? = IOPSCopyPowerSourcesInfo()
+        guard let info = sources?.takeRetainedValue() else { return false }
+        let providing: Unmanaged<CFString>? = IOPSGetProvidingPowerSourceType(info)
+        guard let source = providing?.takeUnretainedValue() else { return false }
+        // (kIOPMBatteryPowerKey.)
+        return (source as String) == "Battery Power"
+    }
+
     /// Starts or stops sending in the Mac Studio's place, and says so: in the log, in the family's log, and to the
-    /// iPhones (they'd otherwise hear nothing of a Mac Studio that's off until something was missed).
-    private func setStandingIn(_ on: Bool, why: String) async {
+    /// iPhones (they'd otherwise hear nothing of a Mac Studio that's off until something was missed). What the
+    /// iPhones are told goes by [change] (`PushStandIn.notice`): the Mac Studio is back only when it was heard or
+    /// reached, and a Mac that leaves the job to another says nothing.
+    private func setStandingIn(_ change: PushStandIn.Change, why: String) async {
+        var on = false
+        if case .started = change { on = true }
         guard on != standingIn else { return }
         let name = Host.current().localizedName ?? "This Mac"
-        let c = UNMutableNotificationContent()
         if on {
             standingIn = true
-            c.title = "The Mac Studio isn’t answering"
-            c.body = "\(name) sends the alerts until it’s back."
-            c.sound = .default
-        } else {
-            c.title = "The Mac Studio is back"
-            c.body = "It sends the alerts again."
-            c.interruptionLevel = .passive
+            misses = 0
         }
         Self.log.notice("sending in the Mac Studio’s place: \(on ? "started" : "stopped", privacy: .public) (\(why, privacy: .public))")
         Diagnostics.shared.noteAlert("\(name) \(on ? "began sending the family’s alerts in the Mac Studio’s place" : "stopped sending in the Mac Studio’s place"): \(why)")
-        // (Stopping: its last word goes out while it still sends.)
-        let told = Notifier.deliver(c, id: "mac-studio-away")
+        var told: Task<Bool, Never>?
+        if let notice = PushStandIn.notice(change, name: name) {
+            let c = UNMutableNotificationContent()
+            c.title = notice.title
+            c.body = notice.body
+            if notice.sound { c.sound = .default }
+            if notice.passive { c.interruptionLevel = .passive }
+            // (Stopping: its last word goes out while it still sends.)
+            told = Notifier.deliver(c, id: "mac-studio-away")
+            if on, notice.sound { outageTold = true }
+        }
         if !on {
             _ = await told?.value
             standingIn = false
@@ -928,6 +1088,8 @@ final class PushRelay {
         keepAwake()
         // Every camera kept live while it sends, as the Mac Studio keeps them; let go again after.
         CameraStreams.shared.keepWarm(on || Fleet.shared.isActive)
+        // The other Macs hear that it has the job, or has left it.
+        advertise()
     }
     #endif
 
@@ -950,9 +1112,9 @@ final class PushRelay {
         let want = hasKey && sendsFromHere
         if !want { listener?.cancel(); listener = nil; return }
         // Already saying so: the proof is renewed.
-        if let l = listener { l.service = Self.advertisement(); return }
+        if let l = listener { l.service = Self.advertisement(standing: standingIn); return }
         guard let l = try? NWListener(using: .tcp) else { return }
-        l.service = Self.advertisement()
+        l.service = Self.advertisement(standing: standingIn)
         l.newConnectionHandler = { $0.cancel() }
         l.stateUpdateHandler = { [weak self, weak l] s in
             guard case .failed = s else { return }
@@ -971,18 +1133,32 @@ final class PushRelay {
         let b = NWBrowser(for: .bonjourWithTXTRecord(type: Self.service, domain: nil), using: .tcp)
         b.browseResultsChangedHandler = { [weak self] results, _ in
             var found: [String: String] = [:], said: [String: String] = [:]
+            var has: [String: String] = [:], fresh: [String: String] = [:]
             for r in results {
                 guard case let .service(name, _, _, _) = r.endpoint else { continue }
-                var proof = "", follower = ""
-                if case let .bonjour(txt) = r.metadata { proof = txt["a"] ?? ""; follower = txt["f"] ?? "" }
+                var proof = "", follower = "", standing = "", word = ""
+                if case let .bonjour(txt) = r.metadata {
+                    proof = txt["a"] ?? ""; follower = txt["f"] ?? ""
+                    standing = txt["s"] ?? ""; word = txt["t"] ?? ""
+                }
                 found[name] = proof
                 said[name] = follower
+                has[name] = standing
+                fresh[name] = word
             }
             Task { @MainActor in
-                self?.browseRetry = 5
-                self?.heard = found
-                self?.heardFollower = said
-                self?.recount()
+                guard let self else { return }
+                self.browseRetry = 5
+                self.heard = found
+                self.heardFollower = said
+                self.heardStanding = has
+                self.heardFresh = fresh
+                // A Mac first heard, or saying something new: it's there now.
+                for (name, word) in fresh where !word.isEmpty && self.freshSaid[name] != word {
+                    self.freshSaid[name] = word
+                    self.freshChanged[name] = Date()
+                }
+                self.recount()
             }
         }
         b.stateUpdateHandler = { [weak self, weak b] s in
@@ -994,7 +1170,11 @@ final class PushRelay {
                 self.browser = nil
                 self.heard = [:]
                 self.heardFollower = [:]
+                self.heardStanding = [:]
+                self.heardFresh = [:]
                 self.otherRelays = []
+                // (Nothing is heard now, the Mac Studio neither: not left as it was until the next renewal.)
+                self.recount()
                 let wait = self.browseRetry
                 self.browseRetry = min(wait * 2, 300)
                 try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
@@ -1017,8 +1197,9 @@ final class PushRelay {
     #if os(macOS)
     /// The Mac woke from sleep: once the Wi‑Fi is back, look and say so again.
     private func wokeUp() {
-        // (Asleep, this Mac heard nothing of the Mac Studio: that isn't the Mac Studio gone.)
-        hubLast = Date()
+        // (Asleep, this Mac heard nothing of the Mac Studio: that isn't the Mac Studio gone. Nor is it the Mac Studio
+        // back: a Mac that has the job keeps what it knew.)
+        if !standingIn { hubLast = Date() }
         lastLook = Date()
         Task {
             try? await Task.sleep(nanoseconds: 4_000_000_000)

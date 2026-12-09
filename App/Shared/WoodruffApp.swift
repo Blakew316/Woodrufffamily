@@ -159,6 +159,9 @@ struct WoodruffApp: App {
         TMDB.prewarm()
         #if os(macOS)
         if !Demo.isOn { MacPairingBackup.attach(fleet) }
+        // Whether this is the Mac Studio (the updater's hub): it goes first when an LG TV comes on with a build
+        // waiting, and the other Macs give it two minutes (`Fleet.lookForLGJustOn`).
+        fleet.isUpdaterHub = PushRelay.updaterRole() == "hub"
         #endif
         // Apple's own prompts on first launch: notifications, then location while using (for weather).
         if !Demo.isOn { Notifier.attach(to: fleet) }

@@ -168,6 +168,7 @@ class FakeEnv(updater.Env):
         self.battery = "Now drawing from 'AC Power'\n"
         self.launchctl_status = {}       # subcommand -> status, or a list of statuses to give in turn
         self.mac_running = True          # Woodruff Family is running on this Mac (pgrep -x)
+        self.mac_pid = "4242"            # its process id (what pgrep -x prints)
         self.deploy_running = False      # a deploy.sh is running on this Mac (pgrep -f)
         self.pgrep_status = None         # a status for every pgrep, to fail it
         self.open_status = 0             # open's status, when the Mac app is opened again
@@ -339,12 +340,12 @@ class FakeEnv(updater.Env):
             if self.pgrep_status is not None:
                 return self.pgrep_status, "", "pgrep: illegal option"
             if argv[3:] == ["-x", "Woodruff Family"]:
-                return (0, "4242\n", "") if self.mac_running else (1, "", "")
+                return (0, self.mac_pid + "\n", "") if self.mac_running else (1, "", "")
             assert argv[3:] == ["-f", r"deploy\.sh"], argv
             return (0, "4343\n", "") if self.deploy_running else (1, "", "")
         if name == "kill":
             # The Mac app, stuck, quit: asked to (-TERM), then stopped outright (-KILL).
-            assert len(argv) == 3 and argv[1] in ("-TERM", "-KILL") and argv[2] == "4242", argv
+            assert len(argv) == 3 and argv[1] in ("-TERM", "-KILL") and argv[2] == self.mac_pid, argv
             self.mac_kills.append((argv[1], argv[2]))
             if argv[1] == "-KILL" or not self.ignores_term:
                 self.mac_running = False
@@ -3340,6 +3341,31 @@ class HubAppStuck(UpdaterTest):
             self.run_once(minute)
         self.assertEqual(self.env.mac_kills, [])
         self.assertEqual(self.env.mac_opens, [])
+
+    def test_a_rollback_to_a_build_that_never_writes_quits_nothing(self):
+        # The release goes back to a build from before the app wrote its word. The newer app's last word, written as
+        # deploy.sh quit it, is minutes old by the end of the deploy, and the older app (another process) writes
+        # nothing: it was taken for stuck a minute on, and quit and opened again with nothing wrong.
+        self.wrote(4.8)
+        self.run_once(5)
+        self.assertTrue(self.state()["app_alive_seen"])
+        self.env.release = OLD
+
+        def rolled_back(env, opts):
+            if "mac" in opts["parts"]:
+                self.wrote(6)                           # the newer app's last word (it says 4242)
+                env.mac_pid = "5151"                    # the older build runs now, and never writes
+                env.clock += timedelta(minutes=5)       # the iPhone build, and the rest of the deploy
+            return all_ok(env, opts)
+        self.env.deploy = rolled_back
+        self.env.quick_looks = 3
+        self.run_once(6)
+        self.assertEqual(self.state()["mac"]["commit"], OLD)
+        self.assertEqual(self.env.mac_kills, [])
+        self.assertEqual(self.env.mac_opens, [])
+        self.assertEqual(self.env.slept, [60, 60, 60])      # each quick look looked, and none waited on a quit
+        self.assertFalse(self.state()["app_alive_seen"])
+        self.assertIsNone(self.state()["app_stuck_since"])
 
     def test_what_it_wrote_that_cant_be_read_is_nothing_to_go_by(self):
         self.wrote(5)

@@ -1603,8 +1603,8 @@ enum PushMissing {
     /// on, and sent nothing), "down" (asked from the home network, it didn't answer), or nothing kept (it couldn't be
     /// told: away from home, with no way in).
     private static let foundKey = "alerts.pushMissing.macStudio"
-    /// When it was found so (seconds since 1970). It was looked at once, then: the Mac Studio may have been turned
-    /// on, or off, since. So Settings says what was found in the past, and after `foundFor` not at all.
+    /// When it was found so (seconds since 1970). The Mac Studio was asked once, then, and may have been turned on
+    /// or off since: Settings says what was found in the past, and after `foundFor` (an hour) nothing of it.
     private static let foundAtKey = "alerts.pushMissing.macStudioAt"
     private static let foundFor: TimeInterval = 3600
     /// How long the Mac's push is given to come after all before an alert counts as one it never brought.

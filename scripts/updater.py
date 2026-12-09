@@ -124,10 +124,10 @@ SKIPPED_TESTFLIGHT_WAIT = 6 * 3600   # how long the hub waits to look again when
 COURTESY_WAIT = 10 * 60       # how long deploy.sh may wait, just before quitting the app, for it to be put down
 REQUEST_FRESH = 15 * 60       # a Check for Updates Now press counts for this long
 CLOSED_GRACE = 50             # hub: the Mac app is opened again at a look this long after one first found it closed
-# hub: the Mac app says it's alive every 20 seconds, from its main thread (the time, in the file "app-alive" beside
-# this updater's own). One that's running but has written nothing for STUCK_AFTER is stuck (open, frozen: no alert
-# sent, no camera served, and only "is it running" was looked at): found so at two looks CLOSED_GRACE to STUCK_WITHIN
-# apart, it's quit and opened again.
+# hub: the Mac app says it's alive every 20 seconds, from its main thread (the time and its process id, in the file
+# "app-alive" beside this updater's own). One that's running but has written nothing for STUCK_AFTER is stuck (open,
+# frozen: no alert sent, no camera served, and only "is it running" was looked at): found so at two looks
+# CLOSED_GRACE to STUCK_WITHIN apart, it's quit and opened again.
 STUCK_AFTER = 180
 STUCK_WITHIN = 240
                               # (the next quick look, a minute on; it was four minutes, and only at a full check)
@@ -708,7 +708,7 @@ def blank_state():
         "app_closed_since": None,   # hub: when a check first found the Mac app installed but not running
         "app_stuck_since": None,    # hub: when a look first found it running but with nothing written for STUCK_AFTER
         "app_stuck_awake": None,    # hub: how long the Mac had been awake at that look (Env.awake)
-        "app_alive_seen": False,    # hub: it has been seen alive since it was last quit for being stuck (or ever)
+        "app_alive_seen": False,    # hub: the one running has been seen alive since it was last quit for being stuck
         "last_check": None,
         "last_error": None,
     }
@@ -2102,11 +2102,22 @@ class Updater(object):
         except (OSError, ValueError, IndexError, OverflowError):
             return None
 
+    def app_alive_pid(self):
+        """The process id the Mac app wrote after the time (its own), or None when there's none to read."""
+        try:
+            with open(paths(self.env)["alive"], encoding="utf-8") as handle:
+                fields = handle.read(64).split()
+        except (OSError, ValueError):
+            return None
+        return fields[1] if len(fields) > 1 and fields[1].isdigit() else None
+
     def restart_if_stuck(self, uid, pids):
         """The hub's Woodruff Family is running (pids: what pgrep printed) but may be stuck: open, frozen, sending no
         alert. It writes the time every 20 seconds from its main thread, so one that has written nothing for
         STUCK_AFTER isn't running its main thread. It's quit and opened again, but only:
-        - once it has been seen alive (so an app that never writes, or can't, is quit once at most, not over and over);
+        - once it has been seen alive (so an app that never writes, or can't, is quit once at most, not over and over):
+          the one running now, by the process id it writes after the time. What another process wrote (the app before
+          an update, or before a rollback to a build that never writes) says nothing about this one;
         - when two looks CLOSED_GRACE to STUCK_WITHIN apart both find it so (a Mac just woken finds what was written
           before it slept, and the app writes again within 20 seconds: looks further apart than that start over);
         - when the Mac was awake for CLOSED_GRACE between those two looks (one that slept between them, or woke for a
@@ -2116,6 +2127,13 @@ class Updater(object):
         wrote = self.app_alive_at()
         if wrote is None:
             st["app_stuck_since"] = None
+            return
+        writer = self.app_alive_pid()
+        if writer is not None and writer not in pids.split():
+            # Another process wrote it, not the one running now, which hasn't been seen alive. (After a rollback to
+            # a build that never writes, the newer app's last word went stale and the healthy older one was quit.)
+            st["app_stuck_since"] = None
+            st["app_alive_seen"] = False
             return
         if (self.now - wrote).total_seconds() < STUCK_AFTER:
             st["app_stuck_since"] = None

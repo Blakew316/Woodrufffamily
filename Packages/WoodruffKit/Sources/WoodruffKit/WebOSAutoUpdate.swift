@@ -4,7 +4,8 @@ import Foundation
 /// (the Mac Studio, whose updater reopens this app with every release) installs it by itself, as it installs the
 /// iPhones' and the Apple TVs' apps. Each look at the releases (half a minute after the app opens, then every ten
 /// minutes) ends with this. Between those, every half minute, a TV that was off is noticed coming on
-/// (`lookForLGJustOn`): a build that waited for it goes on then, not at the next look.
+/// (`lookForLGJustOn`): a build that waited for it goes on then, not at the next look. The Mac Studio puts it on;
+/// another Mac that can get into the TV waits two minutes first, and so finds it done.
 ///
 /// What it did, and why it couldn't, is written to ~/Library/Logs/Woodruff Family/lg-updates.log on that Mac.
 public enum WebOSAutoUpdate {
@@ -29,6 +30,14 @@ public enum WebOSAutoUpdate {
         guard let tried, tried.tag == tag else { return true }
         if tried.done == true { return false }
         return now.timeIntervalSince(tried.at) >= (tried.tries < most ? again : later)
+    }
+
+    /// What's remembered for a TV once a try at the build [tag] is counted, on top of what was tried there before
+    /// ([tried]). A try that turns out not to be one (a film started while the package came down, and the TV was left
+    /// alone) is taken back by keeping [tried] as it was: the TV is seen to at the next look, not an hour on.
+    public static func counted(_ tried: Tried?, tag: String, now: Date) -> Tried {
+        let before = tried.flatMap { $0.tag == tag ? $0.tries : nil } ?? 0
+        return Tried(tag: tag, tries: before + 1, at: now)
     }
 
     /// Whether to look at a TV whose Woodruff doesn't answer over SSH now, given when it was last looked at for this
@@ -81,6 +90,12 @@ public enum WebOSAutoUpdate {
         for id in on { next[id] = 0 }
         return (next, on.subtracting(remembered.keys))
     }
+
+    /// How long a Mac waits before it sees to an LG TV that has just come on. The Mac Studio (the updater's hub: [hub])
+    /// goes at once. Any other Mac waits two minutes: by then the Mac Studio has put a waiting build on, and this Mac
+    /// finds the TV up to date and leaves it. (Every Mac that could get into the TV went within the same half minute,
+    /// and it took the build twice.) A Mac whose updater isn't set up waits like the others.
+    public static func justOnWait(hub: Bool) -> TimeInterval { hub ? 0 : 120 }
 
     /// The ways in to try, in order: the one saved for the TV, then each address it's known at, as a rooted TV and as
     /// one in Developer Mode, with the keys this Mac has (the saved key, or ~/.ssh/tv_webos, webos_tv, lgtv_webos).
@@ -173,12 +188,13 @@ extension Fleet {
         defer { if let ipk { ReleaseFeed.discard(ipk) } }
         var installed = false
         func countTry(_ id: String) {
-            let before = tried[id].flatMap { $0.tag == tag ? $0.tries : nil } ?? 0
-            tried[id] = WebOSAutoUpdate.Tried(tag: tag, tries: before + 1, at: Date())
+            tried[id] = WebOSAutoUpdate.counted(tried[id], tag: tag, now: Date())
             Saved.save(WebOSAutoUpdate.key, tried)
         }
         for tv in waiting {
             guard WebOSAutoUpdate.due(tried[tv.id], tag: tag, now: Date()) else { continue }
+            // What was tried here before this look: put back when the TV is left alone for a film (below).
+            let triedBefore = tried[tv.id]
             let name = tv.name
             let known = extras[tv.id]
             let off = !tv.online
@@ -253,6 +269,15 @@ extension Fleet {
             do {
                 if ipk == nil { ipk = try await ReleaseFeed(token: githubToken).download(asset) }
                 guard let ipk else { continue }
+                // A film may have started while the package came down (someone who has just switched the TV on picks
+                // one then): looked at once more, and left alone if so. That was no try: what was counted above is
+                // put back, so the TV is seen to at the next look once nothing plays there, not an hour on.
+                await refresh()
+                guard let still = tvs.first(where: { $0.id == tv.id }), still.playing == nil else {
+                    tried[tv.id] = triedBefore
+                    Saved.save(WebOSAutoUpdate.key, tried)
+                    continue
+                }
                 // Woodruff is opened again only where it was in front: nobody is taken off another app or input.
                 try await WebOSInstaller.install(ipk, on: way, launch: fresh.online && fresh.onScreen) { line in WebOSAutoUpdate.say("\(name): \(line)") }
                 // Saved with the TV's details where this Mac has them; never made for a TV here (they travel between the
@@ -285,6 +310,8 @@ extension Fleet {
     /// asked for, so it listens for the doorbell again. A TV whose Woodruff doesn't answer is knocked at on its SSH
     /// ports (`WebOSAutoUpdate.knocks`: no sign-in, a second and a half at most, and nothing that turns a TV on).
     /// Only a TV coming on starts anything: one that stays on, or stays off, costs those knocks and no more.
+    /// The Mac Studio (`isUpdaterHub`) sees to it at once, any other Mac two minutes later
+    /// (`WebOSAutoUpdate.justOnWait`), so the TV doesn't take the same build from two Macs.
     public func lookForLGJustOn() async {
         guard !Demo.isOn, !WebOSAutoUpdate.running, !WebOSAutoUpdate.lookingForOn, let release = latest[.webOS] else { return }
         let lg = tvs.filter { platform(of: $0) == .webOS && !$0.isUnpaired }
@@ -315,6 +342,10 @@ extension Fleet {
         // Something to do only for one that's behind, or whose Woodruff doesn't answer though the TV is on.
         let wanted = lg.filter { came.contains($0.id) && $0.playing == nil && (!$0.online || webOSBehind($0, versions: versions, newest: release.version)) }
         guard !wanted.isEmpty else { return }
+        // The Mac Studio goes first. Any other Mac waits two minutes here (`justOnWait`): the look below then finds
+        // the TV up to date, and leaves it. The half-minute looks go on meanwhile: this one holds nothing up.
+        let wait = WebOSAutoUpdate.justOnWait(hub: isUpdaterHub)
+        if wait > 0 { try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000)) }
         // A look is under way already (it may be past this TV): seen coming on again at the next half minute.
         guard !WebOSAutoUpdate.running else {
             for tv in wanted { WebOSAutoUpdate.foundOn[tv.id] = nil }

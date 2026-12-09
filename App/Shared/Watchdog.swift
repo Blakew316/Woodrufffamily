@@ -99,7 +99,9 @@ enum WeeklyNote {
     }
 
     @MainActor static func sendIfDue(now: Date = Date()) {
-        guard PushRelay.shared.isSender else { return }
+        // Only the Mac that normally sends writes it: one sending in the Mac Studio's place has counted every alert
+        // since it was set up, and the Mac Studio sends its own for the week.
+        guard PushRelay.shared.isSender, !PushRelay.shared.standingIn else { return }
         let fleet = Fleet.shared
         let cal = Calendar.current
         guard cal.component(.weekday, from: now) == 1, cal.component(.hour, from: now) >= 10 else { return }

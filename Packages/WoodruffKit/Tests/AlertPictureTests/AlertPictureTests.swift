@@ -184,7 +184,7 @@ final class AlertPictureTests: XCTestCase {
         XCTAssertEqual(Int(curve[245]), 253, accuracy: 2)
     }
 
-    // MARK: Somebody in shade (PictureTone.shadeCurve)
+    // MARK: Somebody in shade (PictureTone.shadeCurve, litFace)
 
     func testSomebodyInThePorchsShadeAgainstASunlitStreetIsBroughtOut() throws {
         // The family's front door: the visitor dark all through under the porch, the street behind them in the sun.
@@ -200,11 +200,101 @@ final class AlertPictureTests: XCTestCase {
         for v in 0..<255 { XCTAssertLessThanOrEqual(curve[v], curve[v + 1]) }
     }
 
-    func testSomebodyInTheSunInADarkCoatIsLeftAsTheyAre() {
-        // Dark clothes, a lit face and hands: a tenth and more of them is bright, so it isn't shade.
-        let person = histogram([(15, 60, 12_000), (150, 220, 8_000)])
-        let cut = histogram([(15, 60, 12_000), (120, 240, 88_000)])
-        XCTAssertNil(PictureTone.shadeCurve(after: nil, subject: person, picture: cut))
+    /// A grey picture, [width] by [height] pixels of [ground], with [blocks] painted on it in turn: each a rectangle
+    /// of one brightness, in pixels from the picture's top left.
+    private func picture(width: Int, height: Int, ground: UInt8,
+                         _ blocks: [(x: Int, y: Int, w: Int, h: Int, grey: UInt8)]) -> CGImage? {
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4, space: space,
+                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue),
+              let data = ctx.data else { return nil }
+        let rowBytes = ctx.bytesPerRow
+        let px = data.bindMemory(to: UInt8.self, capacity: rowBytes * height)
+        func paint(_ x: Int, _ y: Int, _ w: Int, _ h: Int, _ grey: UInt8) {
+            for row in y..<(y + h) where row >= 0 && row < height {
+                for column in x..<(x + w) where column >= 0 && column < width {
+                    let p = px + row * rowBytes + column * 4
+                    p[0] = grey; p[1] = grey; p[2] = grey; p[3] = 255
+                }
+            }
+        }
+        paint(0, 0, width, height, ground)
+        for b in blocks { paint(b.x, b.y, b.w, b.h, b.grey) }
+        return ctx.makeImage()
+    }
+
+    /// How bright the pixel of [image] at [x], [y] from its top left is (its red: these pictures are grey).
+    private func grey(_ image: CGImage, x: Int, y: Int) -> Int? {
+        let w = image.width, h = image.height
+        guard x >= 0, y >= 0, x < w, y < h,
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: space,
+                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue),
+              let data = ctx.data else { return nil }
+        ctx.interpolationQuality = .none
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let rowBytes = ctx.bytesPerRow
+        let px = data.bindMemory(to: UInt8.self, capacity: rowBytes * h)
+        return Int(px[y * rowBytes + x * 4])
+    }
+
+    /// Somebody standing in a close-up 400 pixels square, in daylight: bright sky along the top, mid-grey ground, a
+    /// dark coat and dark legs with the ground showing between them, and their head as bright as [head]. `standing`
+    /// is their rectangle, head to foot.
+    private func somebodyStanding(head: UInt8) -> CGImage? {
+        picture(width: 400, height: 400, ground: 140, [
+            (x: 0, y: 0, w: 400, h: 40, grey: 230),          // the sky
+            (x: 180, y: 80, w: 40, h: 40, grey: head),       // their head
+            (x: 150, y: 120, w: 100, h: 140, grey: 20),      // the coat
+            (x: 150, y: 260, w: 45, h: 120, grey: 45),       // one leg
+            (x: 205, y: 260, w: 45, h: 120, grey: 45),       // and the other
+        ])
+    }
+
+    private let standing = CGRect(x: 0.375, y: 0.2, width: 0.25, height: 0.75)
+
+    func testSomebodyInTheSunInADarkCoatIsLeftAsTheyAre() throws {
+        // A clear picture: dark clothes, a lit face. The middle of their rectangle is coat and legs, as dark as shade
+        // (with a little of the ground between the legs), and by that alone the whole picture was lifted, lighter
+        // and flatter. Their head says they're in the sun: it goes out as it came.
+        let sun = try XCTUnwrap(somebodyStanding(head: 190))
+        XCTAssertNil(PictureTone.clarified(sun, subject: standing))
+        XCTAssertNil(PictureTone.clarified(sun))
+    }
+
+    func testSomebodyInShadeHeadAndAllIsStillBroughtOut() throws {
+        // The same picture with their head as dark as the rest of them: shade, and the dark tones are lifted.
+        let shade = try XCTUnwrap(somebodyStanding(head: 40))
+        let out = try XCTUnwrap(PictureTone.clarified(shade, subject: standing))
+        // Their coat, head and legs come up (20 to 47, 40 to 81, 45 to 88), the ground a little (140 to 162), and
+        // the sky stays where it is.
+        XCTAssertEqual(try XCTUnwrap(grey(out, x: 200, y: 190)), 47, accuracy: 2)
+        XCTAssertEqual(try XCTUnwrap(grey(out, x: 200, y: 100)), 81, accuracy: 2)
+        XCTAssertEqual(try XCTUnwrap(grey(out, x: 170, y: 320)), 88, accuracy: 2)
+        XCTAssertEqual(try XCTUnwrap(grey(out, x: 20, y: 300)), 162, accuracy: 2)
+        XCTAssertEqual(try XCTUnwrap(grey(out, x: 200, y: 20)), 230, accuracy: 2)
+        // With nobody pointed out in it, it's a clear picture and stays as it is.
+        XCTAssertNil(PictureTone.clarified(shade))
+    }
+
+    func testTheHeadIsLookedAtByItself() {
+        // The top eighth of their rectangle, its middle third across.
+        let head = PictureTone.headPatch(of: standing)
+        XCTAssertEqual(head.minX, 0.375 + 0.25 / 3, accuracy: 0.0001)
+        XCTAssertEqual(head.width, 0.25 / 3, accuracy: 0.0001)
+        XCTAssertEqual(head.minY, 0.2, accuracy: 0.0001)
+        XCTAssertEqual(head.height, 0.75 / 8, accuracy: 0.0001)
+        // Lit: its middle at `shadeTop` or brighter.
+        XCTAssertTrue(PictureTone.litFace(histogram([(150, 220, 1_065)]), through: nil))
+        XCTAssertFalse(PictureTone.litFace(histogram([(20, 70, 1_020)]), through: nil))
+        XCTAssertTrue(PictureTone.litFace(histogram([(125, 125, 100)]), through: nil))
+        XCTAssertFalse(PictureTone.litFace(histogram([(124, 124, 100)]), through: nil))
+        // Judged as the picture's own curve leaves it.
+        let brighter = (0...255).map { UInt8(min(255, $0 * 2)) }
+        XCTAssertFalse(PictureTone.litFace(histogram([(70, 90, 2_100)]), through: nil))
+        XCTAssertTrue(PictureTone.litFace(histogram([(70, 90, 2_100)]), through: brighter))
+        // A head too small to count says nothing.
+        XCTAssertFalse(PictureTone.litFace(histogram([(180, 189, 30)]), through: nil))
     }
 
     func testASubjectNoDarkerThanThePictureIsLeftAsItIs() {

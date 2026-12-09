@@ -190,6 +190,9 @@ public final class Fleet {
     }
     /// Mac: the remote's sidebar is out.
     public var remotePanel = false
+    /// Mac: this is the Mac Studio (the updater's hub), told once as the app starts. It sees to an LG TV that has just
+    /// come on at once; any other Mac gives it two minutes first (`lookForLGJustOn`).
+    @ObservationIgnored public var isUpdaterHub = false
     /// When the latest answer arrived. Not observed: it changes with every answer, and what shows it reads it inside a
     /// `TimelineView` (each tick reads it afresh) or outside any view.
     @ObservationIgnored public private(set) var refreshedAt: Date?
