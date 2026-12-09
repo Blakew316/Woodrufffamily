@@ -172,6 +172,8 @@ class FakeEnv(updater.Env):
         self.pgrep_status = None         # a status for every pgrep, to fail it
         self.open_status = 0             # open's status, when the Mac app is opened again
         self.mac_opens = []              # when the Mac app was opened again, each time
+        self.mac_kills = []              # (signal, pid) of each kill of the Mac app, in order
+        self.ignores_term = False        # the Mac app, frozen, doesn't quit when asked (kill -TERM)
         self.script_check = None         # (status, stderr) for starting the release's scripts, instead of running them
 
     # ------------------------------------------------------------------ the world
@@ -336,6 +338,13 @@ class FakeEnv(updater.Env):
                 return (0, "4242\n", "") if self.mac_running else (1, "", "")
             assert argv[3:] == ["-f", r"deploy\.sh"], argv
             return (0, "4343\n", "") if self.deploy_running else (1, "", "")
+        if name == "kill":
+            # The Mac app, stuck, quit: asked to (-TERM), then stopped outright (-KILL).
+            assert len(argv) == 3 and argv[1] in ("-TERM", "-KILL") and argv[2] == "4242", argv
+            self.mac_kills.append((argv[1], argv[2]))
+            if argv[1] == "-KILL" or not self.ignores_term:
+                self.mac_running = False
+            return 0, "", ""
         if name == "open":
             # The Mac app opened again: hidden, behind whatever is in front.
             assert argv[1:] == ["-g", "-j", self.app], argv
@@ -3237,6 +3246,140 @@ class Helpers(unittest.TestCase):
         self.assertNotIn("shell=True", source)
         self.assertNotIn("os.system(", source)
         self.assertNotIn("-allowProvisioningUpdates", source)   # only deploy.sh --xcode-signing, on the hub
+
+
+# ------------------------------------------------------------------------------- the hub's app, open but stuck
+
+
+class HubAppStuck(UpdaterTest):
+    """The hub's Woodruff Family open but frozen sends no alert and serves no camera, and "is it running" said yes.
+    It writes the time every 20 seconds from its main thread: one seen alive before that has written nothing for
+    three minutes, at two looks about a minute apart, is quit and opened again."""
+
+    def setUp(self):
+        super().setUp()
+        self.configure("hub")
+        self.run_once()                     # the release is installed here, and the app runs
+
+    def wrote(self, minutes, text=None):
+        """The app's word that it's alive, last written that many minutes after the start."""
+        path = updater.paths(self.env)["alive"]
+        with open(path, "w") as handle:
+            handle.write("%d 4242\n" % (T0 + timedelta(minutes=minutes)).timestamp() if text is None else text)
+
+    def test_one_that_writes_is_left_alone(self):
+        for minute in (5, 10, 15):
+            self.wrote(minute - 0.2)
+            self.run_once(minute)
+        self.assertEqual(self.env.mac_kills, [])
+        self.assertEqual(self.env.mac_opens, [])
+        self.assertTrue(self.state()["app_alive_seen"])
+        self.assertIsNone(self.state()["app_stuck_since"])
+
+    def test_one_that_stopped_writing_is_quit_and_opened_again(self):
+        self.assertEqual(updater.STUCK_AFTER, 180)
+        self.wrote(5)
+        self.run_once(5)
+        self.run_once(7)                    # two minutes without a word: not yet
+        self.assertIsNone(self.state()["app_stuck_since"])
+        self.run_once(9)                    # four: found so, and looked at once more before anything is done
+        self.assertEqual(self.env.mac_kills, [])
+        self.assertEqual(self.state()["app_stuck_since"], self.at(9))
+        self.assertIn("Mac: Woodruff Family is running but has written nothing since %s; it's quit and opened again "
+                      "at a look from %s if it still hasn't"
+                      % (updater.clock(T0 + timedelta(minutes=5)), updater.clock(T0 + timedelta(minutes=9, seconds=50))),
+                      self.log_text())
+        self.run_once(9.5)                  # (half a minute on: too soon)
+        self.assertEqual(self.env.mac_kills, [])
+        self.run_once(10)
+        self.assertEqual(self.env.mac_kills, [("-TERM", "4242")])
+        self.assertEqual(self.env.mac_opens, [T0 + timedelta(minutes=10, seconds=3)])
+        self.assertTrue(self.env.mac_running)
+        self.assertIn("Mac: Woodruff Family was running but stuck (nothing written since %s), so it was quit and "
+                      "opened again" % updater.clock(T0 + timedelta(minutes=5)), self.log_text())
+        # The one opened is alive again: nothing more.
+        self.wrote(10.5)
+        self.run_once(11)
+        self.run_once(16)
+        self.assertEqual(len(self.env.mac_kills), 1)
+        self.assertEqual(len(self.env.mac_opens), 1)
+
+    def test_one_that_doesnt_quit_when_asked_is_stopped_outright(self):
+        self.env.ignores_term = True
+        self.wrote(5)
+        self.run_once(5)
+        self.run_once(9)
+        self.run_once(10)
+        self.assertEqual(self.env.mac_kills, [("-TERM", "4242"), ("-KILL", "4242")])
+        self.assertEqual(self.env.mac_opens, [T0 + timedelta(minutes=10, seconds=4)])
+        self.assertTrue(self.env.mac_running)
+
+    def test_one_that_still_writes_nothing_after_is_not_quit_over_and_over(self):
+        # (An app that can't write its word, though it runs: quit once, never again until it's seen alive.)
+        self.wrote(5)
+        self.run_once(5)
+        self.run_once(9)
+        self.run_once(10)
+        for minute in (14, 15, 20, 21, 60, 61):
+            self.run_once(minute)
+        self.assertEqual(len(self.env.mac_kills), 1)
+        self.assertEqual(len(self.env.mac_opens), 1)
+        self.assertFalse(self.state()["app_alive_seen"])
+
+    def test_one_never_seen_alive_is_left_alone(self):
+        # A build from before the app wrote it: no file at all.
+        for minute in (5, 9, 10):
+            self.run_once(minute)
+        # Or a file left from long ago, by an app that has never been seen writing.
+        self.wrote(-600)
+        for minute in (15, 19, 20):
+            self.run_once(minute)
+        self.assertEqual(self.env.mac_kills, [])
+        self.assertEqual(self.env.mac_opens, [])
+
+    def test_what_it_wrote_that_cant_be_read_is_nothing_to_go_by(self):
+        self.wrote(5)
+        self.run_once(5)
+        for text in ("", "soon\n", "1e999 4242\n"):
+            self.wrote(0, text)
+            self.run_once(9)
+            self.run_once(10)
+        self.assertEqual(self.env.mac_kills, [])
+
+    def test_looks_far_apart_start_over(self):
+        # The Mac slept between them: awake, the first look finds what was written before it slept.
+        self.wrote(5)
+        self.run_once(5)
+        self.run_once(9)
+        self.run_once(200)                  # hours on, just woken
+        self.assertEqual(self.env.mac_kills, [])
+        self.assertEqual(self.state()["app_stuck_since"], self.at(200))
+        self.wrote(200.2)                   # the app wrote again within 20 seconds
+        self.run_once(201)
+        self.assertEqual(self.env.mac_kills, [])
+        self.assertIsNone(self.state()["app_stuck_since"])
+
+    def test_never_while_a_deploy_runs(self):
+        self.wrote(5)
+        self.run_once(5)
+        self.env.deploy_running = True      # a build keeps the Mac busy, and the app is replaced
+        for minute in (9, 10, 11):
+            self.run_once(minute)
+        self.assertEqual(self.env.mac_kills, [])
+        self.assertIsNone(self.state()["app_stuck_since"])
+        self.env.deploy_running = False
+        self.run_once(12)
+        self.assertEqual(self.env.mac_kills, [])
+        self.run_once(13)
+        self.assertEqual(self.env.mac_kills, [("-TERM", "4242")])
+
+    def test_only_on_the_hub(self):
+        self.wrote(5)
+        self.run_once(5)
+        self.configure("follower")
+        for minute in (9, 10, 11):
+            self.run_once(minute)
+        self.assertEqual(self.env.mac_kills, [])
 
 
 if __name__ == "__main__":

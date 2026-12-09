@@ -313,6 +313,8 @@ struct TVRoot: View {
         }
         // A camera alert's pill, over every page (in its own window over a video or an open camera).
         .overlay { TVAlertLayer() }
+        // While its card is up, Play/Pause opens its camera from wherever the remote is.
+        .modifier(TVAlertPlayPause())
         // The pill selected: its camera, opened with the event's picture.
         .cameraPresenter(Binding(
             get: {

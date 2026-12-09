@@ -564,6 +564,10 @@ public final class Fleet {
                 let mayScan = self.active
                 #endif
                 if !Demo.isOn && mayScan && scanDue { await self.scanNetwork() }
+                #if os(macOS)
+                // An LG TV just switched on gets a build that waited for it now (never holding this loop up).
+                if tick >= 2 { Task { await self.lookForLGJustOn() } }
+                #endif
                 tick += 1
                 try? await Task.sleep(nanoseconds: 30_000_000_000)
             }

@@ -1599,12 +1599,16 @@ struct AlertsSection: View {
 }
 
 #if os(iOS)
-/// The alerts this iPhone had to show by itself because the Mac's push for them never came. The Mac Studio alone
-/// sends the family's pushes: with its app closed or its internet out, alerts came only while Woodruff was open on
-/// the iPhone, late, and nothing on the iPhone said why. Three in a row and Settings says so (`NeedsAttention`); one
-/// push arriving clears it.
+/// The alerts this iPhone had to show by itself because the Mac's push for them never came. With the Mac Studio's app
+/// closed or its internet out (and no other Mac at home to send in its place), alerts came only while Woodruff was
+/// open on the iPhone, late, and nothing on the iPhone said why. Three in a row and Settings says so
+/// (`NeedsAttention`), with what this iPhone found of the Mac Studio when it looked; one push arriving clears it.
 enum PushMissing {
     private static let key = "alerts.pushMissing"
+    /// What the Mac Studio was found to be, the last time an alert came without its push: "up" (its app answers: it's
+    /// on, and sent nothing), "down" (asked from the home network, it didn't answer), or nothing kept (it couldn't be
+    /// told: away from home, with no way in).
+    private static let foundKey = "alerts.pushMissing.macStudio"
     /// How long the Mac's push is given to come after all before an alert counts as one it never brought.
     private static let patience: Double = 90
 
@@ -1614,11 +1618,11 @@ enum PushMissing {
         let shown = Date()
         Task.detached {
             try? await Task.sleep(nanoseconds: UInt64(patience * 1_000_000_000))
-            settle(event, shown: shown)
+            await settle(event, shown: shown)
         }
     }
 
-    private static func settle(_ event: String, shown: Date) {
+    private static func settle(_ event: String, shown: Date) async {
         // Woodruff slept past the hour a push's arrival is remembered for: nothing can be said of this one.
         guard Date().timeIntervalSince(shown) < 3000 else { return }
         if CameraEventMedia.pushArrived(event) { came(); return }
@@ -1626,19 +1630,54 @@ enum PushMissing {
         guard !list.contains(event) else { return }
         list.append(event)
         UserDefaults.standard.set(Array(list.suffix(6)), forKey: key)
+        guard list.count >= 3 else { return }
+        // The third in a row, and each one after: is the Mac Studio there at all? (Its answer tells an alert turned
+        // off on it from a Mac Studio that's off.)
+        let found = await macStudio()
+        // (A push came while it was asked: there's nothing to say.)
+        guard UserDefaults.standard.object(forKey: key) != nil else { return }
+        if let found { UserDefaults.standard.set(found, forKey: foundKey) } else { UserDefaults.standard.removeObject(forKey: foundKey) }
+    }
+
+    /// "up" when the Mac Studio's app answers at one of its addresses (its camera share, open whenever the app is);
+    /// "down" when it doesn't and its home address was among those asked (this iPhone is at home: `CameraShareHosts`
+    /// leaves that address out anywhere else); nil when it can't be told.
+    private static func macStudio() async -> String? {
+        let hosts = CameraShareHosts.usable()
+        var home = false
+        for host in hosts {
+            if CameraShareHosts.isPrivate(host) { home = true }
+            if case .answers = await NetProbe.check(host: host, port: CameraShareKey.port, timeout: 3) { return "up" }
+        }
+        return home ? "down" : nil
     }
 
     /// The Mac's push brought an alert: it's sending.
     static func came() {
         guard UserDefaults.standard.object(forKey: key) != nil else { return }
         UserDefaults.standard.removeObject(forKey: key)
+        UserDefaults.standard.removeObject(forKey: foundKey)
     }
 
     /// What Settings says, when the last three alerts all came without the Mac's push.
     static var problem: String? {
         guard CameraEventMedia.notesPushes, (UserDefaults.standard.stringArray(forKey: key) ?? []).count >= 3 else { return nil }
-        return "The last three alerts came late: the Mac Studio’s push for them never arrived. "
-            + "Check that Woodruff is open on the Mac Studio with the same alerts turned on."
+        return text(found: UserDefaults.standard.string(forKey: foundKey))
+    }
+
+    /// [found]: "up", "down" or nil (`foundKey`).
+    static func text(found: String?) -> String {
+        switch found {
+        case "up":
+            return "The last three alerts came late. The Mac Studio is on with Woodruff open, but it sent no push for them. "
+                + "In Woodruff’s Settings on the Mac Studio, check that the same alerts are turned on and that Send from This Mac is on."
+        case "down":
+            return "The last three alerts came late: the Mac Studio isn’t answering, and no other Mac sent them. "
+                + "Check that the Mac Studio is on, with Woodruff open."
+        default:
+            return "The last three alerts came late: the Mac Studio’s push for them never arrived. "
+                + "Check that Woodruff is open on the Mac Studio with the same alerts turned on."
+        }
     }
 }
 

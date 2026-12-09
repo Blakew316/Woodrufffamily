@@ -15,8 +15,9 @@ import CoreImage
 /// The extension can't read the app's keychain, so the app keeps the cameras' Google sign-in in the app group as well
 /// (this iPhone's own container, shared only with Woodruff's extensions).
 enum CameraEventMedia {
-    /// Called as each camera command goes out to Google from here. The family's Macs set it (`TVCameraCommands`: the
-    /// TVs count the household's commands against Google's ten a minute); nil in the notification add-on and elsewhere.
+    /// Called as each camera command goes out to Google from here. The apps set it (`TVCameraCommands`: the TVs count
+    /// the household's commands against Google's ten a minute); the notification add-on notes its own for the app to
+    /// tell (`noteAddOnCommand`).
     static var commandSent: (() -> Void)?
 
     static let group = "group.com.woodruff.family"
@@ -43,6 +44,31 @@ enum CameraEventMedia {
         let f = base.appendingPathComponent("CameraEvents", isDirectory: true)
         try? FileManager.default.createDirectory(at: f, withIntermediateDirectories: true)
         return f
+    }
+
+    // MARK: The notification add-on's camera commands
+
+    private static let addOnCommandsKey = "camera.commands.addOn"
+
+    /// The notification add-on sent Google a camera command (an alert's snapshot): when, kept in the app group for a
+    /// minute. The add-on can't reach the TVs, which count the household's commands; Woodruff tells them these with
+    /// its own when it's open within that minute (`TVCameraCommands`). One that Woodruff is never open for isn't told.
+    static func noteAddOnCommand(now: Date = Date()) {
+        guard let store else { return }
+        lists.lock(); defer { lists.unlock() }
+        store.set(recentCommands(store.array(forKey: addOnCommandsKey) as? [Double] ?? [], now: now) + [now.timeIntervalSince1970],
+                  forKey: addOnCommandsKey)
+    }
+
+    /// When each of the add-on's commands of the last minute went out.
+    static func addOnCommands(now: Date = Date()) -> [Date] {
+        recentCommands(store?.array(forKey: addOnCommandsKey) as? [Double] ?? [], now: now).map { Date(timeIntervalSince1970: $0) }
+    }
+
+    /// Those of [times] (seconds since 1970) in the minute before [now], twenty at most.
+    static func recentCommands(_ times: [Double], now: Date) -> [Double] {
+        let t = now.timeIntervalSince1970
+        return Array(times.filter { $0 <= t && t - $0 < 60 }.suffix(20))
     }
 
     // MARK: The last camera push (what the notification extension did with it)

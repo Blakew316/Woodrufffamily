@@ -626,6 +626,11 @@ enum TVCameraPicture {
         return place * 2 + (cropped ? 1 : 0)
     }
 
+    /// Added to the rank of a full-size picture that takes a small one's place: above every ordinary rank (19 at
+    /// most), since a TV replaces a card's picture only for a higher one and the small picture may have come from a
+    /// better place.
+    static let overSmall = 20
+
     /// [kind]: doorbell, person, motion or vehicle. [file]: the close-up, or the whole picture when nothing was found
     /// to close in on ([cropped] false). [taken]: when the picture itself was taken (the event's time, or earlier for
     /// the camera's kept still).
@@ -672,20 +677,30 @@ enum TVCameraPicture {
         }
     }
 }
-/// A Mac tells the family's TVs each camera command it sends Google. Google lets the family's sign-in send ten a
-/// minute, whichever device sends them, and each TV counts the household's before it starts a stream (the TVs'
-/// POST /api/camera-commands: {"spent": {"<device>": [how many ms ago each went out]}}; ages, since clocks differ).
-/// A TV passes what it hears on to the TVs linked to it, and forgets each command after a minute by itself.
+#endif
+/// A Mac, an iPhone or an iPad tells the family's TVs each camera command it sends Google. Google lets the family's
+/// sign-in send ten a minute, whichever device sends them, and each TV counts the household's before it starts a
+/// stream (the TVs' POST /api/camera-commands: {"spent": {"<device>": [how many ms ago each went out]}}; ages, since
+/// clocks differ). A TV passes what it hears on to the TVs linked to it, and forgets each command after a minute by
+/// itself. (The iPhones' weren't told: a camera opened on a phone was counted by no TV, and a TV that then started
+/// its own streams ran into Google's limit with nothing to say why.)
 enum TVCameraCommands {
     private static let lock = NSLock()
     private static var sent: [Date] = []
     private static var telling = false
 
-    /// This Mac's name among the devices a TV counts: its own, kept, and nothing that says whose Mac it is.
+    /// This device's name among the devices a TV counts: its own, kept, and nothing that says whose it is.
     static let me: String = {
         let key = "cameraCommands.device"
         if let saved = UserDefaults.standard.string(forKey: key), !saved.isEmpty { return saved }
-        let made = "mac-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8).lowercased()
+        #if os(macOS)
+        let kind = "mac-"
+        #elseif os(tvOS)
+        let kind = "appletv-"
+        #else
+        let kind = "phone-"
+        #endif
+        let made = kind + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8).lowercased()
         UserDefaults.standard.set(made, forKey: key)
         return made
     }()
@@ -714,12 +729,31 @@ enum TVCameraCommands {
         return true
     }
 
-    /// What to tell now; the next command starts a new telling.
+    /// What to tell now; the next command starts a new telling. On an iPhone, with the commands its notification
+    /// add-on sent in the last minute (`CameraEventMedia.addOnCommands`: the add-on can't reach the TVs itself).
     private static func take() -> [Int] {
         lock.lock(); defer { lock.unlock() }
         telling = false
+        #if os(iOS)
+        return ages(sent + CameraEventMedia.addOnCommands(), now: Date())
+        #else
         return ages(sent, now: Date())
+        #endif
     }
+
+    #if os(iOS)
+    /// Woodruff came to the front: the commands its notification add-on sent in the last minute (an alert's snapshot,
+    /// asked of Google while Woodruff was closed) are told now, if there are any.
+    static func tellAddOns() {
+        guard !CameraEventMedia.addOnCommands().isEmpty else { return }
+        lock.lock()
+        let start = !telling
+        telling = true
+        lock.unlock()
+        guard start else { return }
+        Task.detached(priority: .utility) { await tell() }
+    }
+    #endif
 
     private static func tell() async {
         let ages = take()
@@ -733,4 +767,3 @@ enum TVCameraCommands {
         }
     }
 }
-#endif

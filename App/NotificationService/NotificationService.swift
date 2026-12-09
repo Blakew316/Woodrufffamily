@@ -56,6 +56,8 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
     override func didReceive(_ request: UNNotificationRequest, withContentHandler contentHandler: @escaping (UNNotificationContent) -> Void) {
         let c = (request.content.mutableCopy() as? UNMutableNotificationContent) ?? UNMutableNotificationContent()
         lock.lock(); handler = contentHandler; content = c; lock.unlock()
+        // A camera command sent Google from here (an alert's snapshot) is noted for Woodruff to tell the TVs.
+        if CameraEventMedia.commandSent == nil { CameraEventMedia.commandSent = { CameraEventMedia.noteAddOnCommand() } }
         let info = request.content.userInfo
         guard let camera = info["camera"] as? String, !camera.isEmpty else { finish(noting: false); return }
         func text(_ k: String) -> String? { (info[k] as? String).flatMap { $0.isEmpty ? nil : $0 } }

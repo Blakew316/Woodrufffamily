@@ -1280,7 +1280,13 @@ struct Billboard: View {
             withAnimation(.smooth(duration: 0.3)) { scroller.scrollTo(WatchScrollReader.top, anchor: .top) }
         }
         // Play/Pause on the remote plays it from either button, as the TV app's banner does.
-        .onPlayPauseCommand { if let p = t.play { PlayRouter.start(p, fleet: fleet) } }
+        .onPlayPauseCommand {
+            #if os(tvOS)
+            // A camera alert's card is up: the button opens its camera (the card says so).
+            if TVAlerts.shared.takePlayPause() { return }
+            #endif
+            if let p = t.play { PlayRouter.start(p, fleet: fleet) }
+        }
     }
     #else
     /// iPhone, iPad and the Mac: the picture a title's banner shows. On a page taller than it's wide (a phone held
@@ -1744,6 +1750,10 @@ struct PosterTile: View {
         // Play/Pause on the remote plays the title it's on, as the TV app does (one with nothing to play yet, a show
         // not started, opens its page).
         .onPlayPauseCommand {
+            #if os(tvOS)
+            // A camera alert's card is up: the button opens its camera (the card says so).
+            if TVAlerts.shared.takePlayPause() { return }
+            #endif
             guard let p = title.play else { open(); return }
             PlayRouter.start(p, fleet: fleet)
         }
@@ -1884,7 +1894,13 @@ struct ContinueTile: View {
             .frame(width: w, height: TVWatch.continueWords, alignment: .topLeading)
         }
         .buttonStyle(.borderless)
-        .onPlayPauseCommand { PlayRouter.start(item.play, fleet: fleet) }
+        .onPlayPauseCommand {
+            #if os(tvOS)
+            // A camera alert's card is up: the button opens its camera (the card says so).
+            if TVAlerts.shared.takePlayPause() { return }
+            #endif
+            PlayRouter.start(item.play, fleet: fleet)
+        }
         .contextMenu { menu }
     }
     #endif
@@ -2140,7 +2156,13 @@ struct TitleSheet: View {
         .background { tvBackdrop(t?.art, shelf: hasShelf) }
         .defaultFocus($tvFocus, startOn)
         // Play/Pause plays the title from anywhere on its page (on an episode, that episode).
-        .onPlayPauseCommand { if let p = t?.play { play(p) } }
+        .onPlayPauseCommand {
+            #if os(tvOS)
+            // A camera alert's card is up: the button opens its camera (the card says so).
+            if TVAlerts.shared.takePlayPause() { return }
+            #endif
+            if let p = t?.play { play(p) }
+        }
         // Play wasn't known as the page opened (a show not started yet, or a title opened before it was read) and now
         // is: the remote goes to it, unless it has been moved onto something else meanwhile. (The remote used to be
         // left on the X, and the next click closed the card.)
@@ -2901,7 +2923,13 @@ struct EpisodeRow: View {
         }
         .buttonStyle(.borderless)
         // Play/Pause plays this episode, as a click does (not the show's own Play, which the page's Play/Pause plays).
-        .onPlayPauseCommand { if PlayRouter.start(action, fleet: fleet) { played() } }
+        .onPlayPauseCommand {
+            #if os(tvOS)
+            // A camera alert's card is up: the button opens its camera (the card says so).
+            if TVAlerts.shared.takePlayPause() { return }
+            #endif
+            if PlayRouter.start(action, fleet: fleet) { played() }
+        }
         .contextMenu {
             Button("Play from the Start") { if PlayRouter.start(action, fleet: fleet, fromStart: true) { played() } }
             PlayOnMenu(action: action, then: played)

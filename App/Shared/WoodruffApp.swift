@@ -163,6 +163,9 @@ struct WoodruffApp: App {
         // Apple's own prompts on first launch: notifications, then location while using (for weather).
         if !Demo.isOn { Notifier.attach(to: fleet) }
         SettingsSync.shared.prepare(fleet)
+        // Each camera command this device sends Google is told to the TVs: they count the household's against
+        // Google's ten a minute (the Macs told theirs; a camera opened on an iPhone was counted by no TV).
+        CameraEventMedia.commandSent = { TVCameraCommands.spent() }
         await fleet.start()
         // How long until the TVs first answered (Settings → General → Speed).
         Task {
@@ -199,6 +202,8 @@ struct WoodruffApp: App {
         #else
         // Apple Home on the Mac, through Woodruff Home Helper.
         HomeBridgeClient.shared.start()
+        // This Mac's updater is told the app is alive (it opens again one that froze).
+        AliveNote.start()
         #endif
         // 3. About a second in, what works behind the scenes: push, the weather's place, settings sync,
         //    doorbell alerts, the Wi‑Fi, Siri's names and the pictures' disk cache.
@@ -232,8 +237,6 @@ struct WoodruffApp: App {
         VehicleWatch.shared.start()
         // The cameras' pictures for the family's Apple TVs (the Mac Studio only).
         CameraShare.shared.start()
-        // Every Mac tells the TVs the camera commands it sends Google: they count the household's.
-        CameraEventMedia.commandSent = { TVCameraCommands.spent() }
         // A film played by the app itself, when it was opened with -filmCheck (see `FilmCheck`).
         FilmCheck.startIfAsked()
         // A film played in the film window by the app itself, when it was opened with -macFilmCheck (see
@@ -342,6 +345,8 @@ struct WoodruffApp: App {
             // Cync keeps one connection for the whole account: this device holds it while the app is in front (opened
             // at once, so the lights answer straight away) and gives it up for the family's other devices when it isn't.
             if phase == .active { Cync.shared.active(true) } else if phase == .background { Cync.shared.active(false) }
+            // The camera commands the notification add-on sent Google for an alert just now are told to the TVs.
+            if phase == .active { TVCameraCommands.tellAddOns() }
             // Each camera's last events are kept on this device while the Mac Studio can be reached, so a camera's
             // page has them away from home too (a moment after opening: nothing at launch waits on it).
             if phase == .active {

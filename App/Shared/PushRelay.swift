@@ -73,9 +73,10 @@ final class PushRelay {
         guard hasKey, sendsFromHere else { return false }
         // The Mac Studio (the updater's hub) sends; the other Macs (followers) never do. Deciding over the home Wi‑Fi
         // alone, a Mac away from it (a MacBook on the road) couldn't see the Mac Studio and sent every alert again.
+        // Another Mac sends in its place only while the Mac Studio can't be found from home (`PushStandIn`).
         switch Self.updaterRole() {
         case "hub": return true
-        case "follower": return false
+        case "follower": return standingIn
         default: break
         }
         return otherRelays.allSatisfy { DeviceID.value <= $0 }
@@ -110,6 +111,20 @@ final class PushRelay {
     /// Every other Mac heard saying it's ready to send (its name → the proof in its advertisement). Only those whose
     /// proof checks out count (`recount`).
     @ObservationIgnored private var heard: [String: String] = [:]
+    /// And each one's word that it's a follower (the updater's role), with its own proof: a Mac that doesn't say so
+    /// may be the Mac Studio.
+    @ObservationIgnored private var heardFollower: [String: String] = [:]
+    /// The Mac, a follower: it sends in the Mac Studio's place, which can't be found from home (`PushStandIn`).
+    private(set) var standingIn = false
+    #if os(macOS)
+    /// When the Mac Studio was last heard on the network or reached at its address (this app's start, or this Mac's
+    /// waking, until then); whether a Mac that may be it is heard now; and the other followers heard ready.
+    @ObservationIgnored private var hubLast = Date()
+    @ObservationIgnored private var hubHeard = false
+    @ObservationIgnored private var followers: [String] = []
+    @ObservationIgnored private var standIn: Task<Void, Never>?
+    @ObservationIgnored private var lastLook = Date()
+    #endif
     /// Renews this Mac's proof and checks the others' again, every two minutes.
     @ObservationIgnored private var renewal: Task<Void, Never>?
     #if os(macOS)
@@ -151,6 +166,7 @@ final class PushRelay {
                 }
             }
         }
+        watchForHub()
         #endif
     }
 
@@ -778,10 +794,21 @@ final class PushRelay {
 
     static func window(_ date: Date = Date()) -> Int { Int(date.timeIntervalSince1970 / 300) }
 
+    /// A follower's word that it is one, made the same way (so nothing on the Wi‑Fi can make the Mac Studio out to be
+    /// a follower, and have another Mac send beside it).
+    static func followerProof(_ id: String, window: Int, key: SymmetricKey) -> String {
+        FamilyCode.tag("woodruff-relay-follower|\(id)|\(window)", key)
+    }
+
     /// This Mac's advertisement, with its proof (none without the family code: then no other Mac counts it).
     private static func advertisement() -> NWListener.Service {
         var txt = NWTXTRecord()
-        if let key = FamilyCode.savedKey() { txt["a"] = proof(DeviceID.value, window: window(), key: key) }
+        if let key = FamilyCode.savedKey() {
+            txt["a"] = proof(DeviceID.value, window: window(), key: key)
+            #if os(macOS)
+            if updaterRole() == "follower" { txt["f"] = followerProof(DeviceID.value, window: window(), key: key) }
+            #endif
+        }
         return NWListener.Service(name: DeviceID.value, type: service, txtRecord: txt)
     }
 
@@ -790,16 +817,119 @@ final class PushRelay {
     /// once).
     private func recount() {
         var ok: [String] = []
+        var others: [String] = [], mayBeHub = false
         if let key = FamilyCode.savedKey() {
             let w = Self.window()
             for (name, proof) in heard where name != DeviceID.value && !proof.isEmpty {
-                if (w - 1...w + 1).contains(where: { Self.proof(name, window: $0, key: key) == proof }) { ok.append(name) }
+                guard (w - 1...w + 1).contains(where: { Self.proof(name, window: $0, key: key) == proof }) else { continue }
+                ok.append(name)
+                let f = heardFollower[name] ?? ""
+                if !f.isEmpty, (w - 1...w + 1).contains(where: { Self.followerProof(name, window: $0, key: key) == f }) {
+                    others.append(name)
+                } else {
+                    mayBeHub = true
+                }
             }
         }
         ok.sort()
         if ok != otherRelays { otherRelays = ok }
+        #if os(macOS)
+        followers = others.sorted()
+        hubHeard = mayBeHub
+        if mayBeHub {
+            hubLast = Date()
+            // Heard again: this Mac stops sending for it at once.
+            if standingIn { Task { await self.lookForHub() } }
+        }
+        #endif
         keepAwake()
     }
+
+    #if os(macOS)
+    // MARK: Mac: sending in the Mac Studio's place
+
+    /// A follower looks every half minute for the Mac Studio, and sends in its place while it can't be found from
+    /// home (`PushStandIn` has the rule and why).
+    private func watchForHub() {
+        guard standIn == nil else { return }
+        standIn = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 30_000_000_000)
+                await self?.lookForHub()
+            }
+        }
+    }
+
+    private func lookForHub() async {
+        let now = Date()
+        // This Mac slept, or the app was held up: what it last knew of the Mac Studio is old, not the Mac Studio gone.
+        if now.timeIntervalSince(lastLook) > 90 { hubLast = now }
+        lastLook = now
+        let role = Self.updaterRole()
+        let ready = hasKey && sendsFromHere
+        guard role == "follower", ready else {
+            if standingIn { await setStandingIn(false, why: "this Mac no longer sends") }
+            return
+        }
+        if hubHeard { hubLast = now } else if await Self.hubAnswers() { hubLast = Date() }
+        var seen = PushStandIn.Seen(role: role, ready: ready, atHome: false, hubLast: hubLast, hubHeard: hubHeard,
+                                    followers: followers, id: DeviceID.value)
+        if PushStandIn.nearlyDue(seen, now: Date()) { seen.atHome = await Self.atHome() }
+        let on = PushStandIn.standsIn(seen, now: Date())
+        guard on != standingIn else { return }
+        await setStandingIn(on, why: on ? "the Mac Studio hasn’t been heard or reached from home for \(Int(Date().timeIntervalSince(hubLast))) s"
+                                : (seen.hubHeard || Date().timeIntervalSince(hubLast) < PushStandIn.after ? "the Mac Studio is back"
+                                   : (!seen.atHome ? "this Mac isn’t at home now" : "another Mac sends for it")))
+    }
+
+    /// The Mac Studio's own address answers (its camera share: the app is open there). Its home address is tried only
+    /// on the home network (`CameraShareHosts`).
+    private nonisolated static func hubAnswers() async -> Bool {
+        for host in CameraShareHosts.usable() {
+            if case .answers = await NetProbe.check(host: host, port: CameraShareKey.port, timeout: 2) { return true }
+        }
+        return false
+    }
+
+    /// At home: on the network the family's TVs are on, with one of them answering.
+    private static func atHome() async -> Bool {
+        guard Fleet.shared.atHome else { return false }
+        for hub in Fleet.shared.hubs {
+            guard let host = hub.connection.base.host, CameraShareHosts.isPrivate(host) else { continue }
+            if case .answers = await NetProbe.check(host: host, port: UInt16(hub.connection.base.port ?? 8090), timeout: 2) { return true }
+        }
+        return false
+    }
+
+    /// Starts or stops sending in the Mac Studio's place, and says so: in the log, in the family's log, and to the
+    /// iPhones (they'd otherwise hear nothing of a Mac Studio that's off until something was missed).
+    private func setStandingIn(_ on: Bool, why: String) async {
+        guard on != standingIn else { return }
+        let name = Host.current().localizedName ?? "This Mac"
+        let c = UNMutableNotificationContent()
+        if on {
+            standingIn = true
+            c.title = "The Mac Studio isn’t answering"
+            c.body = "\(name) sends the alerts until it’s back."
+            c.sound = .default
+        } else {
+            c.title = "The Mac Studio is back"
+            c.body = "It sends the alerts again."
+            c.interruptionLevel = .passive
+        }
+        Self.log.notice("sending in the Mac Studio’s place: \(on ? "started" : "stopped", privacy: .public) (\(why, privacy: .public))")
+        Diagnostics.shared.noteAlert("\(name) \(on ? "began sending the family’s alerts in the Mac Studio’s place" : "stopped sending in the Mac Studio’s place"): \(why)")
+        // (Stopping: its last word goes out while it still sends.)
+        let told = Notifier.deliver(c, id: "mac-studio-away")
+        if !on {
+            _ = await told?.value
+            standingIn = false
+        }
+        keepAwake()
+        // Every camera kept live while it sends, as the Mac Studio keeps them; let go again after.
+        CameraStreams.shared.keepWarm(on || Fleet.shared.isActive)
+    }
+    #endif
 
     /// The Mac that sends stays awake (its screen can still sleep); any other may sleep as usual.
     private func keepAwake() {
@@ -840,16 +970,18 @@ final class PushRelay {
         browser?.cancel(); browser = nil
         let b = NWBrowser(for: .bonjourWithTXTRecord(type: Self.service, domain: nil), using: .tcp)
         b.browseResultsChangedHandler = { [weak self] results, _ in
-            var found: [String: String] = [:]
+            var found: [String: String] = [:], said: [String: String] = [:]
             for r in results {
                 guard case let .service(name, _, _, _) = r.endpoint else { continue }
-                var proof = ""
-                if case let .bonjour(txt) = r.metadata { proof = txt["a"] ?? "" }
+                var proof = "", follower = ""
+                if case let .bonjour(txt) = r.metadata { proof = txt["a"] ?? ""; follower = txt["f"] ?? "" }
                 found[name] = proof
+                said[name] = follower
             }
             Task { @MainActor in
                 self?.browseRetry = 5
                 self?.heard = found
+                self?.heardFollower = said
                 self?.recount()
             }
         }
@@ -861,6 +993,7 @@ final class PushRelay {
                 b.cancel()
                 self.browser = nil
                 self.heard = [:]
+                self.heardFollower = [:]
                 self.otherRelays = []
                 let wait = self.browseRetry
                 self.browseRetry = min(wait * 2, 300)
@@ -884,6 +1017,9 @@ final class PushRelay {
     #if os(macOS)
     /// The Mac woke from sleep: once the Wi‑Fi is back, look and say so again.
     private func wokeUp() {
+        // (Asleep, this Mac heard nothing of the Mac Studio: that isn't the Mac Studio gone.)
+        hubLast = Date()
+        lastLook = Date()
         Task {
             try? await Task.sleep(nanoseconds: 4_000_000_000)
             wake()
@@ -1038,7 +1174,8 @@ struct PushSettingsSection: View {
                 LabeledContent("Push Key", value: push.keyID)
                 LabeledContent("iPhones", value: push.tokens.isEmpty ? "None Yet" : push.tokens.values.map(\.name).sorted().joined(separator: ", "))
                 Toggle("Send from This Mac", isOn: Binding(get: { push.sendsFromHere }, set: { push.sendsFromHere = $0 }))
-                LabeledContent("This Mac", value: push.isSender ? "Sending" : (push.sendsFromHere ? "Standing By (another Mac sends)" : "Off"))
+                LabeledContent("This Mac", value: push.isSender ? (push.standingIn ? "Sending for the Mac Studio" : "Sending")
+                               : (push.sendsFromHere ? "Standing By (another Mac sends)" : "Off"))
                 if let t = push.lastSent { LabeledContent("Last Sent", value: t.formatted(date: .omitted, time: .shortened)) }
                 Button(testing ? "Sending…" : "Send Test Alert") {
                     testing = true

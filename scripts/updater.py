@@ -124,6 +124,12 @@ SKIPPED_TESTFLIGHT_WAIT = 6 * 3600   # how long the hub waits to look again when
 COURTESY_WAIT = 10 * 60       # how long deploy.sh may wait, just before quitting the app, for it to be put down
 REQUEST_FRESH = 15 * 60       # a Check for Updates Now press counts for this long
 CLOSED_GRACE = 50             # hub: the Mac app is opened again at a look this long after one first found it closed
+# hub: the Mac app says it's alive every 20 seconds, from its main thread (the time, in the file "app-alive" beside
+# this updater's own). One that's running but has written nothing for STUCK_AFTER is stuck (open, frozen: no alert
+# sent, no camera served, and only "is it running" was looked at): found so at two looks CLOSED_GRACE to STUCK_WITHIN
+# apart, it's quit and opened again.
+STUCK_AFTER = 180
+STUCK_WITHIN = 240
                               # (the next quick look, a minute on; it was four minutes, and only at a full check)
 FALLBACK_AFTER = 30 * 60     # a follower with --build-fallback builds when no shared build came by then
 LOW_BATTERY = 30             # percent
@@ -554,6 +560,7 @@ def paths(env):
         "lock": os.path.join(support, "updater.lock"),
         "results": os.path.join(support, "results.tsv"),
         "request": os.path.join(support, "check-now"),   # Check for Updates Now (the Mac app): no courtesy wait
+        "alive": os.path.join(support, "app-alive"),     # the Mac app's word that it's alive: the time, every 20 s
         "builds": os.path.join(support, "builds"),
         "tv_builds": os.path.join(support, "tv-builds"),
         "log": os.path.join(env.logs, "updater.log"),
@@ -695,6 +702,8 @@ def blank_state():
         "appletvs": [],
         "busy_runs": 0,   # checks in a row the Mac app was in use
         "app_closed_since": None,   # hub: when a check first found the Mac app installed but not running
+        "app_stuck_since": None,    # hub: when a look first found it running but with nothing written for STUCK_AFTER
+        "app_alive_seen": False,    # hub: it has been seen alive since it was last quit for being stuck (or ever)
         "last_check": None,
         "last_error": None,
     }
@@ -2023,13 +2032,15 @@ class Updater(object):
         sent meanwhile came late and silent). An extra: it never stops a look."""
         if self.role != "hub":
             return
-        before = self.state.get("app_closed_since")
+        before = (self.state.get("app_closed_since"), self.state.get("app_stuck_since"),
+                  self.state.get("app_alive_seen"))
         try:
             self.keep_app_open()
         except Exception as exc:  # noqa: BLE001 - an extra: it never stops a look
             self.log("Mac: couldn't see whether Woodruff Family is running: %s: %s" % (type(exc).__name__, exc))
             return
-        if self.state.get("app_closed_since") != before:
+        if (self.state.get("app_closed_since"), self.state.get("app_stuck_since"),
+                self.state.get("app_alive_seen")) != before:
             self.save(False)
 
     def keep_app_open(self):
@@ -2046,10 +2057,13 @@ class Updater(object):
             return
         self.tick()
         uid = str(self.env.uid())
-        status, _, _ = self.env.run(["pgrep", "-U", uid, "-x", APP_NAME], SMALL_TIMEOUT)
+        status, out, _ = self.env.run(["pgrep", "-U", uid, "-x", APP_NAME], SMALL_TIMEOUT)
         if status != 1:   # running, or pgrep couldn't tell
             st["app_closed_since"] = None
+            if status == 0:
+                self.restart_if_stuck(uid, out)
             return
+        st["app_stuck_since"] = None
         status, _, _ = self.env.run(["pgrep", "-U", uid, "-f", r"deploy\.sh"], SMALL_TIMEOUT)
         if status != 1:   # a deploy.sh is running, or pgrep couldn't tell
             st["app_closed_since"] = None
@@ -2071,6 +2085,71 @@ class Updater(object):
                      % clock(since))
         else:
             self.log("Mac: Woodruff Family isn't running, and couldn't be opened again: %s" % one_line(
+                first_error(out + "\n" + err) or "open exited %d" % status, 200))
+
+    def app_alive_at(self):
+        """When the Mac app last wrote that it's alive, or None when it never has (a build from before it did) or
+        what it wrote can't be read."""
+        try:
+            with open(paths(self.env)["alive"], encoding="utf-8") as handle:
+                stamp = float(handle.read(64).split()[0])
+            return datetime.fromtimestamp(stamp, timezone.utc)
+        except (OSError, ValueError, IndexError, OverflowError):
+            return None
+
+    def restart_if_stuck(self, uid, pids):
+        """The hub's Woodruff Family is running (pids: what pgrep printed) but may be stuck: open, frozen, sending no
+        alert. It writes the time every 20 seconds from its main thread, so one that has written nothing for
+        STUCK_AFTER isn't running its main thread. It's quit and opened again, but only:
+        - once it has been seen alive (so an app that never writes, or can't, is quit once at most, not over and over);
+        - when two looks CLOSED_GRACE to STUCK_WITHIN apart both find it so (a Mac just woken finds what was written
+          before it slept, and the app writes again within 20 seconds: looks further apart than that start over);
+        - never while a deploy.sh runs (it replaces the app, and a build keeps the Mac busy)."""
+        st = self.state
+        wrote = self.app_alive_at()
+        if wrote is None:
+            st["app_stuck_since"] = None
+            return
+        if (self.now - wrote).total_seconds() < STUCK_AFTER:
+            st["app_stuck_since"] = None
+            st["app_alive_seen"] = True
+            return
+        if not st.get("app_alive_seen"):
+            st["app_stuck_since"] = None
+            return
+        status, _, _ = self.env.run(["pgrep", "-U", uid, "-f", r"deploy\.sh"], SMALL_TIMEOUT)
+        if status != 1:   # a deploy.sh is running, or pgrep couldn't tell
+            st["app_stuck_since"] = None
+            return
+        since = parse_iso(st.get("app_stuck_since"))
+        apart = None if since is None else (self.now - since).total_seconds()
+        if apart is None or apart < 0 or apart > STUCK_WITHIN:
+            st["app_stuck_since"] = iso(self.now)
+            self.log("Mac: Woodruff Family is running but has written nothing since %s; it's quit and opened again "
+                     "at a look from %s if it still hasn't" % (clock(wrote),
+                                                               clock(self.now + timedelta(seconds=CLOSED_GRACE))))
+            return
+        if apart < CLOSED_GRACE:
+            return
+        st["app_stuck_since"] = None
+        st["app_alive_seen"] = False
+        ids = [pid for pid in pids.split() if pid.isdigit()]
+        for pid in ids:
+            self.env.run(["kill", "-TERM", pid], SMALL_TIMEOUT)
+        self.env.sleep(3)
+        status, out, _ = self.env.run(["pgrep", "-U", uid, "-x", APP_NAME], SMALL_TIMEOUT)
+        if status == 0:
+            # It didn't quit when asked (frozen, it may not): stopped outright.
+            for pid in [pid for pid in out.split() if pid.isdigit()]:
+                self.env.run(["kill", "-KILL", pid], SMALL_TIMEOUT)
+            self.env.sleep(1)
+        self.tick()
+        status, out, err = self.env.run(["open", "-g", "-j", self.env.app], SMALL_TIMEOUT)
+        if status == 0:
+            self.log("Mac: Woodruff Family was running but stuck (nothing written since %s), so it was quit and "
+                     "opened again" % clock(wrote))
+        else:
+            self.log("Mac: Woodruff Family was stuck and was quit, but couldn't be opened again: %s" % one_line(
                 first_error(out + "\n" + err) or "open exited %d" % status, 200))
 
     def prune_builds(self, release):

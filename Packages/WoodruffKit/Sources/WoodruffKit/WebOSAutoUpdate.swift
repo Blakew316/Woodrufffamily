@@ -3,7 +3,8 @@ import Foundation
 /// The LG TVs take a new build with the rest of the family, with no button: a Mac that can reach the TV over SSH
 /// (the Mac Studio, whose updater reopens this app with every release) installs it by itself, as it installs the
 /// iPhones' and the Apple TVs' apps. Each look at the releases (half a minute after the app opens, then every ten
-/// minutes) ends with this.
+/// minutes) ends with this. Between those, every half minute, a TV that was off is noticed coming on
+/// (`lookForLGJustOn`): a build that waited for it goes on then, not at the next look.
 ///
 /// What it did, and why it couldn't, is written to ~/Library/Logs/Woodruff Family/lg-updates.log on that Mac.
 public enum WebOSAutoUpdate {
@@ -54,6 +55,33 @@ public enum WebOSAutoUpdate {
         return String(text[line][number])
     }
 
+    /// Where to knock to learn whether a TV is on at all (its SSH ports, each once): one quick connection each, with no
+    /// sign-in, where a look over SSH waits on every way in.
+    public static func knocks(_ ways: [WebOSSSH]) -> [Knock] {
+        var out: [Knock] = []
+        for w in ways where !w.host.isEmpty {
+            let k = Knock(host: w.host, port: w.port)
+            if !out.contains(k) { out.append(k) }
+        }
+        return out
+    }
+
+    public struct Knock: Hashable, Sendable {
+        public var host: String
+        public var port: Int
+    }
+
+    /// The half-minute look's memory of which TVs are on: each one found on, with how many looks in a row have missed
+    /// it since. [on]: those found on now. Gives what to remember, and which have just come on (they weren't
+    /// remembered). One is forgotten only after [gone] misses in a row, so a TV whose Wi‑Fi loses a knock isn't taken
+    /// for switched off and on again.
+    public static func cameOn(_ on: Set<String>, remembered: [String: Int], gone: Int = 3) -> (remembered: [String: Int], came: Set<String>) {
+        var next: [String: Int] = [:]
+        for (id, misses) in remembered where !on.contains(id) && misses + 1 < gone { next[id] = misses + 1 }
+        for id in on { next[id] = 0 }
+        return (next, on.subtracting(remembered.keys))
+    }
+
     /// The ways in to try, in order: the one saved for the TV, then each address it's known at, as a rooted TV and as
     /// one in Developer Mode, with the keys this Mac has (the saved key, or ~/.ssh/tv_webos, webos_tv, lgtv_webos).
     public static func ways(saved: WebOSSSH?, hosts: [String?]) -> [WebOSSSH] {
@@ -81,6 +109,10 @@ extension WebOSAutoUpdate {
     @MainActor static var saidOnce: Set<String> = []
     /// When each TV whose Woodruff doesn't answer was last looked at over SSH, for each build (its id and the tag).
     @MainActor static var lookedOverSSH: [String: Date] = [:]
+    /// The TVs found on at the last half-minute looks (`lookForLGJustOn`, `cameOn`): one that isn't among them has
+    /// just come on.
+    @MainActor static var foundOn: [String: Int] = [:]
+    @MainActor static var lookingForOn = false
 
     /// A line for this Mac's log of LG updates.
     static func say(_ line: String) {
@@ -124,9 +156,7 @@ extension Fleet {
         var learned = false
         for tv in lg { if let v = tv.version, versions[tv.id] != v { versions[tv.id] = v; learned = true } }
         if learned { Saved.save(WebOSAutoUpdate.versionsKey, versions) }
-        func behind(_ tv: FleetTV) -> Bool {
-            tv.version != nil ? isBehind(tv) : !tv.online && WebOSAutoUpdate.mayBeBehind(lastKnown: versions[tv.id], newest: release.version)
-        }
+        func behind(_ tv: FleetTV) -> Bool { webOSBehind(tv, versions: versions, newest: release.version) }
         let waiting = lg.filter { $0.playing == nil && behind($0) }
         // Up to date as far as this Mac knows, and not answering: Woodruff's service there may have stopped.
         let stopped = lg.filter { !$0.online && !behind($0) }
@@ -185,8 +215,8 @@ extension Fleet {
                     WebOSAutoUpdate.say("\(name): \(tag) is waiting, but the TV let this Mac in no way. " + refused.joined(separator: " | "))
                 } else if WebOSAutoUpdate.saidOnce.insert("off " + tv.id + tag).inserted {
                     WebOSAutoUpdate.say(unseen
-                        ? "\(name): this Mac hasn't seen which build it has, and it's off or out of reach now (Woodruff doesn't answer, nor does SSH). It's looked at again every hour, and gets \(tag) if it's behind."
-                        : "\(name): \(tag) is waiting for it. It's off or out of reach now, and gets it within ten minutes of being on.")
+                        ? "\(name): this Mac hasn't seen which build it has, and it's off or out of reach now (Woodruff doesn't answer, nor does SSH). It's looked at again every hour and as soon as it's on, and gets \(tag) if it's behind."
+                        : "\(name): \(tag) is waiting for it. It's off or out of reach now, and gets it within a minute or two of being on.")
                 }
                 continue
             }
@@ -241,6 +271,61 @@ extension Fleet {
             await refresh()
         }
         await wakeStopped(stopped)
+    }
+
+    /// Whether an LG TV is behind [newest]: by the version it reports, or (one that doesn't answer) by the one this Mac
+    /// last saw it run.
+    private func webOSBehind(_ tv: FleetTV, versions: [String: String], newest: WoodruffVersion?) -> Bool {
+        tv.version != nil ? isBehind(tv) : !tv.online && WebOSAutoUpdate.mayBeBehind(lastKnown: versions[tv.id], newest: newest)
+    }
+
+    /// Every half minute, between the looks at the releases: an LG TV that has just come on is seen to now. One with
+    /// a build waiting gets it within a minute or so of being switched on (it waited for the ten-minute look, and a TV
+    /// whose Woodruff hadn't started yet for its hourly look over SSH); one that's up to date has Woodruff's service
+    /// asked for, so it listens for the doorbell again. A TV whose Woodruff doesn't answer is knocked at on its SSH
+    /// ports (`WebOSAutoUpdate.knocks`: no sign-in, a second and a half at most, and nothing that turns a TV on).
+    /// Only a TV coming on starts anything: one that stays on, or stays off, costs those knocks and no more.
+    public func lookForLGJustOn() async {
+        guard !Demo.isOn, !WebOSAutoUpdate.running, !WebOSAutoUpdate.lookingForOn, let release = latest[.webOS] else { return }
+        let lg = tvs.filter { platform(of: $0) == .webOS && !$0.isUnpaired }
+        guard !lg.isEmpty else { return }
+        WebOSAutoUpdate.lookingForOn = true
+        let tag = release.tag_name
+        let versions: [String: String] = Saved.load(WebOSAutoUpdate.versionsKey) ?? [:]
+        var on: Set<String> = []
+        for tv in lg {
+            if tv.online { on.insert(tv.id); continue }
+            let knocks = WebOSAutoUpdate.knocks(waysIn(to: tv))
+            let answered = await withTaskGroup(of: Bool.self) { group -> Bool in
+                for k in knocks {
+                    group.addTask {
+                        if case .answers = await NetProbe.check(host: k.host, port: UInt16(clamping: k.port), timeout: 1.5) { return true }
+                        return false
+                    }
+                }
+                var any = false
+                for await yes in group where yes { any = true }
+                return any
+            }
+            if answered { on.insert(tv.id) }
+        }
+        let (remembered, came) = WebOSAutoUpdate.cameOn(on, remembered: WebOSAutoUpdate.foundOn)
+        WebOSAutoUpdate.foundOn = remembered
+        WebOSAutoUpdate.lookingForOn = false
+        // Something to do only for one that's behind, or whose Woodruff doesn't answer though the TV is on.
+        let wanted = lg.filter { came.contains($0.id) && $0.playing == nil && (!$0.online || webOSBehind($0, versions: versions, newest: release.version)) }
+        guard !wanted.isEmpty else { return }
+        // A look is under way already (it may be past this TV): seen coming on again at the next half minute.
+        guard !WebOSAutoUpdate.running else {
+            for tv in wanted { WebOSAutoUpdate.foundOn[tv.id] = nil }
+            return
+        }
+        for tv in wanted {
+            // Looked at over SSH now, not at its hourly turn.
+            WebOSAutoUpdate.lookedOverSSH[tv.id + " " + tag] = nil
+            WebOSAutoUpdate.lookedOverSSH["wake " + tv.id] = nil
+        }
+        await updateWebOSTVs()
     }
 
     /// LG TVs that are up to date but don't answer: where a TV lets this Mac in over SSH, webOS is asked for

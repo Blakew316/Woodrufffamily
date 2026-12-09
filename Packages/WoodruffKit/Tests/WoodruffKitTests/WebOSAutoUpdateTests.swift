@@ -101,4 +101,50 @@ final class WebOSAutoUpdateTests: XCTestCase {
         XCTAssertEqual(ways[1].keyPath, "~/.ssh/k")
         XCTAssertTrue(WebOSAutoUpdate.ways(saved: nil, hosts: [nil, ""]).isEmpty)
     }
+
+    // MARK: A TV coming on (the half-minute look)
+
+    func testEachSSHPortIsKnockedAtOnce() {
+        let ways = WebOSAutoUpdate.ways(saved: WebOSSSH(host: "10.0.0.9", mode: .root), hosts: ["10.0.0.9", "10.0.0.12"])
+        XCTAssertEqual(WebOSAutoUpdate.knocks(ways).map { "\($0.host):\($0.port)" },
+                       ["10.0.0.9:22", "10.0.0.9:9922", "10.0.0.12:22", "10.0.0.12:9922"])
+        // The same address saved twice over (another key) is one knock; a way with no address is none.
+        let twice = [WebOSSSH(host: "10.0.0.9", mode: .root, keyPath: "a"), WebOSSSH(host: "10.0.0.9", mode: .root, keyPath: "b"), WebOSSSH(host: "")]
+        XCTAssertEqual(WebOSAutoUpdate.knocks(twice), [WebOSAutoUpdate.Knock(host: "10.0.0.9", port: 22)])
+        XCTAssertTrue(WebOSAutoUpdate.knocks([]).isEmpty)
+    }
+
+    func testATVFoundOnThatWasntBeforeHasJustComeOn() {
+        // The first look: everything that's on has "come on" (nothing was remembered).
+        var seen = WebOSAutoUpdate.cameOn(["lg"], remembered: [:])
+        XCTAssertEqual(seen.came, ["lg"])
+        XCTAssertEqual(seen.remembered, ["lg": 0])
+        // Still on: nothing new, look after look.
+        seen = WebOSAutoUpdate.cameOn(["lg"], remembered: seen.remembered)
+        XCTAssertTrue(seen.came.isEmpty)
+        XCTAssertEqual(seen.remembered, ["lg": 0])
+        // A second TV comes on beside it.
+        seen = WebOSAutoUpdate.cameOn(["lg", "den"], remembered: seen.remembered)
+        XCTAssertEqual(seen.came, ["den"])
+    }
+
+    func testOneMissedKnockIsntSwitchedOffAndOn() {
+        var seen = WebOSAutoUpdate.cameOn(["lg"], remembered: [:])
+        // Two looks miss it (its Wi‑Fi lost the knocks), then it answers: not a TV coming on.
+        seen = WebOSAutoUpdate.cameOn([], remembered: seen.remembered)
+        XCTAssertEqual(seen.remembered, ["lg": 1])
+        seen = WebOSAutoUpdate.cameOn([], remembered: seen.remembered)
+        XCTAssertEqual(seen.remembered, ["lg": 2])
+        seen = WebOSAutoUpdate.cameOn(["lg"], remembered: seen.remembered)
+        XCTAssertTrue(seen.came.isEmpty)
+        XCTAssertEqual(seen.remembered, ["lg": 0])
+    }
+
+    func testThreeMissesInARowAndItsOffSoItsNextAnswerIsItComingOn() {
+        var seen = WebOSAutoUpdate.cameOn(["lg"], remembered: [:])
+        for _ in 0..<3 { seen = WebOSAutoUpdate.cameOn([], remembered: seen.remembered) }
+        XCTAssertTrue(seen.remembered.isEmpty)
+        seen = WebOSAutoUpdate.cameOn(["lg"], remembered: seen.remembered)
+        XCTAssertEqual(seen.came, ["lg"])
+    }
 }

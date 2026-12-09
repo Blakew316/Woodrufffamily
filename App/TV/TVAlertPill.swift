@@ -10,7 +10,8 @@ import WoodruffKit
 // camera events and keeps its last few alerts for the Apple TVs (CameraShare's GET /events); the Apple TV asks it
 // twice a second, at home or through Tailscale, and never listens to Google itself for these. Selecting the pill
 // opens that camera with the event's picture; Back puts it away. It never takes the remote's focus by itself, and
-// over a video or an open camera it only shows (nothing there can move to it).
+// over a video or an open camera it only shows (nothing there can move to it). While its card is up in the app, the
+// remote's Play/Pause opens the camera from wherever the remote is (`takePlayPause`; the card says so).
 
 @MainActor
 @Observable
@@ -539,6 +540,19 @@ final class TVAlerts {
         next()
     }
 
+    /// Whether the remote's Play/Pause opens the alert on screen now: its card is up in the app, with nothing playing
+    /// or open over it (over a film, a camera or a sheet the pill only shows, and the button is theirs).
+    var takesPlayPause: Bool { current != nil && !covered }
+
+    /// Play/Pause on the remote while an alert's card is up: its camera opens from wherever the remote is, with no
+    /// move up to the card in the seconds it's there. Whether the press was taken (else it's the caller's: a film's
+    /// tile plays its film, as always).
+    func takePlayPause() -> Bool {
+        guard takesPlayPause else { return false }
+        open()
+        return true
+    }
+
     // MARK: Over everything
 
     /// Whether the app has something presented over it (a video, an open camera, a sheet or an alert).
@@ -621,7 +635,7 @@ struct TVAlertLayer: View {
                         Button { alerts.open() } label: {
                             if let card = a.card {
                                 // Nothing plays under it: the event's picture large enough to see who it is.
-                                TVAlertCard(alert: a, picture: card)
+                                TVAlertCard(alert: a, picture: card, hint: true)
                                     .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: TVAlertCard.corner, style: .continuous))
                                     .hoverEffect(.highlight)
                             } else {
@@ -648,10 +662,25 @@ struct TVAlertLayer: View {
     }
 }
 
-/// The card, where nothing plays under it: the event's picture (480 by 270 points) over the same two lines.
+/// On the app's pages: while an alert's card is up, the remote's Play/Pause opens its camera. Heard here only then
+/// (no action otherwise: the button is left to whoever else wants it), and only where the remote is on nothing that
+/// uses the button itself; a film's tile, which does, asks `TVAlerts.takePlayPause` first. (Its own view, so the
+/// pages under it aren't made again as each alert comes and goes.)
+struct TVAlertPlayPause: ViewModifier {
+    private let alerts = TVAlerts.shared
+
+    func body(content: Content) -> some View {
+        content.onPlayPauseCommand(perform: alerts.takesPlayPause ? { _ = alerts.takePlayPause() } : nil)
+    }
+}
+
+/// The card, where nothing plays under it: the event's picture (480 by 270 points) over the same two lines, and a
+/// third that says what Play/Pause does.
 struct TVAlertCard: View {
     let alert: TVAlerts.Item
     let picture: UIImage
+    /// Says that Play/Pause opens the camera (`TVAlerts.takePlayPause`): the card in the app, never over a film.
+    var hint = false
     static let corner: CGFloat = 30
 
     var body: some View {
@@ -669,6 +698,11 @@ struct TVAlertCard: View {
                     Text("\(alert.name) · \(TVAlertPill.ago(alert.at, now: ctx.date))")
                         .font(.system(size: 23, weight: .medium))
                         .foregroundStyle(.white.opacity(0.8))
+                }
+                if hint {
+                    Text("Play/Pause opens the camera")
+                        .font(.system(size: 23, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.6))
                 }
             }
             .lineLimit(1)
