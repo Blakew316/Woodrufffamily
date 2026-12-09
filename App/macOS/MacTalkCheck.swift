@@ -129,6 +129,23 @@ enum MacTalkCheck {
         return sdp.sdp
     }
 
+    /// [sdp] with its second sound section (the one that sends) moved to the end, after the data channel's.
+    private static func sentSoundLast(_ sdp: String) -> String {
+        let lines = sdp.components(separatedBy: "\r\n").filter { !$0.isEmpty }
+        var head: [String] = []
+        var parts: [[String]] = []
+        for line in lines {
+            if line.hasPrefix("m=") { parts.append([line]) }
+            else if parts.isEmpty { head.append(line) }
+            else { parts[parts.count - 1].append(line) }
+        }
+        let sounds = parts.indices.filter { parts[$0][0].hasPrefix("m=audio") }
+        guard sounds.count == 2 else { return sdp }
+        let moved = parts.remove(at: sounds[1])
+        parts.append(moved)
+        return (head + parts.flatMap { $0 }).joined(separator: "\r\n") + "\r\n"
+    }
+
     /// Each media section of an SDP as "audio sendrecv", "video sendonly", "application".
     private static func sections(_ sdp: String) -> String {
         var out: [String] = []
@@ -179,8 +196,12 @@ enum MacTalkCheck {
             let given = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
             let plain = (given["macTalkCheckPlain"] as? String) == "YES"
             for sends in [!plain] {
-                let extra = (given["macTalkCheckExtra"] as? String) == "YES"
-                let offer = try await offer(sends: sends, extra: extra)
+                // "YES": as WebRTC orders them (sound, picture, sent sound, data). "LAST": the sent sound's section
+                // moved after the data channel's, so the first three are the ones Google asks for, in its order.
+                let shape = (given["macTalkCheckExtra"] as? String) ?? ""
+                let extra = shape == "YES" || shape == "LAST"
+                var offer = try await offer(sends: sends, extra: extra)
+                if shape == "LAST" { offer = sentSoundLast(offer) }
                 say("OFFER   \(sends ? "sending sound too" : "receiving only")\(extra ? " (in a section of its own)" : ""): \(sections(offer))")
                 var r = await request("POST", NestCameras.sdm + "\(cam.id):executeCommand", token: token, json: [
                     "command": "sdm.devices.commands.CameraLiveStream.GenerateWebRtcStream", "params": ["offerSdp": offer],
