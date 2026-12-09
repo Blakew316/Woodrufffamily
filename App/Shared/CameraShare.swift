@@ -43,7 +43,8 @@ enum DriveTokenRelay {
     /// The Mac Studio's current sign-in, asked for at each of its addresses (a few seconds each), nil when none answers.
     static func fromMac() async -> (token: String, expires: Double)? {
         guard let k = CameraShareKey.token() else { return nil }
-        let hosts = (UserDefaults.standard.string(forKey: CameraShareKey.hostsKey) ?? "").split(separator: ",").map(String.init).filter { !$0.isEmpty }
+        // (Its home address only on the home network: `CameraShareHosts`.)
+        let hosts = CameraShareHosts.usable()
         for h in hosts {
             var c = URLComponents()
             c.scheme = "http"; c.host = h; c.port = Int(CameraShareKey.port); c.path = "/drivetoken"

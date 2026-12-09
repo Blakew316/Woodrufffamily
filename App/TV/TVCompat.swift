@@ -166,7 +166,8 @@ final class LivePlayer: NSObject {
         while !Task.isCancelled {
             let id = camera.id
             guard let token = CameraShareKey.token() else { await missed(); continue }
-            let hosts = (UserDefaults.standard.string(forKey: CameraShareKey.hostsKey) ?? "").split(separator: ",").map(String.init)
+            // (Its home address only on the home network: `CameraShareHosts`.)
+            let hosts = CameraShareHosts.usable()
             // A picture first: from the address that answered last, else whichever answers first.
             var host: String?
             if let h = Self.good, hosts.contains(h), let f = await TVCameraFeed.still(h, id: id, token: token, timeout: 2) {
@@ -199,7 +200,10 @@ final class LivePlayer: NSObject {
     private func stream(_ host: String, id: String, token: String, fps: Double) async -> Int {
         var fps = fps
         var got = 0
-        while !Task.isCancelled, let url = TVCameraFeed.url(host, path: "/mjpeg", id: id, token: token, fps: fps) {
+        // The open camera fills a 4K screen: its pictures at 1920 across from the Mac Studio at home (they were 1280,
+        // stretched to three times their size). A tile's, and any through Tailscale, as before.
+        func side(_ fps: Double) -> Int? { fps >= 8 && CameraShareHosts.isPrivate(host) ? 1920 : nil }
+        while !Task.isCancelled, let url = TVCameraFeed.url(host, path: "/mjpeg", id: id, token: token, fps: fps, side: side(fps)) {
             let reader = MJPEGReader(url: url)
             self.reader = reader
             readerFPS = fps

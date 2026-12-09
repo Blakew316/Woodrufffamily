@@ -3784,10 +3784,10 @@ struct EventReplayView: View {
         // shows first. A picture kept is replaced only by the clip.
         let clipURL = replay.clip.flatMap { $0.isEmpty ? nil : URL(string: $0) }
         let streaming: Task<Void, Never>? = clipURL.map { u in Task { await stream(u) } }
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         // And the Mac Studio's copy of the event's clip (it keeps each camera's last events), alongside: whichever
         // comes first plays. Without it, an alert opened before its clip was on this phone (and Google's not made, or
-        // out of reach) showed only its picture.
+        // out of reach) showed only its picture; and the Apple TV, which never asked, only ever a still.
         let fromMac = Task { () -> Bool in
             guard let f = await macClip(), !Task.isCancelled else { return false }
             if !playing(), usable(f) { file = f }
@@ -3795,11 +3795,19 @@ struct EventReplayView: View {
         }
         #endif
         let waited = file == nil && image == nil ? 5 : Self.wait
-        let got = await CameraEventMedia.fetch(camera: replay.camera, eventID: replay.event, clipURL: replay.clip,
+        #if os(tvOS)
+        // The Apple TV's picture of an event is the Mac Studio's (its alert keeps it where `cached` looks). Google is
+        // asked only for a clip, never for a snapshot: these cameras make none, and each ask was one of the ten
+        // camera commands the family has a minute, spent as the camera's live picture was starting.
+        let eventID: String? = nil
+        #else
+        let eventID = replay.event
+        #endif
+        let got = await CameraEventMedia.fetch(camera: replay.camera, eventID: eventID, clipURL: replay.clip,
                                                key: replay.key, timeout: waited)
         streaming?.cancel()
         guard !Task.isCancelled else {
-            #if os(iOS)
+            #if os(iOS) || os(tvOS)
             fromMac.cancel()
             #endif
             return
@@ -3809,7 +3817,7 @@ struct EventReplayView: View {
             // started over.
             if got.pathExtension == "mp4" { if !playing(), usable(got) { file = got } } else { await show(got) }
         }
-        #if os(iOS)
+        #if os(iOS) || os(tvOS)
         if playing() {
             fromMac.cancel()
         } else {
@@ -3817,6 +3825,8 @@ struct EventReplayView: View {
             _ = await withTaskCancellationHandler { await fromMac.value } onCancel: { fromMac.cancel() }
             guard !Task.isCancelled else { return }
         }
+        #endif
+        #if os(iOS)
         // The whole picture, when it has come meanwhile (asked of the Mac Studio above, or fetched by the alert's
         // own wake of the app): in the small one's place.
         if !playing(), let whole = CameraHistoryStore.has(replay.key, "jpg"), whole != kept { await show(whole) }
@@ -3888,6 +3898,32 @@ struct EventReplayView: View {
                    let whole = CameraHistoryStore.has(replay.key, "jpg") { await show(whole) }
             }
             if e.clip { return await CameraHistoryClient.keepClip(e) }
+        }
+        return nil
+    }
+    #endif
+
+    #if os(tvOS)
+    /// The Mac Studio's clip of the event, kept where the replay looks (`CameraEventMedia.folder`) and let go ten
+    /// minutes on. The Mac makes it about fourteen seconds after the event, and a pill is selected within a few: its
+    /// list is asked every three seconds until twenty-two after the event while the picture is up (once at least),
+    /// and the clip takes the picture's place when it comes. With nothing to show, once and no more, then live.
+    private func macClip() async -> URL? {
+        let until = min(replay.at, Date()).addingTimeInterval(22)
+        var round = 0, missed = 0
+        while round < 1 || (image != nil && Date() < until) {
+            if round > 0 { try? await Task.sleep(nanoseconds: 3_000_000_000) }
+            round += 1
+            guard !Task.isCancelled else { return nil }
+            let list = await CameraHistoryClient.events(camera: replay.camera, timeout: 3)
+            guard !Task.isCancelled else { return nil }
+            // Out of its reach: nothing to wait for.
+            if !CameraHistoryClient.reached {
+                missed += 1
+                if missed >= 2 { return nil }
+                continue
+            }
+            if let e = list.first(where: { $0.key == replay.key }), e.clip { return await CameraHistoryClient.tvClip(e) }
         }
         return nil
     }

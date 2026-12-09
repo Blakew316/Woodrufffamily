@@ -887,6 +887,14 @@ final class NestAlerts {
                 if made == nil { what = "none" }
                 if let made {
                     focus = made.focus; still = made.still; shown = made.file
+                    // The Apple TVs' own alert for it (the hub only), as soon as its picture is kept for them to fetch
+                    // (GET /event). They were told only after the push's small picture had been sized (dozens of
+                    // encodes) and the close-up cut, and showed it that much later than the phones' banner.
+                    if !quiet {
+                        race.toldTVs = true
+                        CameraShare.shared.noteEvent(key: short, camera: camera, name: body, title: title, focus: focus,
+                                                     event: event, clip: race.clip ?? clip, happened: happened)
+                    }
                     // A clip that came meanwhile goes in the push too.
                     if let later = race.clip, !later.isEmpty { c.userInfo["clip"] = later }
                     if let focus { c.userInfo["f"] = CameraEventMedia.focusText(focus) } else { c.userInfo["f"] = nil }
@@ -923,9 +931,10 @@ final class NestAlerts {
                 let cut = close.flatMap { CameraEventMedia.pixelSize($0) }.map { ", its close-up \($0.width)x\($0.height)" }
                     ?? (focus != nil ? ", on its subject" : "")
                 PushRelay.log.notice("picture for \(body, privacy: .public) \(again ? "updated " : "", privacy: .public)after \(waited, privacy: .public) s: \(got.map { race.text($0.source) } ?? "none (no picture from Google, the live stream or before)", privacy: .public)\(whole, privacy: .public)\(cut, privacy: .public)\(thumb.map { ", \($0.count) characters in the push" } ?? ", none in the push", privacy: .public)")
-                // The Apple TVs' own alert for it (the hub only; its picture is kept above for them to fetch), and the
-                // alert itself, here and on the iPhones.
-                if !quiet {
+                // The Apple TVs' alert for one with no picture at all (one with a picture was said above), and the alert
+                // itself, here and on the iPhones.
+                if !quiet, made == nil {
+                    race.toldTVs = true
                     CameraShare.shared.noteEvent(key: short, camera: camera, name: body, title: title, focus: focus,
                                                  event: event, clip: race.clip ?? clip, happened: happened)
                 }
@@ -968,8 +977,19 @@ final class NestAlerts {
                 }
                 return result
             }
+            // A picture slow to come (the camera's stream had stopped: two seconds and more) doesn't hold the Apple
+            // TVs' alert up: said to them now without one, and again with its picture when that's kept (they put it in
+            // its place).
+            let early: Task<Void, Never>? = quiet ? nil : Task {
+                try? await Task.sleep(nanoseconds: 700_000_000)
+                guard !Task.isCancelled, !race.toldTVs else { return }
+                race.toldTVs = true
+                CameraShare.shared.noteEvent(key: short, camera: camera, name: body, title: title, focus: nil,
+                                             event: event, clip: race.clip ?? clip, happened: happened)
+            }
             let got = await race.result(googleWait: googleWait, cap: Self.pictureWait, staleCap: Self.pictureWait, last: Self.pictureWait, atOnce: ring)
             let first = await show(got, again: false, toTVs: true)
+            early?.cancel()
             let shownAt = Date()
             // A better picture than the one it went out with, when one comes in the event's first twenty seconds: the
             // alert is updated with it. (Not waited for here: its message is acknowledged once the alert is out.) Then
@@ -1217,6 +1237,8 @@ private final class EventPicture {
     /// What still waits on it (its alert's wait for a better picture, and its clip for the camera's page): it's let go
     /// once none does (`NestAlerts.letGo`).
     var waiters = 1
+    /// The Apple TVs have been told of this alert (`CameraShare.noteEvent`).
+    var toldTVs = false
 
     init(camera: String, event: String?, clip: String?, key: String, happened: Date? = nil, title: String = "") {
         self.camera = camera; self.event = event; self.clip = clip.flatMap { $0.isEmpty ? nil : $0 }; self.key = key
