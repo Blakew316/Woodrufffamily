@@ -9,5 +9,9 @@ let package = Package(
         .target(name: "WoodruffKit"),
         // Fixtures: a few seconds of film in each layout the app's own player has to read (the Mac tests play them).
         .testTarget(name: "WoodruffKitTests", dependencies: ["WoodruffKit"], resources: [.copy("Fixtures")]),
+        // The rules that frame a camera alert's picture, on the apps' own file: App/Shared/SubjectCrop.swift is linked
+        // into this folder (the notification step compiles that file directly and can't use the kit, so the file
+        // can't move here; this way its numbers are tested as they ship).
+        .testTarget(name: "AlertPictureTests", dependencies: ["WoodruffKit"]),
     ]
 )

@@ -94,6 +94,43 @@ enum SubjectCrop {
         return r.width * r.height > iw * ih * 0.8 ? nil : r
     }
 
+    /// [focus] (a unit rectangle from the top left of a picture [width] by [height]) grown about its middle, in the
+    /// same shape, until its shorter side is [share] of the picture's shorter side, and kept inside the picture. The
+    /// close-up of somebody far off was cut 300 pixels across from a 1080p frame and enlarged more than twice: soft
+    /// however it was sharpened. A wider cut shows them a little smaller and clear.
+    static func widened(_ focus: CGRect, width: Int, height: Int, share: Double = 0.36) -> CGRect {
+        let w = Double(width), h = Double(height)
+        var fw = Double(focus.width) * w, fh = Double(focus.height) * h
+        guard w > 0, h > 0, fw > 0, fh > 0 else { return focus }
+        let least = min(w, h) * share
+        guard min(fw, fh) < least else { return focus }
+        let k = least / min(fw, fh)
+        fw = min(fw * k, w)
+        fh = min(fh * k, h)
+        let x = min(max(0, Double(focus.midX) * w - fw / 2), w - fw), y = min(max(0, Double(focus.midY) * h - fh / 2), h - fh)
+        return CGRect(x: x / w, y: y / h, width: fw / w, height: fh / h)
+    }
+
+    /// The 16:9 window of a picture [width] by [height] pixels that the Apple TV's alert card shows, in the picture's
+    /// pixels from its top left: on [focus] (a unit rectangle) with room around it, a little over twice its size;
+    /// never under [least] pixels across, so the card never enlarges it (a person across a yard, cut tight and
+    /// stretched, is a fog); never past the picture. With no focus, the picture's whole 16:9 middle. Nil when the
+    /// picture hasn't [least] pixels of 16:9 in it.
+    static func cardWindow(focus: CGRect?, width: Int, height: Int, least: Double = 960) -> CGRect? {
+        let w = Double(width), h = Double(height)
+        let most = min(w, h * 16 / 9)
+        guard most >= least else { return nil }
+        var across = most
+        if let focus {
+            let around = max(Double(focus.width) * w, Double(focus.height) * h * 16 / 9) * 2.2
+            across = min(most, max(least, around))
+        }
+        let down = across * 9 / 16
+        let midX = focus.map { Double($0.midX) * w } ?? w / 2, midY = focus.map { Double($0.midY) * h } ?? h / 2
+        let x = min(max(0, midX - across / 2), w - across), y = min(max(0, midY - down / 2), h - down)
+        return CGRect(x: x, y: y, width: across, height: down)
+    }
+
     /// Vision's box round what the alert is about (several of them together), in unit coordinates, bottom-left origin.
     private static func subjectBox(in image: CGImage, kind: Kind, moved: Moved?) -> CGRect? {
         let handler = VNImageRequestHandler(cgImage: image, options: [:])

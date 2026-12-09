@@ -1033,6 +1033,7 @@ struct CamerasView: View {
                     let p = project.trimmingCharacters(in: .whitespacesAndNewlines)
                     let d = doorbell.trimmingCharacters(in: .whitespacesAndNewlines)
                     try await hub.save({ try await $0.saveNest(["project": p, "doorbell": d]) }, on: fleet.hubClient())
+                    NestAlerts.shared.familySubscriptionSaved(d)
                     fleet.say("Nest Cameras", hub.s?.nest?.connected == true || p.isEmpty ? "Saved." : "Saved. Press Connect Cameras… to sign in.")
                 }) { Text("Save") }
                     // Not before the TVs' settings are read: the fields would still be blank, and saving blanks

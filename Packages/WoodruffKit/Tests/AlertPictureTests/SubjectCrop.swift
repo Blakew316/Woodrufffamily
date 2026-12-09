@@ -1,0 +1,1 @@
+../../../../App/Shared/SubjectCrop.swift

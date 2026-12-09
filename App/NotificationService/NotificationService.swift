@@ -40,6 +40,12 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
     /// And when it already has the Mac's small picture. (Away from home the Mac Studio's full picture can't be reached
     /// at all, and every alert was held four seconds for it.)
     private static let quick: TimeInterval = 2
+    /// And for the same alert again (the Mac Studio's quiet update of it with a better picture): the first one stays
+    /// on screen meanwhile, so nobody waits, and in two seconds the update often went out with the push's small
+    /// picture in a sharp one's place.
+    private static let again: TimeInterval = 6
+    /// The alert's id, for the note of what picture it went out with.
+    private var noteKey: String?
 
     override func didReceive(_ request: UNNotificationRequest, withContentHandler contentHandler: @escaping (UNNotificationContent) -> Void) {
         let c = (request.content.mutableCopy() as? UNMutableNotificationContent) ?? UNMutableNotificationContent()
@@ -76,6 +82,7 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
         // camera alerts are), passive for one the Mac made quiet.
         // The app doesn't show its own copy of this alert now, whatever happens to this one.
         CameraEventMedia.notePushKey(key)
+        lock.lock(); noteKey = key; lock.unlock()
         let macFocus = CameraEventMedia.focus(text("f"))
         // How far into Google's clip the Mac's picture of the event is from, when it's a frame of the clip.
         let clipTime = text("t").flatMap { Double($0) }
@@ -99,7 +106,7 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
         }
         // The hard stop: the alert goes with what it has. Set before anything is written to the shared container, so a
         // write held up there can't hold the alert back.
-        let wait = hasPicture ? Self.quick : Self.budget
+        let wait = repeated ? Self.again : hasPicture ? Self.quick : Self.budget
         let deadline = Date().addingTimeInterval(wait)
         DispatchQueue.global().asyncAfter(deadline: .now() + wait + 1) { [weak self] in self?.finish() }
         // The widgets' line has the event at once, dated when it happened (they reload when the alert is shown), and the
@@ -220,6 +227,13 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
             // on this iPhone when it's recent, as the Mac itself does when nothing better comes.
             if !self.hasPicture, let latest = Self.latestPicture(camera: camera), let a = CameraEventMedia.attachment(latest) {
                 self.set([a], "The camera’s latest picture attached", source: "the camera’s latest picture")
+            }
+            // The same alert again and nothing better came for it (the Mac Studio out of reach these seconds): the
+            // picture the first one had stays, not the push's small one in its place.
+            if repeated, macClose == nil, got == nil, let first = CameraEventMedia.firstAlertPicture(key),
+               let a = CameraEventMedia.attachment(first) {
+                self.set([a], "The first alert’s picture kept", source: "the first alert’s picture",
+                         cut: first.lastPathComponent != "\(key).jpg")
             }
             CameraEventMedia.keepAlertPicture(alertPicture, jpeg: thumbStill, key: key, replacing: repeated)
             self.finish()
@@ -345,9 +359,10 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
         guard handler != nil, content != nil, !finishing else { lock.unlock(); return }
         finishing = true
         let c = content, note = what, line = widget, still = betterStill, stillAt = betterStillAt
-        let alert = entry, picture = source, close = cut
+        let alert = entry, picture = source, close = cut, key = noteKey
         lock.unlock()
         let pictured = !(c?.attachments.isEmpty ?? true)
+        if noting, let key { CameraEventMedia.noteAlertPicture(key, small: !pictured || picture.hasSuffix("small picture")) }
         if let line { Self.updateWidgets(line, still: still, takenAt: stillAt) }
         if noting { CameraEventMedia.noteLastPush(note) }
         // Its line in the family's log, which the app passes on.

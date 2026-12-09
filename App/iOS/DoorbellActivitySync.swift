@@ -73,12 +73,27 @@ final class DoorbellActivitySync {
             MainActor.assumeIsolated { DoorbellActivitySync.shared.release(id) }
         }
         if hold != .invalid { holds[id] = hold }
+        // The doorbell's kept picture as it is now (the push's small one, which the alert's step saves at once).
+        let camera = a.attributes.camera, rang = a.content.state.at
+        let first = PhoneWidgetShare.loadCameras().first { $0.id == camera }?.at
         Task { @MainActor in
             let me = DoorbellActivitySync.shared
+            var seen = first, redrawn = 0
             // A second at a time: while the app is in front there's time enough; in the background, iOS gives about
             // half a minute.
             while Date() < until, me.holds[id] != nil, UIApplication.shared.backgroundTimeRemaining > 10 {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
+                // A better picture of the ring has been kept since (the alert's full one about two seconds in, the
+                // Mac Studio's better one after it): the activity is drawn again with it, up to three times, with no
+                // sound and its end as the push set it. It kept the push's small picture for its whole minute.
+                if redrawn < 3, !me.replaced.contains(id),
+                   let at = PhoneWidgetShare.loadCameras().first(where: { $0.id == camera })?.at, at != seen,
+                   at >= rang.addingTimeInterval(-5) {
+                    seen = at
+                    redrawn += 1
+                    await a.update(ActivityContent(state: DoorbellAttributes.ContentState(at: rang, thumb: nil, rev: redrawn),
+                                                   staleDate: a.content.staleDate))
+                }
             }
             if !me.replaced.contains(id) { await a.end(nil, dismissalPolicy: until > Date() ? .after(until) : .immediate) }
             me.finishing.remove(id)

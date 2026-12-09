@@ -18,6 +18,13 @@ enum NetworkExhaustion {
     static let restartAfter: TimeInterval = 120
     static let refusalsAtLeast = 4
     private static let restartedKey = "network.exhaustion.restartedAt"
+    private static let restartsKey = "network.exhaustion.restarts"
+
+    /// Said in Needs Attention while this copy of the app has no connections left.
+    static var problem: String? {
+        guard since != nil, refusals >= refusalsAtLeast else { return nil }
+        return "This Mac’s Woodruff has run out of network connections: no camera pictures or alerts from it meanwhile. It starts itself again."
+    }
 
     /// Something went through: the network is there.
     static func worked() {
@@ -37,9 +44,14 @@ enum NetworkExhaustion {
         }
         refusals += 1
         guard let first = since, refusals >= refusalsAtLeast, now.timeIntervalSince(first) >= restartAfter else { return }
-        let last = UserDefaults.standard.double(forKey: restartedKey)
-        guard now.timeIntervalSince1970 - last > 3600 else { return }
-        UserDefaults.standard.set(now.timeIntervalSince1970, forKey: restartedKey)
+        // At most three times in an hour, a quarter of an hour apart. (Once an hour: a Mac that ran out again ten
+        // minutes after starting again sent no alert, and had no camera picture, for the fifty minutes after.)
+        let t = now.timeIntervalSince1970
+        let before = (UserDefaults.standard.array(forKey: restartsKey) as? [Double] ?? [UserDefaults.standard.double(forKey: restartedKey)])
+            .filter { $0 > 0 && t - $0 < 3600 }
+        guard before.count < 3, before.allSatisfy({ t - $0 >= 900 }) else { return }
+        UserDefaults.standard.set(before + [t], forKey: restartsKey)
+        UserDefaults.standard.set(t, forKey: restartedKey)
         log.error("No network connections for \(Int(now.timeIntervalSince(first)), privacy: .public) s (\(refusals, privacy: .public) refused): the app starts again")
         restart()
     }

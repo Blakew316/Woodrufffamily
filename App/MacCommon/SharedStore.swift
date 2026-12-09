@@ -97,7 +97,7 @@ enum MacCameraShare {
     /// [takenAt]: when [jpeg] was taken, when it wasn't just now (the camera's kept picture an alert went with): the
     /// widget says that time, and a picture older than the one it has is never put in its place.
     @discardableResult
-    static func save(id: String, name: String, doorbell: Bool, jpeg: Data? = nil, event: String? = nil, takenAt: Date? = nil) -> Bool {
+    static func save(id: String, name: String, doorbell: Bool, jpeg: Data? = nil, event: String? = nil, eventAt: Date? = nil, takenAt: Date? = nil) -> Bool {
         guard let defaults = SharedStore.defaults else { return false }
         var all = load()
         var line = all.first { $0.id == id } ?? Line(id: id, name: name, doorbell: doorbell)
@@ -112,7 +112,9 @@ enum MacCameraShare {
         }
         if let event {
             line.event = event
-            line.eventAt = Date()
+            // When it happened, as Google says (never later than now): an event Google told of minutes late was
+            // tagged as happening that minute.
+            line.eventAt = min(eventAt ?? Date(), Date())
         }
         all.removeAll { $0.id == id }
         all.append(line)

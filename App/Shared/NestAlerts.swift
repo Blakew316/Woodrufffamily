@@ -45,6 +45,10 @@ final class NestAlerts {
     private var wakeWatch: NSObjectProtocol?
     #endif
     private var own: String?
+    /// The family's subscription [own] was made from. One changed since (on the Nest Cameras page, or on another device
+    /// through the settings that travel) has this device's own made again from it: it kept the old one for good, and
+    /// heard nothing once that one's topic was gone.
+    private var ownFor: String?
     /// How many messages the last listen brought (the next is made at once after one that brought any).
     private var lastPullBrought = 0
     /// When a listen last worked (the Mac's watchdog checks this).
@@ -111,13 +115,28 @@ final class NestAlerts {
     private weak var fleet: Fleet?
     /// When the event being posted happened (Google's timestamp), for Settings' Last Camera Event.
     private var eventHappened: Date?
+    /// The family listens on one of Google's own topics, which Google stopped sending camera events to on 30 November
+    /// 2026 (said in Needs Attention).
+    private(set) var onGooglesTopic = false
 
     private func flag(_ k: String, _ d: Bool) -> Bool { UserDefaults.standard.object(forKey: k) as? Bool ?? d }
+
+    /// The listener's own connections to Google, not the app's shared ones: replaced whenever a listen may be going
+    /// down one that died (a network change can leave one stalled: every listen then timed out, sixty-five seconds
+    /// each, with "On" said and nothing heard, until the watchdog's look a quarter of an hour on).
+    private var session = URLSession(configuration: .ephemeral)
+
+    /// New connections for what's asked from now on; what's in flight on the old ones (an acknowledgement) finishes.
+    private func freshConnections() {
+        session.finishTasksAndInvalidate()
+        session = URLSession(configuration: .ephemeral)
+    }
 
     /// The Mac's watchdog: listening again from scratch (a new subscription look-up, a new loop).
     func restartListening() {
         loop?.cancel(); loop = nil
         own = nil
+        freshConnections()
         if let fleet { start(fleet) }
     }
 
@@ -153,6 +172,7 @@ final class NestAlerts {
     func listenNow() {
         guard loop != nil, let fleet else { return }
         loop?.cancel(); loop = nil
+        freshConnections()
         start(fleet)
     }
 
@@ -219,9 +239,14 @@ final class NestAlerts {
             #if os(macOS)
             // One down a connection that died ends the same way (a network change can leave one stalled, every listen
             // then timing out with "On" said and nothing heard). So while no listen brings an answer, Google is asked
-            // for this device's subscription every few minutes: a quick look, answered at once when Google is there
-            // (`lastAnswer`, which the watchdog checks).
-            if !answered(within: 240), let own { _ = try? await call("GET", own) }
+            // for this device's subscription when nothing has answered for a minute and a half: a quick look, answered
+            // at once when Google is there (`lastAnswer`, which the watchdog checks). No answer in six seconds: the
+            // connection is taken for dead, and the next listen goes down a new one. (It was asked after four minutes,
+            // waited thirty seconds for, and the dead connection was kept whatever came of it.)
+            if !answered(within: 90), let own, (try? await call("GET", own, within: 6)) == nil, !Task.isCancelled {
+                PushRelay.log.notice("camera listener: no answer from Google on this connection: listening down a new one")
+                freshConnections()
+            }
             if Task.isCancelled { return false }
             status = answered(within: 600) ? "On" : "No answer from Google"
             #else
@@ -232,6 +257,10 @@ final class NestAlerts {
         } catch {
             // Called off to listen again at once (`listenNow`): nothing went wrong.
             if Task.isCancelled { return false }
+            #if os(macOS)
+            // (macOS giving this app no more connections is counted here too: the app then starts itself again.)
+            NetworkExhaustion.failed(error)
+            #endif
             status = error.localizedDescription
             // The subscription went away (unused a day): make it again next time.
             if error.localizedDescription.contains("NOT_FOUND") { own = nil }
@@ -290,9 +319,14 @@ final class NestAlerts {
 
     /// This device's own subscription beside the family's (the TVs' one, set in Accounts → Nest Cameras).
     private func subscription() async throws -> String {
-        if let own { return own }
         var shared = Keychain.get("nest.subscription") ?? ""
-        if shared.isEmpty, let s = try? await fleet?.hubClient()?.settings(), let d = s.nest?.doorbell, !d.isEmpty {
+        if let own {
+            if shared.isEmpty || ownFor == nil || ownFor == shared { return own }
+            PushRelay.log.notice("camera listener: the family's subscription changed: this device's own is made again from it")
+            _ = try? await call("DELETE", own, within: 6)
+            self.own = nil
+        }
+        if shared.isEmpty, let d = await familysOnTheTVs() {
             shared = d
             Keychain.set(d, for: "nest.subscription")
         }
@@ -308,7 +342,19 @@ final class NestAlerts {
         let suffix = "-iphone-\(device)"
         #endif
         let name = "projects/\(project)/subscriptions/\(id.prefix(255 - suffix.count))\(suffix)"
-        let topic = (try await call("GET", shared))["topic"] as? String ?? ""
+        let topic: String
+        do {
+            topic = (try await call("GET", shared))["topic"] as? String ?? ""
+        } catch {
+            // Google can't find the family's: the TVs may have another by now (changed on a TV, or on a device whose
+            // settings never reached this one). Asked once: the same name again is the old error.
+            guard error.localizedDescription.contains("NOT_FOUND"), !Task.isCancelled,
+                  let d = await familysOnTheTVs(), d != shared else { throw error }
+            PushRelay.log.notice("camera listener: the family's subscription is gone; the TVs have another, taken")
+            Keychain.set(d, for: "nest.subscription")
+            return try await subscription()
+        }
+        onGooglesTopic = topic.hasPrefix("projects/sdm-prod/topics/")
         guard !topic.isEmpty else { throw OAuthRelay.Failure.refused("The family’s doorbell subscription has no topic.") }
         let made: [String: Any] = [
             "topic": topic, "ackDeadlineSeconds": Self.ackDeadline, "messageRetentionDuration": Self.retention,
@@ -344,7 +390,22 @@ final class NestAlerts {
             }
         }
         own = name
+        ownFor = shared
         return name
+    }
+
+    /// The family's subscription as the TVs have it now; nil when no TV answers or none is set there.
+    private func familysOnTheTVs() async -> String? {
+        guard let s = try? await fleet?.hubClient()?.settings(), let d = s.nest?.doorbell, !d.isEmpty else { return nil }
+        return d
+    }
+
+    /// The family's subscription was saved on the Nest Cameras page: kept here too, and listened on from now (this
+    /// device's own is made again from it at the next listen).
+    func familySubscriptionSaved(_ name: String) {
+        guard !name.isEmpty, Keychain.get("nest.subscription") != name else { return }
+        Keychain.set(name, for: "nest.subscription")
+        listenNow()
     }
 
     /// How long this device's subscription keeps a message it hasn't taken: an hour, so a device that was off a while
@@ -361,15 +422,17 @@ final class NestAlerts {
         return Double(String(s.dropLast()))
     }
 
-    private func call(_ method: String, _ path: String, _ body: [String: Any]? = nil, timeout: Double = 20, retried: Bool = false) async throws -> [String: Any] {
-        var r = URLRequest(url: URL(string: Self.pubsub + path)!, timeoutInterval: timeout + 10)
+    /// [within]: the request's whole time-out, when it isn't [timeout] and ten seconds more.
+    private func call(_ method: String, _ path: String, _ body: [String: Any]? = nil, timeout: Double = 20, within: Double? = nil,
+                      retried: Bool = false) async throws -> [String: Any] {
+        var r = URLRequest(url: URL(string: Self.pubsub + path)!, timeoutInterval: within ?? timeout + 10)
         r.httpMethod = method
         r.setValue("Bearer \(try await NestCameras.shared.accessToken())", forHTTPHeaderField: "Authorization")
         if let body {
             r.setValue("application/json", forHTTPHeaderField: "Content-Type")
             r.httpBody = try JSONSerialization.data(withJSONObject: body)
         }
-        let (d, resp) = try await URLSession.shared.data(for: r)
+        let (d, resp) = try await session.data(for: r)
         // Google answered (whatever it said: the way to it works).
         lastAnswer = Date()
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -382,7 +445,7 @@ final class NestAlerts {
             // ask again, rather than failing every listen until the kept one's time is up.
             if code == 401, !retried {
                 Keychain.set(nil, for: "nest.access")
-                return try await call(method, path, body, timeout: timeout, retried: true)
+                return try await call(method, path, body, timeout: timeout, within: within, retried: true)
             }
             let e = json["error"] as? [String: Any]
             let status = e?["status"] as? String ?? "\(code)"
@@ -665,7 +728,9 @@ final class NestAlerts {
         let hold = AlertHold()
         return Task {
             defer { hold.end() }
-            if !quiet { try? await Task.sleep(nanoseconds: UInt64(Self.pushWait * 1_000_000_000)) }
+            // (Not on an iPhone Apple has given no push address: no push can come for it, and every alert waited
+            // the eight seconds for one. A push that comes after all takes this alert's place quietly.)
+            if !quiet, PushRelay.shared.registered { try? await Task.sleep(nanoseconds: UInt64(Self.pushWait * 1_000_000_000)) }
             let shown = await Self.alreadyShown(id: id, key: short)
             // The visit's clip, when it came in a later message meanwhile (a ring's comes a few seconds after it, and
             // without it a doorbell that makes no snapshots had no picture): fetched now, and replayed when it's opened.
@@ -786,7 +851,7 @@ final class NestAlerts {
         let macCam = NestCameras.shared.cameras.first { $0.id == camera }
         let macTag = title.localizedCaseInsensitiveContains("person") ? "Person"
             : title.localizedCaseInsensitiveContains("motion") ? "Motion" : title.localizedCaseInsensitiveContains("ring") || title.localizedCaseInsensitiveContains("door") ? "Ring" : "Event"
-        if !quiet, MacCameraShare.save(id: camera, name: macCam?.name ?? body, doorbell: macCam?.doorbell ?? false, event: macTag) {
+        if !quiet, MacCameraShare.save(id: camera, name: macCam?.name ?? body, doorbell: macCam?.doorbell ?? false, event: macTag, eventAt: happened) {
             WidgetCenter.shared.reloadTimelines(ofKind: MacCameraShare.kind); WidgetCenter.shared.reloadTimelines(ofKind: "com.woodruff.family.widget.tvs")
         }
         // Apple's object detector, where this Mac has it, ready before the picture is picked: it finds the person
@@ -794,8 +859,15 @@ final class NestAlerts {
         if VehicleWatch.watchesHere { VehicleDetector.shared.prepare() }
         let race = EventPicture(camera: camera, event: event, clip: clip, key: short, happened: happened, title: title)
         if let session { racing[session] = race }
-        race.start(given: picture)
-        let googleWait: Double = EventPicture.googleGives(camera) ? Self.pictureWait : 0
+        // Google sent this event's message a second time (this Mac couldn't get its alert out the first): the picture
+        // kept for it then, which is the moment, not a frame of the stream a minute or two on (an empty drive).
+        var given = picture
+        if given == nil, let happened, Date().timeIntervalSince(happened) > 12, let kept = CameraEventMedia.eventImage(short) { given = kept }
+        race.start(given: given)
+        // A ring is answered now: the first picture in hand goes with it (somebody is standing at the door in any of
+        // them), and a better one takes its place after. It waited up to two seconds for Google's or the moment's.
+        let ring = macTag == "Ring"
+        let googleWait: Double = !ring && EventPicture.googleGives(camera) ? Self.pictureWait : 0
         return Task { [weak self] in
             /// The alert with [got] as its picture, shown here and sent on: what its picture is, whether it's cut close
             /// on who or what was seen, and its push to the iPhones, still going (nil when none went). [again]: the same
@@ -850,6 +922,14 @@ final class NestAlerts {
                 if made == nil { what = "none" }
                 if let made {
                     focus = made.focus; still = made.still; shown = made.file
+                    // The Apple TVs' own alert for it (the hub only), as soon as its picture is kept for them to fetch
+                    // (GET /event). They were told only after the push's small picture had been sized (dozens of
+                    // encodes) and the close-up cut, and showed it that much later than the phones' banner.
+                    if !quiet {
+                        race.toldTVs = true
+                        CameraShare.shared.noteEvent(key: short, camera: camera, name: body, title: title, focus: focus,
+                                                     event: event, clip: race.clip ?? clip, happened: happened)
+                    }
                     // A clip that came meanwhile goes in the push too.
                     if let later = race.clip, !later.isEmpty { c.userInfo["clip"] = later }
                     if let focus { c.userInfo["f"] = CameraEventMedia.focusText(focus) } else { c.userInfo["f"] = nil }
@@ -876,7 +956,7 @@ final class NestAlerts {
                 // the iPhones fetch it for theirs (the camera share's GET /close).
                 var close: URL?
                 if let shown {
-                    if let focus { close = await CameraEventMedia.closeUp(shown, focus: focus) }
+                    if let focus { close = await CameraEventMedia.closeUp(shown, focus: focus, image: made?.image) }
                     if let a = CameraEventMedia.attachment(close ?? shown) { c.attachments = [a] }
                 }
                 // In the log: what the picture is, how large, and how large the close-up cut from it (a small one is a
@@ -886,20 +966,25 @@ final class NestAlerts {
                 let cut = close.flatMap { CameraEventMedia.pixelSize($0) }.map { ", its close-up \($0.width)x\($0.height)" }
                     ?? (focus != nil ? ", on its subject" : "")
                 PushRelay.log.notice("picture for \(body, privacy: .public) \(again ? "updated " : "", privacy: .public)after \(waited, privacy: .public) s: \(got.map { race.text($0.source) } ?? "none (no picture from Google, the live stream or before)", privacy: .public)\(whole, privacy: .public)\(cut, privacy: .public)\(thumb.map { ", \($0.count) characters in the push" } ?? ", none in the push", privacy: .public)")
-                // The Apple TVs' own alert for it (the hub only; its picture is kept above for them to fetch), and the
-                // alert itself, here and on the iPhones.
-                if !quiet {
+                // The Apple TVs' alert for one with no picture at all (one with a picture was said above), and the alert
+                // itself, here and on the iPhones.
+                if !quiet, made == nil {
+                    race.toldTVs = true
                     CameraShare.shared.noteEvent(key: short, camera: camera, name: body, title: title, focus: focus,
                                                  event: event, clip: race.clip ?? clip, happened: happened)
                 }
                 self?.quietIfStale(c, happened: happened)
                 // (Its push, retries and all, goes on after this returns: the alert counts as sent once it has gone.)
                 let pushing = Notifier.deliver(c, id: id)
-                // The Google TVs' and the LG's card for it: its close-up, else the whole picture (the hub only).
+                // The Google TVs' and the LG's card for it: its close-up, else the whole picture (the hub only). With how
+                // good a picture it is (`rank`: a better one that follows takes its place on their cards, and the same
+                // one passed on by a linked TV doesn't) and when it was taken (a kept still is said to be one).
                 if toTVs, !quiet, let forTVs = close ?? shown {
                     let kind = CameraEventMedia.alertKind(title)
                     TVCameraPicture.send(camera: camera, name: body, kind: kind == "event" ? "motion" : kind, event: event,
-                                         session: eventSession, at: happened ?? received, cropped: close != nil, file: forTVs)
+                                         session: eventSession, at: happened ?? received, cropped: close != nil, file: forTVs,
+                                         rank: TVCameraPicture.rank(source: got?.source.rawValue, cropped: close != nil),
+                                         taken: keptAt ?? happened ?? received)
                 }
                 let result = (picture: what, cut: close != nil, push: pushing)
                 guard !quiet else { return result }
@@ -931,8 +1016,19 @@ final class NestAlerts {
                 }
                 return result
             }
-            let got = await race.result(googleWait: googleWait, cap: Self.pictureWait, staleCap: Self.pictureWait, last: Self.pictureWait)
+            // A picture slow to come (the camera's stream had stopped: two seconds and more) doesn't hold the Apple
+            // TVs' alert up: said to them now without one, and again with its picture when that's kept (they put it in
+            // its place).
+            let early: Task<Void, Never>? = quiet ? nil : Task {
+                try? await Task.sleep(nanoseconds: 700_000_000)
+                guard !Task.isCancelled, !race.toldTVs else { return }
+                race.toldTVs = true
+                CameraShare.shared.noteEvent(key: short, camera: camera, name: body, title: title, focus: nil,
+                                             event: event, clip: race.clip ?? clip, happened: happened)
+            }
+            let got = await race.result(googleWait: googleWait, cap: Self.pictureWait, staleCap: Self.pictureWait, last: Self.pictureWait, atOnce: ring)
             let first = await show(got, again: false, toTVs: true)
+            early?.cancel()
             let shownAt = Date()
             // A better picture than the one it went out with, when one comes in the event's first twenty seconds: the
             // alert is updated with it. (Not waited for here: its message is acknowledged once the alert is out.) Then
@@ -941,7 +1037,7 @@ final class NestAlerts {
                 var line = CameraEventMedia.alertLine(camera: body, title: title, happened: happened, shown: shownAt,
                                                       picture: first?.picture ?? "none", cut: first?.cut ?? false)
                 if let better = await race.better(than: got?.source, until: received.addingTimeInterval(20)),
-                   let then = await show(better, again: true, toTVs: first?.picture == "none") {
+                   let then = await show(better, again: true, toTVs: true) {
                     let after = happened.map { String(format: " %.1f s after it happened", Date().timeIntervalSince($0)) } ?? ""
                     line += "; a better one\(after): \(then.picture), \(then.cut ? "close on its subject" : "whole")"
                 }
@@ -1180,6 +1276,8 @@ private final class EventPicture {
     /// What still waits on it (its alert's wait for a better picture, and its clip for the camera's page): it's let go
     /// once none does (`NestAlerts.letGo`).
     var waiters = 1
+    /// The Apple TVs have been told of this alert (`CameraShare.noteEvent`).
+    var toldTVs = false
 
     init(camera: String, event: String?, clip: String?, key: String, happened: Date? = nil, title: String = "") {
         self.camera = camera; self.event = event; self.clip = clip.flatMap { $0.isEmpty ? nil : $0 }; self.key = key
@@ -1338,11 +1436,13 @@ private final class EventPicture {
     /// with nothing at all by [cap], the camera's latest picture if it's from the last half minute, and by [staleCap]
     /// whatever its age (an older one shows an earlier moment, while the stream started for this, or Google's clip a few
     /// seconds behind the event, can still bring this one); nil only when there's still nothing after [last] seconds.
-    func result(googleWait: Double, cap: Double, staleCap: Double, last: Double) async -> (file: URL, source: Source)? {
+    /// [atOnce] (a ring): the first picture there is, whatever it's of, without waiting for a better.
+    func result(googleWait: Double, cap: Double, staleCap: Double, last: Double, atOnce: Bool = false) async -> (file: URL, source: Source)? {
         let t0 = Date()
         while true {
             let waited = Date().timeIntervalSince(t0)
             if let b = best {
+                if atOnce { return b }
                 // The moment it happened is still being picked: a frame of the stream now waits for it.
                 let picking = findingMoment && b.source.rawValue > Source.moment.rawValue && waited < cap
                 if b.source.rawValue <= Source.google.rawValue || ((googleBusy == 0 || waited >= googleWait) && !picking) { return b }

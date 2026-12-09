@@ -426,8 +426,11 @@ final class PushRelay {
                 g.addTask {
                     var env = t.env == "production" ? "production" : "development"
                     var key = auth
+                    let began = Date()
                     // (Each post is made only while no newer send of this alert has begun: `superseded`.)
-                    var (code, reason) = await self.post(message, token: t, env: env, id: id, auth: key, n: n)
+                    // Five seconds for the first: Apple answers in well under one, and a post down a connection that
+                    // had died held the alert the full twenty.
+                    var (code, reason) = await self.post(message, token: t, env: env, id: id, auth: key, n: n, timeout: 5)
                     // The signed key ran out, or Apple didn't take it: signed afresh (once, however many iPhones it
                     // turned down) and sent again.
                     if code == 403, reason == "ExpiredProviderToken" || reason == "InvalidProviderToken",
@@ -435,17 +438,16 @@ final class PushRelay {
                         key = fresh
                         (code, reason) = await self.post(message, token: t, env: env, id: id, auth: key, n: n)
                     }
-                    // It didn't get to Apple, or Apple was busy: once more a second later (the same alert: a second
-                    // copy replaces the first).
-                    if code == 0 || code == 429 || code >= 500 {
-                        try? await Task.sleep(nanoseconds: 1_000_000_000)
-                        (code, reason) = await self.post(message, token: t, env: env, id: id, auth: key, n: n)
-                    }
-                    // Still not to Apple at all (this Mac's internet out for a moment): twice more, 5 and then 20
-                    // seconds on, rather than the iPhones never getting it.
-                    for wait: UInt64 in [5, 20] where code == 0 {
-                        try? await Task.sleep(nanoseconds: wait * 1_000_000_000)
-                        (code, reason) = await self.post(message, token: t, env: env, id: id, auth: key, n: n)
+                    // It didn't get to Apple, or Apple was busy: again a second later, then every ten seconds until
+                    // a hundred after the first (the same alert: a second copy replaces the first), each down new
+                    // connections. That ends inside the two minutes Google waits for the alert's message to be
+                    // acknowledged, so it still sounds. (It was tried four times, the last at twenty-six seconds: an
+                    // outage longer than that left the alert to Google's own second sending, two minutes on and silent.)
+                    var pause: Double = 1
+                    while code == 0 || code == 429 || code >= 500, Date().timeIntervalSince(began) + pause + 10 <= 100 {
+                        try? await Task.sleep(nanoseconds: UInt64(pause * 1_000_000_000))
+                        (code, reason) = await self.post(message, token: t, env: env, id: id, auth: key, n: n, timeout: 10)
+                        pause = 10
                     }
                     var moved = false
                     // An address for the other service (an iPhone that signed up with the wrong one): try that one, and keep it.
@@ -652,11 +654,11 @@ final class PushRelay {
     /// the alerts', for the doorbell's Live Activity or the camera widgets. [n]: the alert's send it's part of: not made
     /// (`dropped`) once a newer send of the same alert has begun.
     private func post(_ data: Data, token t: Token, env: String, id: String, auth: String, liveActivity: String? = nil,
-                      widgets: String? = nil, n: Int? = nil) async -> (Int, String) {
+                      widgets: String? = nil, n: Int? = nil, timeout: TimeInterval = 20) async -> (Int, String) {
         if superseded(id, n) { return (Self.dropped, "left to a newer send of it") }
         let host = env == "production" ? "api.push.apple.com" : "api.sandbox.push.apple.com"
         guard let url = URL(string: "https://\(host)/3/device/\(liveActivity ?? widgets ?? t.token)") else { return (0, "bad address") }
-        var r = URLRequest(url: url, timeoutInterval: 20)
+        var r = URLRequest(url: url, timeoutInterval: timeout)
         r.httpMethod = "POST"
         r.httpBody = data
         r.setValue("bearer \(auth)", forHTTPHeaderField: "authorization")
@@ -680,13 +682,31 @@ final class PushRelay {
         let now = Int(Date().timeIntervalSince1970)
         r.setValue(widgets != nil ? "0" : liveActivity != nil ? String(now + 120) : String(now + 3600), forHTTPHeaderField: "apns-expiration")
         do {
-            let (d, resp) = try await URLSession.shared.data(for: r)
+            let (d, resp) = try await apple.data(for: r)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             if code == 200 { return (200, "OK") }
             return (code, ((try? JSONSerialization.jsonObject(with: d)) as? [String: Any])?["reason"] as? String ?? "\(code)")
         } catch {
+            // The next one goes down new connections: tried again on the same ones, it could go down the dead one.
+            freshApple()
+            #if os(macOS)
+            NetworkExhaustion.failed(error)
+            #endif
             return (0, error.localizedDescription)
         }
+    }
+
+    /// The pushes' own connections to Apple (not the app's shared ones), and when they were made.
+    @ObservationIgnored private var apple = URLSession(configuration: .ephemeral)
+    @ObservationIgnored private var appleMade = Date()
+
+    /// New connections to Apple for the pushes from now on (what's in flight on the old ones finishes). Once for a
+    /// failure, however many iPhones' posts it was.
+    private func freshApple() {
+        guard Date().timeIntervalSince(appleMade) > 2 else { return }
+        apple.finishTasksAndInvalidate()
+        apple = URLSession(configuration: .ephemeral)
+        appleMade = Date()
     }
 
     /// "3 s after it happened", "4 min 10 s after it happened".
@@ -906,8 +926,12 @@ final class PushAppDelegate: NSObject, UIApplicationDelegate {
             return
         }
         let done = WakeDone(completionHandler)
+        let focus = CameraEventMedia.focus(userInfo["f"] as? String)
         let work = Task {
+            // The alert's own picture too, when it went out with only the push's small one.
+            async let sharp: Void = AlertSharpen.run(key: key, focus: focus)
             let kept = await CameraHistoryStore.keepArriving(camera: camera, key: key)
+            await sharp
             // The alert's line in the family's log (its notification step noted it here for the app).
             await MainActor.run { Diagnostics.shared.takeExtensionAlerts() }
             done.call(kept ? .newData : .noData)
@@ -928,6 +952,47 @@ final class PushAppDelegate: NSObject, UIApplicationDelegate {
 }
 
 #if os(iOS)
+/// An alert that went out with only the push's small picture (this iPhone had no network yet when its notification
+/// step asked the Mac Studio, or the Mac was slow to answer) gets the Mac's close-up, or its whole picture, when that
+/// can be had in the seconds after: in the alert's place, quietly, and only while the alert is still in the list (one
+/// opened or cleared doesn't come back). It stayed a picture 280 pixels across for good.
+enum AlertSharpen {
+    static func run(key: String, focus: CGRect?) async {
+        // The step first: it says what its alert went out with (it has three seconds, seven for an update). Before
+        // that the alert isn't in the list, and its own delivery would land second with the small picture.
+        let began = Date(), noted = Date().addingTimeInterval(9)
+        var small: Bool?
+        while Date() < noted, !Task.isCancelled {
+            small = CameraEventMedia.alertWentSmall(key)
+            if small != nil { break }
+            try? await Task.sleep(nanoseconds: 300_000_000)
+        }
+        guard small == true else { return }
+        let deadline = Date().addingTimeInterval(12)
+        var file = await CameraEventMedia.fromMac(key: key, deadline: deadline, close: true)?.file
+        var what = "the Mac’s close-up"
+        if file == nil, !Task.isCancelled, let whole = await CameraEventMedia.fromMac(key: key, deadline: deadline)?.file {
+            file = whole
+            what = "the Mac’s full picture"
+            if let focus, let cut = await CameraEventMedia.closeUp(whole, focus: focus) { file = cut; what += ", close on its subject" }
+        }
+        guard let file, !Task.isCancelled else { return }
+        let center = UNUserNotificationCenter.current()
+        let id = "nest-" + key
+        // (Not one a later push has since given a full picture.)
+        guard let shown = await center.deliveredNotifications().first(where: { $0.request.identifier == id }),
+              CameraEventMedia.alertWentSmall(key) == true,
+              let c = shown.request.content.mutableCopy() as? UNMutableNotificationContent,
+              let a = CameraEventMedia.attachment(file) else { return }
+        c.attachments = [a]
+        c.sound = nil
+        c.interruptionLevel = .passive
+        guard (try? await center.add(UNNotificationRequest(identifier: id, content: c, trigger: nil))) != nil else { return }
+        CameraEventMedia.noteAlertPicture(key, small: false)
+        CameraEventMedia.noteAlertLine("\(c.body): the alert’s small picture replaced by \(what) " + String(format: "%.1f s after it arrived", Date().timeIntervalSince(began)))
+    }
+}
+
 /// iOS is told once that a background wake's work is over, whichever of the work and its time limit ends first.
 private final class WakeDone: @unchecked Sendable {
     private let lock = NSLock()
