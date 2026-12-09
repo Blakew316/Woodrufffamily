@@ -80,7 +80,8 @@ enum MacTalkCheck {
 
     /// An offer as the app makes it (sound, picture, a data channel, in that order), its sound receiving only or
     /// sending too (a track of the microphone's, which is never opened here: nothing is connected).
-    private static func offer(sends: Bool) async throws -> String {
+    /// [extra]: the usual three sections (receiving only), then a fourth, for sound sent ("-macTalkCheckExtra YES").
+    private static func offer(sends: Bool, extra: Bool = false) async throws -> String {
         let config = RTCConfiguration()
         config.iceServers = [RTCIceServer(urlStrings: ["stun:stun.l.google.com:19302"])]
         config.sdpSemantics = .unifiedPlan
@@ -91,7 +92,7 @@ enum MacTalkCheck {
             throw Problem(words: "no peer connection")
         }
         pcs.append(pc)
-        if sends {
+        if sends && !extra {
             let track = NativeRTC.factory.audioTrack(with: NativeRTC.factory.audioSource(with: none), trackId: "talk")
             track.isEnabled = false
             let both = RTCRtpTransceiverInit()
@@ -107,6 +108,14 @@ enum MacTalkCheck {
         rx.direction = .recvOnly
         _ = pc.addTransceiver(of: .video, init: rx)
         _ = pc.dataChannel(forLabel: "data", configuration: RTCDataChannelConfiguration())
+        if extra {
+            let track = NativeRTC.factory.audioTrack(with: NativeRTC.factory.audioSource(with: none), trackId: "talk")
+            track.isEnabled = false
+            let out = RTCRtpTransceiverInit()
+            out.direction = .sendOnly
+            out.streamIds = ["talk"]
+            _ = pc.addTransceiver(with: track, init: out)
+        }
         let sdp: RTCSessionDescription = try await withCheckedThrowingContinuation { c in
             pc.offer(for: none) { sdp, error in
                 if let sdp { c.resume(returning: sdp) } else { c.resume(throwing: error ?? Problem(words: "no offer")) }
@@ -170,8 +179,9 @@ enum MacTalkCheck {
             let given = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
             let plain = (given["macTalkCheckPlain"] as? String) == "YES"
             for sends in [!plain] {
-                let offer = try await offer(sends: sends)
-                say("OFFER   \(sends ? "sending sound too" : "receiving only"): \(sections(offer))")
+                let extra = (given["macTalkCheckExtra"] as? String) == "YES"
+                let offer = try await offer(sends: sends, extra: extra)
+                say("OFFER   \(sends ? "sending sound too" : "receiving only")\(extra ? " (in a section of its own)" : ""): \(sections(offer))")
                 var r = await request("POST", NestCameras.sdm + "\(cam.id):executeCommand", token: token, json: [
                     "command": "sdm.devices.commands.CameraLiveStream.GenerateWebRtcStream", "params": ["offerSdp": offer],
                 ])
