@@ -32,6 +32,13 @@ enum PictureTone {
     /// `mostLift` (black stays black: a gamma lifted it into a grey).
     static let dark = 70, lifted = 116
     static let mostLift = 0.8
+    /// Who or what the picture is cut close on, standing in shade with daylight behind (somebody on the porch, seen
+    /// by the doorbell against the street: a dark shape, nothing of them to make out). When the subject's middle is
+    /// darker than `shade` and at least `shadeGap` darker than the picture's, the dark tones are lifted until it
+    /// reaches `shadeTo`, by at most `mostShadeLift`. Black stays black and the bright parts hardly move (the lift is
+    /// `x(1-x)³`: most of it a quarter of the way up).
+    static let shade = 80, shadeGap = 30, shadeTo = 104
+    static let mostShadeLift = 1.7
 
     /// The curve every red, green and blue value goes through, for a picture whose brightness values (0 to 255) are
     /// counted in [histogram] (256 counts); nil when the picture is clear as it is (the curve would hardly move it).
@@ -112,6 +119,36 @@ enum PictureTone {
         return moved < 8 ? nil : table
     }
 
+    /// The brightness below which half of what [histogram] counts is, once through [table] (nil: as it is).
+    static func middle(_ histogram: [Int], through table: [UInt8]?) -> Int? {
+        guard histogram.count == 256 else { return nil }
+        let total = histogram.reduce(0, +)
+        guard total >= 64 else { return nil }
+        var sum = 0
+        for (v, n) in histogram.enumerated() {
+            sum += n
+            if sum * 2 >= total { return table.map { Int($0[v]) } ?? v }
+        }
+        return nil
+    }
+
+    /// [table] (the picture's own curve; nil: none, the picture as it is) with the dark tones lifted, for a picture
+    /// cut close on a subject in shade: [subject] counts the subject's brightness values, [picture] the whole cut's.
+    /// nil when the subject isn't in shade (the picture keeps [table]).
+    static func shadeCurve(after table: [UInt8]?, subject: [Int], picture: [Int]) -> [UInt8]? {
+        guard table == nil || table?.count == 256,
+              let s = middle(subject, through: table), let p = middle(picture, through: table),
+              s < shade, p - s >= shadeGap, s > 2 else { return nil }
+        let m = Double(s) / 255
+        let lift = min(mostShadeLift, (Double(shadeTo) / 255 - m) / (m * (1 - m) * (1 - m) * (1 - m)))
+        guard lift > 0.15 else { return nil }
+        return (0...255).map { v -> UInt8 in
+            let x = Double(table.map { Int($0[v]) } ?? v) / 255
+            let k = 1 - x
+            return UInt8(min(max((255 * (x + lift * x * k * k * k)).rounded(), 0), 255))
+        }
+    }
+
     /// How much of the band's own curve each of [height] rows takes, the band being rows [top] up to [bottom]: all of
     /// it inside, none of it far outside, and between the two over [ramp] rows on either side (no edge to see where
     /// the one tone meets the other).
@@ -130,7 +167,9 @@ enum PictureTone {
     /// be seen (shares of the picture's height, from its top), when it's shown cut to a wide tile: the widgets show
     /// the middle of a square doorbell picture, the street through the porch, and that band is made clear by its own
     /// curve; the rest by the whole picture's (the doorbell's lock screen widget shows nearly all of it).
-    static func clarified(_ image: CGImage, band: (top: Double, bottom: Double)? = nil) -> CGImage? {
+    /// [subject]: where who or what the picture is cut close on is in it (a unit rectangle from its top left), for a
+    /// subject in shade (`shadeCurve`).
+    static func clarified(_ image: CGImage, band: (top: Double, bottom: Double)? = nil, subject: CGRect? = nil) -> CGImage? {
         let w = image.width, h = image.height
         guard w > 0, h > 0, w * h <= 16_000_000,
               let space = CGColorSpace(name: CGColorSpace.sRGB),
@@ -141,15 +180,17 @@ enum PictureTone {
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
         let rowBytes = ctx.bytesPerRow
         let px = data.bindMemory(to: UInt8.self, capacity: rowBytes * h)
-        /// How bright the rows [from] up to [to] are, counted on about 200,000 of their pixels, evenly spread.
-        func histogram(_ from: Int, _ to: Int) -> [Int] {
-            let step = max(1, Int((Double(w * max(1, to - from)) / 200_000).squareRoot()))
+        /// How bright the rows [from] up to [to] are (their columns [left] up to [right]; all of them unless said),
+        /// counted on about 200,000 of their pixels, evenly spread.
+        func histogram(_ from: Int, _ to: Int, _ left: Int = 0, _ right: Int = .max) -> [Int] {
+            let right = min(right, w)
+            let step = max(1, Int((Double(max(1, right - left) * max(1, to - from)) / 200_000).squareRoot()))
             var counts = [Int](repeating: 0, count: 256)
             var y = from
             while y < to {
                 let row = px + y * rowBytes
-                var x = 0
-                while x < w {
+                var x = left
+                while x < right {
                     let p = row + x * 4
                     counts[(Int(p[0]) * 77 + Int(p[1]) * 150 + Int(p[2]) * 29) >> 8] += 1
                     x += step
@@ -158,7 +199,16 @@ enum PictureTone {
             }
             return counts
         }
-        let whole = curve(histogram(0, h))
+        let all = histogram(0, h)
+        var whole = curve(all)
+        // Cut close on somebody in shade: the dark tones lifted too. The subject is counted in the middle of its own
+        // rectangle (its edges are what's behind it).
+        if let subject, band == nil {
+            let r = subject.insetBy(dx: subject.width * 0.2, dy: subject.height * 0.12)
+            let left = min(max(0, Int(r.minX * Double(w))), w - 1), right = min(w, max(left + 1, Int(r.maxX * Double(w))))
+            let top = min(max(0, Int(r.minY * Double(h))), h - 1), bottom = min(h, max(top + 1, Int(r.maxY * Double(h))))
+            if let lifted = shadeCurve(after: whole, subject: histogram(top, bottom, left, right), picture: all) { whole = lifted }
+        }
         var rows: (top: Int, bottom: Int)?
         var inBand: [UInt8]?
         if let band {

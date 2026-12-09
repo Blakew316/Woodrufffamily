@@ -200,6 +200,16 @@ enum CameraEventMedia {
         if let hosts, !hosts.isEmpty, s.string(forKey: "cam.shareHosts") != hosts { s.set(hosts, forKey: "cam.shareHosts") }
     }
 
+    /// How many alerts in a row the Mac Studio's picture didn't come for on this iPhone (none once one has): an alert
+    /// that has the push's small picture waits longer for the sharp one while it has been coming.
+    static var macMisses: Int { store?.integer(forKey: "cam.macMisses") ?? 0 }
+
+    static func noteMac(reached: Bool) {
+        guard let s = store else { return }
+        let now = reached ? 0 : min(s.integer(forKey: "cam.macMisses") + 1, 9)
+        if s.integer(forKey: "cam.macMisses") != now { s.set(now, forKey: "cam.macMisses") }
+    }
+
     /// The event's picture the Mac Studio kept for [key] (full size, the moment it alerted for), from whichever of its
     /// addresses answers first; asked again until [deadline] (the Mac may still be making it, or the network is
     /// changing). Saved as the event's snapshot, nil when it can't be had. [takenAt]: when it was taken, when the Mac
@@ -258,6 +268,8 @@ enum CameraEventMedia {
             }
             if let got = await FirstOf<(jpeg: Data, takenAt: Date?)>(jobs.count).run(jobs, deadline: deadline) {
                 let file = f.appendingPathComponent(close ? "close-\(key).jpg" : "\(key).jpg")
+                // (It came: the next alert waits for it. Also from the app's own later try, `AlertSharpen`.)
+                noteMac(reached: true)
                 if (try? got.jpeg.write(to: file, options: .atomic)) != nil { return (file, got.takenAt) }
                 return nil
             }
