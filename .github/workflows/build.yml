@@ -23,8 +23,9 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/claude/native-apps' }}
 
 jobs:
-  # The quick check a release waits for (about a minute): the scripts every Mac runs. The Mac Studio's own build is
-  # the real gate: when it fails, nothing is installed anywhere. The full build below still runs for the record.
+  # The quick check a release waits for (a minute or two): the scripts every Mac runs, and the alert rules every
+  # Apple device runs. The Mac Studio's own build is the real gate: when it fails, nothing is installed anywhere. The
+  # full build below still runs for the record.
   # On Linux: it starts at once (GitHub's Mac machines can keep a job waiting for minutes).
   check:
     # Ubuntu 26.04 (ubuntu-latest from 14 November 2026) has no Python 3.9 for setup-python: 24.04 still does.
@@ -38,6 +39,19 @@ jobs:
           python-version: '3.9'
       - name: Script tests
         run: bash -n scripts/deploy.sh && python -m unittest discover -s scripts/tests -p 'test_*.py' -v
+      - name: Alert rules tests
+        # Packages/AlertRules: which Mac sends the alerts, what's decided about a camera event, the Mac's picture
+        # message to the TVs. Foundation only, so it builds here, with the Swift GitHub's image has. A failing test
+        # holds the release. An image without Swift doesn't (a warning instead): the Mac build below runs them too.
+        working-directory: Packages/AlertRules
+        timeout-minutes: 8
+        run: |
+          if ! command -v swift >/dev/null; then
+            echo "::warning::No Swift on this image: the alert rules weren't tested before this release."
+            exit 0
+          fi
+          swift --version
+          swift test
 
   # Only for the apps' branch (GitHub's Mac minutes cost ten times Linux's, and the Mac Studio builds every release
   # itself); a pull request gets the quick check.
@@ -59,6 +73,10 @@ jobs:
         # The overhead sounds of TrueHD Atmos and DTS:X (Packages/FilmHeights): AetherEngine's own tests of its
         # regression, and the app's of its glue around it.
         working-directory: Packages/FilmHeights
+        run: swift test
+      - name: AlertRules tests
+        # The quick check's, on a Mac as the apps run them.
+        working-directory: Packages/AlertRules
         run: swift test
       - name: WoodruffKit tests
         working-directory: Packages/WoodruffKit
