@@ -45,6 +45,10 @@ final class NestAlerts {
     private var wakeWatch: NSObjectProtocol?
     #endif
     private var own: String?
+    /// The family's subscription [own] was made from. One changed since (on the Nest Cameras page, or on another device
+    /// through the settings that travel) has this device's own made again from it: it kept the old one for good, and
+    /// heard nothing once that one's topic was gone.
+    private var ownFor: String?
     /// How many messages the last listen brought (the next is made at once after one that brought any).
     private var lastPullBrought = 0
     /// When a listen last worked (the Mac's watchdog checks this).
@@ -315,9 +319,14 @@ final class NestAlerts {
 
     /// This device's own subscription beside the family's (the TVs' one, set in Accounts → Nest Cameras).
     private func subscription() async throws -> String {
-        if let own { return own }
         var shared = Keychain.get("nest.subscription") ?? ""
-        if shared.isEmpty, let s = try? await fleet?.hubClient()?.settings(), let d = s.nest?.doorbell, !d.isEmpty {
+        if let own {
+            if shared.isEmpty || ownFor == nil || ownFor == shared { return own }
+            PushRelay.log.notice("camera listener: the family's subscription changed: this device's own is made again from it")
+            _ = try? await call("DELETE", own, within: 6)
+            self.own = nil
+        }
+        if shared.isEmpty, let d = await familysOnTheTVs() {
             shared = d
             Keychain.set(d, for: "nest.subscription")
         }
@@ -333,7 +342,18 @@ final class NestAlerts {
         let suffix = "-iphone-\(device)"
         #endif
         let name = "projects/\(project)/subscriptions/\(id.prefix(255 - suffix.count))\(suffix)"
-        let topic = (try await call("GET", shared))["topic"] as? String ?? ""
+        let topic: String
+        do {
+            topic = (try await call("GET", shared))["topic"] as? String ?? ""
+        } catch {
+            // Google can't find the family's: the TVs may have another by now (changed on a TV, or on a device whose
+            // settings never reached this one). Asked once: the same name again is the old error.
+            guard error.localizedDescription.contains("NOT_FOUND"), !Task.isCancelled,
+                  let d = await familysOnTheTVs(), d != shared else { throw error }
+            PushRelay.log.notice("camera listener: the family's subscription is gone; the TVs have another, taken")
+            Keychain.set(d, for: "nest.subscription")
+            return try await subscription()
+        }
         onGooglesTopic = topic.hasPrefix("projects/sdm-prod/topics/")
         guard !topic.isEmpty else { throw OAuthRelay.Failure.refused("The family’s doorbell subscription has no topic.") }
         let made: [String: Any] = [
@@ -370,7 +390,22 @@ final class NestAlerts {
             }
         }
         own = name
+        ownFor = shared
         return name
+    }
+
+    /// The family's subscription as the TVs have it now; nil when no TV answers or none is set there.
+    private func familysOnTheTVs() async -> String? {
+        guard let s = try? await fleet?.hubClient()?.settings(), let d = s.nest?.doorbell, !d.isEmpty else { return nil }
+        return d
+    }
+
+    /// The family's subscription was saved on the Nest Cameras page: kept here too, and listened on from now (this
+    /// device's own is made again from it at the next listen).
+    func familySubscriptionSaved(_ name: String) {
+        guard !name.isEmpty, Keychain.get("nest.subscription") != name else { return }
+        Keychain.set(name, for: "nest.subscription")
+        listenNow()
     }
 
     /// How long this device's subscription keeps a message it hasn't taken: an hour, so a device that was off a while
@@ -941,11 +976,15 @@ final class NestAlerts {
                 self?.quietIfStale(c, happened: happened)
                 // (Its push, retries and all, goes on after this returns: the alert counts as sent once it has gone.)
                 let pushing = Notifier.deliver(c, id: id)
-                // The Google TVs' and the LG's card for it: its close-up, else the whole picture (the hub only).
+                // The Google TVs' and the LG's card for it: its close-up, else the whole picture (the hub only). With how
+                // good a picture it is (`rank`: a better one that follows takes its place on their cards, and the same
+                // one passed on by a linked TV doesn't) and when it was taken (a kept still is said to be one).
                 if toTVs, !quiet, let forTVs = close ?? shown {
                     let kind = CameraEventMedia.alertKind(title)
                     TVCameraPicture.send(camera: camera, name: body, kind: kind == "event" ? "motion" : kind, event: event,
-                                         session: eventSession, at: happened ?? received, cropped: close != nil, file: forTVs)
+                                         session: eventSession, at: happened ?? received, cropped: close != nil, file: forTVs,
+                                         rank: TVCameraPicture.rank(source: got?.source.rawValue, cropped: close != nil),
+                                         taken: keptAt ?? happened ?? received)
                 }
                 let result = (picture: what, cut: close != nil, push: pushing)
                 guard !quiet else { return result }
@@ -998,7 +1037,7 @@ final class NestAlerts {
                 var line = CameraEventMedia.alertLine(camera: body, title: title, happened: happened, shown: shownAt,
                                                       picture: first?.picture ?? "none", cut: first?.cut ?? false)
                 if let better = await race.better(than: got?.source, until: received.addingTimeInterval(20)),
-                   let then = await show(better, again: true, toTVs: first?.picture == "none") {
+                   let then = await show(better, again: true, toTVs: true) {
                     let after = happened.map { String(format: " %.1f s after it happened", Date().timeIntervalSince($0)) } ?? ""
                     line += "; a better one\(after): \(then.picture), \(then.cut ? "close on its subject" : "whole")"
                 }
