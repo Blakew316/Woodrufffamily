@@ -466,7 +466,40 @@ enum CameraEventMedia {
             if replacing, let d = try? Data(contentsOf: file), (try? d.write(to: out, options: .atomic)) != nil { return }
             if !replacing, (try? FileManager.default.copyItem(at: file, to: out)) != nil { return }
         }
-        if let jpeg, jpeg.count > 200 { try? jpeg.write(to: out, options: .atomic) }
+        if let jpeg, jpeg.count > 200 {
+            // (The push's small picture never takes a larger one's place: an update the Mac Studio couldn't be asked
+            // about left the camera's page with a picture 280 pixels across where a sharp one had been.)
+            if replacing, let had = (try? out.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, had > jpeg.count { return }
+            try? jpeg.write(to: out, options: .atomic)
+        }
+    }
+
+    /// The best picture already here for an alert ([key]) that was shown before: the Mac's close-up, else the picture
+    /// it showed, else its whole picture. Nil when none is more than the push's own small picture (about 3 KB).
+    static func firstAlertPicture(_ key: String, least: Int = 8_000) -> URL? {
+        var all: [URL] = []
+        if key.allSatisfy(\.isHexDigit), let f = folder { all.append(f.appendingPathComponent("close-\(key).jpg")) }
+        if let u = historyFile(key, "alert.jpg") { all.append(u) }
+        if let u = historyFile(key, "jpg") { all.append(u) }
+        return all.first { ((try? $0.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0) >= least }
+    }
+
+    /// Noted by the notification step as an alert ([key]) goes out: whether it has only the push's small picture, or
+    /// none ([small]), or a full one. The app, woken by the same push, gives a small one its sharp picture when the
+    /// Mac Studio answers in the seconds after (`AlertSharpen`).
+    static func noteAlertPicture(_ key: String, small: Bool) {
+        guard let s = store, !key.isEmpty else { return }
+        lists.lock(); defer { lists.unlock() }
+        let now = Date().timeIntervalSince1970
+        var all = (s.dictionary(forKey: "alert.small") as? [String: Double] ?? [:]).filter { now - abs($0.value) < 3600 }
+        all[key] = small ? now : -now
+        s.set(all, forKey: "alert.small")
+    }
+
+    /// Whether the alert for [key] went out with only the push's small picture; nil when its step hasn't said yet.
+    static func alertWentSmall(_ key: String) -> Bool? {
+        guard let t = (store?.dictionary(forKey: "alert.small") as? [String: Double])?[key] else { return nil }
+        return t > 0
     }
     #endif
 
@@ -677,7 +710,11 @@ enum CameraEventMedia {
     /// it; nil when it can't be made or would be tiny (the alert then shows the picture whole).
     /// The Mac makes a small cut larger (`enlarged`): opened on an iPhone, a cut 300 pixels across is shown over a
     /// thousand across, and stretched there it's a blur.
-    static func closeUp(_ file: URL, focus: CGRect, at time: Double? = nil) async -> URL? {
+    /// [given]: the picture already in memory, when the caller has it (the Mac, which has just made the file from
+    /// it): cut from that, not from the file read back (one more JPEG between the camera and the close-up).
+    /// The cut is at least a good third of the picture's shorter side (`widened`), and a picture still small (a
+    /// stream in its first seconds, under 1280 across) isn't cut at all: enlarged, either came out a fog.
+    static func closeUp(_ file: URL, focus: CGRect, at time: Double? = nil, image given: CGImage? = nil) async -> URL? {
         #if os(iOS)
         // (An iPhone's notification step has little memory: a clip's frame is made a little smaller there, as it
         // always was. A picture is decoded once at its own size, which takes less than making a smaller copy of it.)
@@ -685,8 +722,11 @@ enum CameraEventMedia {
         #else
         let side = fullSide
         #endif
-        guard let image = await picture(file, maxSide: side, at: time),
-              let cut = SubjectCrop.crop(image, unit: focus), cut.width >= 64, cut.height >= 64, let f = folder else { return nil }
+        var source = given
+        if source == nil { source = await picture(file, maxSide: side, at: time) }
+        guard let image = source, max(image.width, image.height) >= 1280,
+              let cut = SubjectCrop.crop(image, unit: widened(focus, width: image.width, height: image.height)),
+              cut.width >= 64, cut.height >= 64, let f = folder else { return nil }
         // Made clear first, on its own tones (a car seen across the street from the porch came out milky): then
         // enlarged and sharpened, which shows more of edges that are there. (On an iPhone, whose notification step has
         // little memory, only a cut of a size it can spare a copy of: the Mac's own close-up is made clear anyway.)
@@ -704,6 +744,23 @@ enum CameraEventMedia {
         guard let data = jpeg(shown, quality: 0.9) else { return nil }
         let out = f.appendingPathComponent("close-" + file.deletingPathExtension().lastPathComponent + ".jpg")
         return (try? data.write(to: out, options: .atomic)) != nil ? out : nil
+    }
+
+    /// [focus] (a unit rectangle from the top left of a picture [width] by [height]) grown about its middle, in the
+    /// same shape, until its shorter side is [share] of the picture's shorter side, and kept inside the picture. The
+    /// close-up of somebody far off was cut 300 pixels across from a 1080p frame and enlarged more than twice: soft
+    /// however it was sharpened. A wider cut shows them a little smaller and clear.
+    static func widened(_ focus: CGRect, width: Int, height: Int, share: Double = 0.36) -> CGRect {
+        let w = Double(width), h = Double(height)
+        var fw = Double(focus.width) * w, fh = Double(focus.height) * h
+        guard w > 0, h > 0, fw > 0, fh > 0 else { return focus }
+        let least = min(w, h) * share
+        guard min(fw, fh) < least else { return focus }
+        let k = least / min(fw, fh)
+        fw = min(fw * k, w)
+        fh = min(fh * k, h)
+        let x = min(max(0, Double(focus.midX) * w - fw / 2), w - fw), y = min(max(0, Double(focus.midY) * h - fh / 2), h - fh)
+        return CGRect(x: x / w, y: y / h, width: fw / w, height: fh / h)
     }
 
     #if os(macOS)
