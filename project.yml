@@ -92,9 +92,12 @@ targets:
         CFBundleURLTypes:
           - CFBundleURLName: com.woodruff.family
             CFBundleURLSchemes: [woodruff]
+        # Plain http to the family's own devices: the TVs and the Mac Studio's camera share, at home and by Tailscale.
+        # Only this key: with NSAllowsLocalNetworking beside it the system ignores this one, and a Tailscale
+        # address (100.x) isn't "local" to it, so every request by Tailscale failed at once (error -1022) and an
+        # alert away from home kept the push's small picture.
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
-          NSAllowsLocalNetworking: true
 
   # Lock Screen / Dynamic Island Live Activity and Control Center controls.
   WoodruffWidgets:
@@ -125,9 +128,9 @@ targets:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
+        # (Only this key: see WoodruffFamily's.)
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
-          NSAllowsLocalNetworking: true
 
   # Camera and doorbell pushes: fetches the event's clip or snapshot and puts it in the notification.
   WoodruffNotifications:
@@ -162,9 +165,9 @@ targets:
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).NotificationService
         # The Mac Studio's full picture of each event, over plain HTTP on its home or Tailscale address.
         NSLocalNetworkUsageDescription: Woodruff gets each camera alert's picture from the family's Mac on your Wi-Fi.
+        # (Only this key: see WoodruffFamily's.)
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
-          NSAllowsLocalNetworking: true
 
   # Apple TV: its own screens for the Siri Remote, on the shared WoodruffKit (no iPhone or Mac code).
   WoodruffFamilyTV:
@@ -225,9 +228,9 @@ targets:
           - CFBundleURLName: com.blakew316.woodruff.tv
             CFBundleURLSchemes: [woodruff]
         NSBonjourServices: [_woodruff._tcp, _sonos._tcp, _woodruffsync._tcp, _woodruffatv._tcp, _airplay._tcp]
+        # (Only this key: see WoodruffFamily's.)
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
-          NSAllowsLocalNetworking: true
 
   # Apple TV's Top Shelf: the picked iCloud album as a slideshow above Woodruff's icon on the Home Screen.
   WoodruffFamilyTVTopShelf:
@@ -293,9 +296,9 @@ targets:
         CFBundleURLTypes:
           - CFBundleURLName: com.woodruff.family
             CFBundleURLSchemes: [woodruff]
+        # (Only this key: see WoodruffFamily's.)
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
-          NSAllowsLocalNetworking: true
 
   # Mac only: Apple Home for Woodruff on the Mac. Apple lets only iPad-style (Mac Catalyst) apps use Apple Home
   # on a Mac, so this small helper reads it (with the iPhone app's HomeKit code) and hands it to Woodruff Family
@@ -360,9 +363,9 @@ targets:
         WoodruffAppGroup: $(TeamIdentifierPrefix)com.woodruff.family
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
+        # (Only this key: see WoodruffFamily's.)
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
-          NSAllowsLocalNetworking: true
 
 schemes:
   WoodruffFamily:
