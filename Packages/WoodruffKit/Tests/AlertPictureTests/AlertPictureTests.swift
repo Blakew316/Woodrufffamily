@@ -1,0 +1,141 @@
+import XCTest
+import CoreGraphics
+
+/// The numbers that decide how sharp a camera alert's picture is, on the apps' own file (App/Shared/SubjectCrop.swift,
+/// linked into this folder): how much of the picture the close-up takes, how far it's widened before it's cut, and
+/// the window the Apple TV's card shows. A close-up cut too tight is enlarged into a fog, on the alert and when it's
+/// tapped: these hold it wide enough.
+final class AlertPictureTests: XCTestCase {
+    private let hd = CGSize(width: 1920, height: 1080)
+
+    /// [r] lies in a picture [w] by [h] (to within rounding at its far edges).
+    private func inside(_ r: CGRect, _ w: CGFloat, _ h: CGFloat) -> Bool {
+        r.minX >= -0.001 && r.minY >= -0.001 && r.maxX <= w + 0.001 && r.maxY <= h + 0.001
+    }
+
+    func testATitleNamesWhatToFrame() {
+        XCTAssertEqual(SubjectCrop.kind("Person seen"), .person)
+        XCTAssertEqual(SubjectCrop.kind("Someone’s at the door"), .person)
+        XCTAssertEqual(SubjectCrop.kind("Doorbell rang"), .person)
+        XCTAssertEqual(SubjectCrop.kind("Animal seen"), .animal)
+        XCTAssertEqual(SubjectCrop.kind("Vehicle seen"), .other)
+        // Motion is the whole picture, never a close-up (as Google Home shows it).
+        XCTAssertEqual(SubjectCrop.kind("Motion seen"), .whole)
+    }
+
+    func testAFarOffFigureGetsAGoodQuarterOfThePicturesHeight() throws {
+        // Somebody across the yard: 40 by 90 pixels of a 1080p frame.
+        let box = CGRect(x: 1000, y: 500, width: 40, height: 90)
+        let f = try XCTUnwrap(SubjectCrop.frame(box, in: hd))
+        XCTAssertEqual(f.width, 302.4, accuracy: 0.01)
+        XCTAssertEqual(f.height, 302.4, accuracy: 0.01)
+        XCTAssertTrue(f.contains(box))
+        XCTAssertTrue(inside(f, 1920, 1080))
+    }
+
+    func testASmallStreamsCloseUpIsNeverUnder260Pixels() throws {
+        let f = try XCTUnwrap(SubjectCrop.frame(CGRect(x: 300, y: 150, width: 20, height: 40), in: CGSize(width: 640, height: 360)))
+        XCTAssertGreaterThanOrEqual(f.width, 260)
+        XCTAssertGreaterThanOrEqual(f.height, 260)
+        XCTAssertTrue(inside(f, 640, 360))
+    }
+
+    func testAWideSubjectIsFramedFourByThree() throws {
+        let f = try XCTUnwrap(SubjectCrop.frame(CGRect(x: 700, y: 500, width: 400, height: 100), in: hd))
+        XCTAssertEqual(f.width, 600, accuracy: 0.01)
+        XCTAssertEqual(f.width / f.height, 4.0 / 3.0, accuracy: 0.001)
+    }
+
+    func testASubjectAtTheEdgeStaysInsideThePicture() throws {
+        for box in [CGRect(x: 1895, y: 10, width: 20, height: 40), CGRect(x: 2, y: 1030, width: 30, height: 45)] {
+            let f = try XCTUnwrap(SubjectCrop.frame(box, in: hd))
+            XCTAssertTrue(inside(f, 1920, 1080), "\(f)")
+        }
+    }
+
+    func testASubjectThatFillsThePictureIsNotCropped() {
+        XCTAssertNil(SubjectCrop.frame(CGRect(x: 60, y: 40, width: 1800, height: 1000), in: hd))
+        XCTAssertNil(SubjectCrop.frame(CGRect(x: 0, y: 0, width: 0, height: 10), in: hd))
+        XCTAssertNil(SubjectCrop.frame(CGRect(x: 0, y: 0, width: 10, height: 10), in: .zero))
+    }
+
+    func testTheUnitFramingIsTheSameFramingInShares() throws {
+        let unit = try XCTUnwrap(SubjectCrop.unitFocus(around: CGRect(x: 1000.0 / 1920, y: 500.0 / 1080, width: 40.0 / 1920, height: 90.0 / 1080),
+                                                       width: 1920, height: 1080))
+        XCTAssertEqual(unit.width * 1920, 302.4, accuracy: 0.01)
+        XCTAssertEqual(unit.height * 1080, 302.4, accuracy: 0.01)
+    }
+
+    // MARK: The close-up, widened before it's cut
+
+    func testATightFramingIsWidenedToOverAThirdOfThePicture() {
+        // The 302-pixel square above, enlarged more than twice on an alert, was soft: it's cut 389 across instead.
+        let tight = CGRect(x: 868.8 / 1920, y: 389.3 / 1080, width: 302.4 / 1920, height: 302.4 / 1080)
+        let wide = SubjectCrop.widened(tight, width: 1920, height: 1080)
+        XCTAssertEqual(wide.width * 1920, 388.8, accuracy: 0.01)
+        XCTAssertEqual(wide.height * 1080, 388.8, accuracy: 0.01)
+        // About the same middle.
+        XCTAssertEqual(wide.midX, tight.midX, accuracy: 0.0001)
+        XCTAssertEqual(wide.midY, tight.midY, accuracy: 0.0001)
+    }
+
+    func testAFramingAlreadyWideIsLeftAsItIs() {
+        let wide = CGRect(x: 0.2, y: 0.1, width: 0.5, height: 0.6)
+        XCTAssertEqual(SubjectCrop.widened(wide, width: 1920, height: 1080), wide)
+        XCTAssertEqual(SubjectCrop.widened(wide, width: 0, height: 0), wide)
+    }
+
+    func testWidenedInACornerStaysInsideThePicture() {
+        for tight in [CGRect(x: 0, y: 0, width: 0.1, height: 0.2), CGRect(x: 0.9, y: 0.8, width: 0.1, height: 0.2)] {
+            let wide = SubjectCrop.widened(tight, width: 1920, height: 1080)
+            XCTAssertGreaterThanOrEqual(wide.minX, 0)
+            XCTAssertGreaterThanOrEqual(wide.minY, 0)
+            XCTAssertLessThanOrEqual(wide.maxX, 1.000001)
+            XCTAssertLessThanOrEqual(wide.maxY, 1.000001)
+            XCTAssertGreaterThanOrEqual(min(wide.width * 1920, wide.height * 1080), 388.8 - 0.01)
+        }
+    }
+
+    // MARK: The Apple TV's card
+
+    func testTheCardIsNeverCutUnder960PixelsAcross() throws {
+        // A person across the yard: the card shows 960 by 540 of the picture round them, as it is, not 300 stretched.
+        let focus = CGRect(x: 0.7, y: 0.4, width: 0.05, height: 0.2)
+        let w = try XCTUnwrap(SubjectCrop.cardWindow(focus: focus, width: 1920, height: 1080))
+        XCTAssertEqual(w.width, 960, accuracy: 0.01)
+        XCTAssertEqual(w.height, 540, accuracy: 0.01)
+        XCTAssertEqual(w.midX, 0.725 * 1920, accuracy: 0.01)
+        XCTAssertEqual(w.midY, 0.5 * 1080, accuracy: 0.01)
+    }
+
+    func testTheCardGivesALargeSubjectRoomAndStopsAtThePicture() throws {
+        let near = try XCTUnwrap(SubjectCrop.cardWindow(focus: CGRect(x: 0.3, y: 0.2, width: 0.3, height: 0.5), width: 1920, height: 1080))
+        XCTAssertEqual(near.width, 1920, accuracy: 0.01)          // 2.2 times its size is more than there is
+        let mid = try XCTUnwrap(SubjectCrop.cardWindow(focus: CGRect(x: 0.4, y: 0.3, width: 0.3, height: 0.2), width: 1920, height: 1080))
+        XCTAssertEqual(mid.width, 0.3 * 1920 * 2.2, accuracy: 0.01)
+        XCTAssertEqual(mid.width / mid.height, 16.0 / 9.0, accuracy: 0.001)
+        XCTAssertTrue(inside(mid, 1920, 1080))
+    }
+
+    func testTheCardAtTheEdgeStaysInsideThePicture() throws {
+        for focus in [CGRect(x: 0.96, y: 0.02, width: 0.03, height: 0.1), CGRect(x: 0, y: 0.9, width: 0.04, height: 0.1)] {
+            let w = try XCTUnwrap(SubjectCrop.cardWindow(focus: focus, width: 1920, height: 1080))
+            XCTAssertTrue(inside(w, 1920, 1080), "\(w)")
+            XCTAssertEqual(w.width, 960, accuracy: 0.01)
+        }
+    }
+
+    func testTheCardWithNobodyPickedOutIsTheWholePicture() throws {
+        XCTAssertEqual(try XCTUnwrap(SubjectCrop.cardWindow(focus: nil, width: 1920, height: 1080)), CGRect(x: 0, y: 0, width: 1920, height: 1080))
+        // A 4:3 picture: its 16:9 middle.
+        let w = try XCTUnwrap(SubjectCrop.cardWindow(focus: nil, width: 1600, height: 1200))
+        XCTAssertEqual(w, CGRect(x: 0, y: 150, width: 1600, height: 900))
+    }
+
+    func testAPictureTooSmallForACardHasNone() {
+        XCTAssertNil(SubjectCrop.cardWindow(focus: nil, width: 640, height: 360))
+        XCTAssertNil(SubjectCrop.cardWindow(focus: CGRect(x: 0.4, y: 0.4, width: 0.1, height: 0.2), width: 900, height: 1600))
+        // The Mac's 1280 picture has room for one.
+        XCTAssertNotNil(SubjectCrop.cardWindow(focus: nil, width: 1280, height: 720))
+    }
+}

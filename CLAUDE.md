@@ -30,6 +30,8 @@ Every feature request or bug fix ends with exactly one release:
   (build 412)". The apps show the same build in Settings > General. If the Mac Studio's build failed (its status
   says so), nothing was installed: fix it and push a new `[release]` commit. If the `release` job failed for a one-off reason such as a network error,
   re-run it (`gh run rerun <id> --failed`).
+- The Swift tests don't hold a release (they need a Mac, and nothing waits for the `build` job). So also look at that
+  run's `build` job once it ends: when its "WoodruffKit tests" step is red, fix it and ship again in the same turn.
 - If the `release` job says GitHub won't let its token move `release` past a change to `.github/workflows`, push
   it yourself once the build job is green: `git push origin <sha>:release` (a fast-forward, never `--force`).
 - To ship a commit that's already pushed: Actions > Build apps > Run workflow on `claude/native-apps` with "Ship

@@ -377,21 +377,8 @@ final class TVAlerts {
                                                                        kCGImageSourceThumbnailMaxPixelSize: CameraEventMedia.fullSide,
                                                                        kCGImageSourceCreateThumbnailWithTransform: true] as CFDictionary)
         else { return nil }
-        let w = CGFloat(image.width), h = CGFloat(image.height)
-        let most = min(w, h * 16 / 9)
-        guard most >= 960 else { return nil }
-        var across = most
-        if let focus {
-            // Room around the subject: a little over twice its size.
-            let around = max(focus.width * w, focus.height * h * 16 / 9) * 2.2
-            across = min(most, max(960, around))
-        }
-        let down = across * 9 / 16
-        let mid = focus.map { CGPoint(x: $0.midX * w, y: $0.midY * h) } ?? CGPoint(x: w / 2, y: h / 2)
-        var window = CGRect(x: mid.x - across / 2, y: mid.y - down / 2, width: across, height: down)
-        window.origin.x = min(max(0, window.minX), w - across)
-        window.origin.y = min(max(0, window.minY), h - down)
-        guard let cut = image.cropping(to: window.integral) else { return nil }
+        guard let window = SubjectCrop.cardWindow(focus: focus, width: image.width, height: image.height),
+              let cut = image.cropping(to: window.integral) else { return nil }
         // Twice the card's 480 by 270 points: its size on a 4K screen.
         let out = CGSize(width: 960, height: 540)
         let format = UIGraphicsImageRendererFormat()
