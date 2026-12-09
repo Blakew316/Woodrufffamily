@@ -1588,8 +1588,8 @@ class IPhoneBuilds(UpdaterTest):
 
 class HubAppOpen(UpdaterTest):
     """The hub's Woodruff Family sends the camera alerts: closed (a crash, an update that didn't start it, someone
-    quitting it), it's opened again at the end of a check, once an earlier check at least 4 minutes before found it
-    closed too, and never while a deploy.sh runs."""
+    quitting it), it's opened again at the end of a check or at a quick look, once an earlier one at least 50 seconds
+    before found it closed too, and never while a deploy.sh runs."""
 
     def setUp(self):
         super().setUp()
@@ -1606,7 +1606,10 @@ class HubAppOpen(UpdaterTest):
         self.assertEqual(self.env.mac_opens, [])
         self.assertIsNone(self.state()["app_closed_since"])
 
-    def test_opened_again_once_found_closed_4_minutes_apart(self):
+    def test_opened_again_once_found_closed_50_seconds_apart(self):
+        # (It was four minutes, and only full checks looked: five to ten minutes without the family's camera alerts.)
+        self.assertEqual(updater.CLOSED_GRACE, 50)
+        self.assertLess(updater.CLOSED_GRACE, updater.QUICK_LOOK_SECONDS)   # the look after the one that found it
         self.env.mac_running = False        # quit, or it crashed, after the first check
         mark = len(self.env.calls)
         self.run_once(5)
@@ -1614,12 +1617,12 @@ class HubAppOpen(UpdaterTest):
                                             ["pgrep", "-U", "501", "-f", "deploy\\.sh"]])
         self.assertEqual(self.env.mac_opens, [])            # someone may have quit it just now
         self.assertEqual(self.state()["app_closed_since"], self.at(5))
-        self.assertIn("Mac: Woodruff Family isn't running; it's opened again at a check from %s if it still isn't"
-                      % updater.clock(T0 + timedelta(minutes=9)), self.log_text())
-        self.run_once(8)                    # (a check 3 minutes on: still not)
+        self.assertIn("Mac: Woodruff Family isn't running; it's opened again at a look from %s if it still isn't"
+                      % updater.clock(T0 + timedelta(minutes=5, seconds=50)), self.log_text())
+        self.run_once(5.5)                  # (half a minute on: still not)
         self.assertEqual(self.env.mac_opens, [])
-        self.run_once(10)
-        self.assertEqual(self.env.mac_opens, [T0 + timedelta(minutes=10)])
+        self.run_once(6)
+        self.assertEqual(self.env.mac_opens, [T0 + timedelta(minutes=6)])
         self.assertTrue(self.env.mac_running)
         self.assertIsNone(self.state()["app_closed_since"])
         self.assertIn("Mac: Woodruff Family wasn't running (found closed at %s, and still now), so it was opened again"
@@ -2587,6 +2590,66 @@ class QuickLooks(UpdaterTest):
         doc = self.looking(5)
         self.assertEqual(self.env.deploys[-1], self.shared_args(NEWER))
         self.assertEqual((doc["mac"]["state"], doc["mac"]["commit"]), ("current", NEWER))
+
+    def closes(self):
+        self.env.mac_running = False
+
+    def test_the_hubs_app_found_closed_at_a_quick_look_is_opened_at_the_next(self):
+        # The hub's app sends the family's camera alerts. Closed, it was seen only at a full check and opened at the
+        # one after: five to ten minutes without alerts, and what came meanwhile arrived late and silent.
+        self.configure("hub")
+        self.run_once()
+        self.during[1] = self.closes
+        self.looking(5)
+        # Seen at the first look (6 minutes), left for that one (someone may have quit it just now), opened at the
+        # second.
+        self.assertEqual(self.env.mac_opens, [T0 + timedelta(minutes=7)])
+        self.assertTrue(self.env.mac_running)
+        self.assertIsNone(self.state()["app_closed_since"])
+        self.assertEqual(self.env.slept, [60, 60, 60])
+
+    def test_one_found_closed_at_the_last_look_is_opened_by_the_next_check(self):
+        self.configure("hub")
+        self.run_once()
+        self.during[3] = self.closes
+        self.looking(5)
+        self.assertEqual(self.env.mac_opens, [])
+        self.assertEqual(self.state()["app_closed_since"], self.at(8))
+        self.run_once(10)
+        self.assertEqual(self.env.mac_opens, [T0 + timedelta(minutes=10)])
+
+    def test_a_running_app_costs_one_look_each_time_and_nothing_is_written(self):
+        self.configure("hub")
+        self.run_once()
+        before = self.status()["updated_at"]
+        mark = len(self.env.calls)
+        self.looking(5)
+        looks = [c["argv"] for c in self.env.calls[mark:] if c["argv"][0] == "pgrep"]
+        self.assertEqual(looks, [["pgrep", "-U", "501", "-x", "Woodruff Family"]] * 4)   # the check's, and each look's
+        self.assertEqual(self.status()["updated_at"], self.at(5))
+        self.assertNotEqual(before, self.at(5))
+
+    def test_a_look_that_cant_tell_stops_nothing(self):
+        self.configure("hub")
+        self.run_once()
+        self.during[1] = self.closes
+        real = self.env.run
+
+        def run(argv, timeout, cwd=None, env=None, output=None):
+            if argv[0] == "pgrep" and self.looks:
+                raise OSError("pgrep: no such file")
+            return real(argv, timeout, cwd=cwd, env=env, output=output)
+        self.env.run = run
+        self.looking(5)
+        self.assertEqual(self.env.mac_opens, [])
+        self.assertEqual(self.env.slept, [60, 60, 60])
+        self.assertIn("Mac: couldn't see whether Woodruff Family is running: OSError: pgrep: no such file", self.log_text())
+        # A follower's looks don't look at the app at all.
+        self.configure("follower")
+        mark = len(self.env.calls)
+        self.env.run = real
+        self.looking(15)
+        self.assertEqual([c["argv"] for c in self.env.calls[mark:] if c["argv"][0] == "pgrep"], [])
 
 
 # ------------------------------------------------------------------------------------------- status.json

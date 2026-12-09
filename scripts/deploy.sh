@@ -1244,7 +1244,7 @@ deploy_iphone() {
   local -a targets usable sign
   local udid name i status identity identity_name cert_expires cert_days app_profile app_uuid app_expires app_days
   local widgets_profile widgets_uuid widgets_expires widgets_days log product copy appex slog vlog
-  local bid item ilog llog installed=0 kept kept_ok=0 why variant ents wents nents group=0 wpush=0 built=""
+  local bid item ilog llog installed=0 kept kept_ok=0 why variant ents wents nents group=0 wpush=0 built="" left_out=""
 
   step "iPhone: the iPhones paired with this Mac"
   if ! signing devices >"$devs" 2>"$LOGDIR/iphones.log"; then
@@ -1405,6 +1405,15 @@ deploy_iphone() {
       push) warn "the iPhone build with the widgets' app group failed; building it again without the app group" ;;
       basic) warn "the iPhone build with push failed too; building it again without push" ;;
     esac
+    # What this build goes without, said in its result too (it was reported as fine, and nothing showed that the
+    # iPhones' alerts would come without pictures, or not at all with the app closed).
+    case "$variant" in
+      widgets) left_out="without the widgets' push" ;;
+      notify) left_out="without the camera add-on's app group (alerts show the small picture in the push)" ;;
+      both) left_out="without the widgets' push and the camera add-on's app group" ;;
+      push) left_out="without the app group (the widgets say to open the app)" ;;
+      basic) left_out="without push (no camera alerts while the app is closed)" ;;
+    esac
     case "$variant" in
       widgets) ents=App/iOS/WoodruffFamily.entitlements; wents=App/Widgets/WoodruffWidgets.entitlements
         nents=App/NotificationService/WoodruffNotifications.entitlements ;;
@@ -1495,6 +1504,7 @@ deploy_iphone() {
     if [ -d "$copy/PlugIns/WoodruffNotifications.appex" ]; then
       note "iPhone: leaving out the notification extension (only Xcode's signing has a profile for it)"
       rm -rf "$copy/PlugIns/WoodruffNotifications.appex"
+      left_out="${left_out:+$left_out, and }without the notification extension (alerts come without the clip)"
     fi
     for item in "$copy/PlugIns/"*; do
       if [ -e "$item" ] && [ "$item" != "$appex" ]; then
@@ -1550,7 +1560,7 @@ deploy_iphone() {
       kept=", but couldn't be kept in $KEEP_IPHONE"
     fi
   fi
-  result iphone-build ok "" "signed by $identity ($identity_name), app profile $app_uuid (expires ${app_expires%%T*})$kept"
+  result iphone-build ok "" "signed by $identity ($identity_name), app profile $app_uuid (expires ${app_expires%%T*})$kept${left_out:+; built $left_out}"
   # The updater installs the copy kept on each iPhone itself, once no film is open there (an install closes the app).
   # One that couldn't be kept is installed here, as always.
   if [ "$kept_ok" -eq 1 ] && [ -n "${WOODRUFF_DEPLOY_KEEP_IPHONE_ONLY:-}" ]; then

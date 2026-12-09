@@ -50,6 +50,11 @@ struct CameraHistoryEvent: Codable, Equatable, Identifiable {
 enum CameraHistory {
     /// How many of each camera's events are kept (the camera's page shows the last three).
     static let perCamera = 6
+    /// The whole picture of an event stays after it has left its camera's list (about half a megabyte each): this
+    /// many of them, for this long. An alert tapped that evening, or the next day, still opens on its own picture
+    /// (the camera share's GET /event reads it by name). They went with the list, after six events or an hour.
+    static let picturesKept = 240
+    static let picturesKeptFor: TimeInterval = 7 * 24 * 3600
     private static var all: [CameraHistoryEvent] = []
     private static var loaded = false
 
@@ -148,14 +153,29 @@ enum CameraHistory {
             counts[e.camera, default: 0] += 1
             if counts[e.camera, default: 0] <= perCamera {
                 staying.append(e)
-            } else {
-                for ext in ["jpg", "mp4"] {
-                    if let gone = file(e.key, ext) { try? manager.removeItem(at: gone) }
-                }
+            } else if let gone = file(e.key, "mp4") {
+                // Its clip goes; its picture stays a while longer (`trimPictures`).
+                try? manager.removeItem(at: gone)
             }
         }
         all = staying.reversed()
         save()
+        trimPictures()
+    }
+
+    /// The pictures of events no longer listed: the newest `picturesKept` of the last `picturesKeptFor` stay.
+    private static func trimPictures() {
+        guard let folder, let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey])
+        else { return }
+        let listed = Set(all.map(\.key))
+        var loose: [(file: URL, at: Date)] = []
+        for f in files where f.pathExtension == "jpg" && !listed.contains(f.deletingPathExtension().lastPathComponent) {
+            loose.append((f, (try? f.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast))
+        }
+        loose.sort { $0.at > $1.at }
+        for (i, p) in loose.enumerated() where i >= picturesKept || p.at.timeIntervalSinceNow < -picturesKeptFor {
+            try? FileManager.default.removeItem(at: p.file)
+        }
     }
 
     /// [camera]'s last events, newest first.
@@ -258,6 +278,15 @@ enum CameraHistoryClient {
             return d
         }
         return CameraHistoryStore.has(event.key, "alert.jpg").flatMap { try? Data(contentsOf: $0) }
+    }
+
+    /// The Mac Studio's whole picture of the event [key], kept on this device once fetched. Asked for by the event's
+    /// id alone: the Mac keeps each event's picture for days after the event has left its camera's list.
+    static func wholePicture(_ key: String) async -> URL? {
+        if let f = CameraHistoryStore.has(key, "jpg") { return f }
+        guard reached, let f = CameraHistoryStore.file(key, "jpg"), let d = await get("/event", id: key, timeout: 8), d.count > 500,
+              (try? d.write(to: f, options: .atomic)) != nil else { return nil }
+        return f
     }
 
     /// [event]'s clip kept on this device (fetched now if it isn't yet), so it opens at once, and away from home.

@@ -123,7 +123,8 @@ COURTESY_RUNS = 6             # checks in a row the Mac app is left alone while 
 SKIPPED_TESTFLIGHT_WAIT = 6 * 3600   # how long the hub waits to look again when App Store Connect has no app yet
 COURTESY_WAIT = 10 * 60       # how long deploy.sh may wait, just before quitting the app, for it to be put down
 REQUEST_FRESH = 15 * 60       # a Check for Updates Now press counts for this long
-CLOSED_GRACE = 4 * 60         # hub: the Mac app is opened again at a check this long after one first found it closed
+CLOSED_GRACE = 50             # hub: the Mac app is opened again at a look this long after one first found it closed
+                              # (the next quick look, a minute on; it was four minutes, and only at a full check)
 FALLBACK_AFTER = 30 * 60     # a follower with --build-fallback builds when no shared build came by then
 LOW_BATTERY = 30             # percent
 GIT_TIMEOUT = 60
@@ -2016,12 +2017,27 @@ class Updater(object):
         self.save(False)
         return 0
 
+    def keep_open_between_checks(self):
+        """keep_app_open at a quick look, between two checks: the hub's app found closed is opened again a minute or
+        two on, not at the check after next (five to ten minutes without the family's camera alerts, and what Google
+        sent meanwhile came late and silent). An extra: it never stops a look."""
+        if self.role != "hub":
+            return
+        before = self.state.get("app_closed_since")
+        try:
+            self.keep_app_open()
+        except Exception as exc:  # noqa: BLE001 - an extra: it never stops a look
+            self.log("Mac: couldn't see whether Woodruff Family is running: %s: %s" % (type(exc).__name__, exc))
+            return
+        if self.state.get("app_closed_since") != before:
+            self.save(False)
+
     def keep_app_open(self):
         """The hub's Woodruff Family sends the family's camera alerts and serves the Apple TVs' cameras: when it's
-        installed but not running, it's opened again (hidden). Not at the check that first finds it closed (someone may
+        installed but not running, it's opened again (hidden). Not at the look that first finds it closed (someone may
         have quit it on purpose just now), only at one CLOSED_GRACE or more after that, if it's still closed; and never
         while a deploy.sh is running (one replacing the app quits it on purpose, and opens it itself). It's the end of
-        a check: the deploys this updater ran in it are over."""
+        a check (the deploys this updater ran in it are over), or a quick look between two."""
         st = self.state
         if self.role != "hub":
             return
@@ -2043,7 +2059,7 @@ class Updater(object):
         since = parse_iso(st.get("app_closed_since"))
         if since is None or since > self.now:
             st["app_closed_since"] = iso(self.now)
-            self.log("Mac: Woodruff Family isn't running; it's opened again at a check from %s if it still isn't"
+            self.log("Mac: Woodruff Family isn't running; it's opened again at a look from %s if it still isn't"
                      % clock(self.now + timedelta(seconds=CLOSED_GRACE)))
             return
         if self.now < since + timedelta(seconds=CLOSED_GRACE):
@@ -2137,6 +2153,8 @@ def cmd_run(env, args):
                 updater.tick()
                 again = commit != known or updater.requested_now() or updater.shared_arrived(commit)
                 if error or not commit or not again:
+                    # Nothing to install: the hub's app is still looked at (a check does it as it ends).
+                    updater.keep_open_between_checks()
                     continue
                 signal.signal(signal.SIGTERM, previous)
                 updater = Updater(env, config, args.verbose)
