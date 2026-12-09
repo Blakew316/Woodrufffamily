@@ -4067,6 +4067,10 @@ final class ReplayClip {
     let player = AVQueuePlayer()
     private let asset: AVAsset
     @ObservationIgnored private var looper: AVPlayerLooper?
+    /// What makes the clip clear as it plays, the way its picture was (`ClipTone`; nil: it's clear as it is), and
+    /// whether it's playing through that now.
+    @ObservationIgnored private var tone: AVVideoComposition?
+    @ObservationIgnored private var toned = false
     /// The clip's length, as it was read.
     @ObservationIgnored private var length: Double = 0
     @ObservationIgnored private var ticker: Any?
@@ -4121,8 +4125,21 @@ final class ReplayClip {
         guard playable, let duration, !video.isEmpty else { fail(); return }
         let seconds = duration.seconds
         length = seconds.isFinite && seconds > 0 ? seconds : 0
+        // A clip on this device is made clear as it plays, the way its picture was. (Google's clip still streaming
+        // in plays as it comes: its frames can't be read ahead without holding it up. Its file follows in a moment.)
+        if (asset as? AVURLAsset)?.url.isFileURL == true {
+            tone = await ClipTone.composition(for: asset)
+            guard !stopped, !Task.isCancelled else { return }
+        }
+        begin(toned: tone != nil)
+    }
+
+    /// Plays it on a loop from the start, through its curve when [toned].
+    private func begin(toned: Bool) {
         let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = 1
+        if toned { item.videoComposition = tone }
+        self.toned = toned
         let looper = AVPlayerLooper(player: player, templateItem: item)
         self.looper = looper
         // (Heard on whatever thread AVFoundation changes them on; looked at on the main one.)
@@ -4134,10 +4151,23 @@ final class ReplayClip {
                 Task { @MainActor in self?.check() }
             },
         ]
-        ticker = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 30), queue: .main) { [weak self] time in
-            MainActor.assumeIsolated { self?.ticked(time) }
+        if ticker == nil {
+            ticker = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 30), queue: .main) { [weak self] time in
+                MainActor.assumeIsolated { self?.ticked(time) }
+            }
         }
         if !paused, UIApplication.shared.applicationState != .background { player.play() }
+    }
+
+    /// It wouldn't play through its curve: once more as it came (the curve is all that was added to it).
+    private func plain() {
+        watches.forEach { $0.invalidate() }
+        watches = []
+        looper?.disableLooping()
+        looper = nil
+        player.removeAllItems()
+        tone = nil
+        begin(toned: false)
     }
 
     /// The length of the time round playing now (as read, until its item says).
@@ -4155,12 +4185,13 @@ final class ReplayClip {
 
     private func check() {
         guard !stopped else { return }
-        if looper?.status == .failed || player.status == .failed || player.currentItem?.status == .failed { fail() }
+        guard looper?.status == .failed || player.status == .failed || player.currentItem?.status == .failed else { return }
+        if toned, player.status != .failed { plain() } else { fail() }
     }
 
     private func stoppedPartway(_ item: AVPlayerItem?) {
-        guard let item, player.items().contains(where: { $0 === item }) else { return }
-        fail()
+        guard !stopped, let item, player.items().contains(where: { $0 === item }) else { return }
+        if toned, player.status != .failed { plain() } else { fail() }
     }
 
     private func fail() {
@@ -4223,7 +4254,10 @@ final class ReplayClip {
         let at = player.currentTime()
         let playing = !paused
         player.pause()
-        let p = AVPlayer(playerItem: AVPlayerItem(asset: asset))
+        let item = AVPlayerItem(asset: asset)
+        // (Clear there too, when it's clear here.)
+        if toned { item.videoComposition = tone }
+        let p = AVPlayer(playerItem: item)
         p.isMuted = true
         p.seek(to: at, toleranceBefore: .zero, toleranceAfter: .zero)
         let c = ReplayClipController()
@@ -4509,8 +4543,38 @@ private struct LoopingClip: UIViewRepresentable {
         var looper: AVPlayerLooper?
         var ready: NSKeyValueObservation?
         var active: NSObjectProtocol?
+        /// The clip's curve being worked out, and the watch for a clip that won't play through it.
+        var loading: Task<Void, Never>?
+        var broke: [NSKeyValueObservation] = []
         /// Back in the app: the clip plays on (paused in the background, it stayed on one frame).
         func resume() { playerLayer.player?.play() }
+
+        /// Plays [asset] on a loop: through [tone] when it has one (made clear the way its picture was: `ClipTone`),
+        /// and as it came if it won't play that way.
+        func begin(_ asset: AVAsset, tone: AVVideoComposition?) {
+            guard let player = playerLayer.player as? AVQueuePlayer else { return }
+            let item = AVPlayerItem(asset: asset)
+            item.preferredForwardBufferDuration = 1
+            if let tone { item.videoComposition = tone }
+            let looper = AVPlayerLooper(player: player, templateItem: item)
+            self.looper = looper
+            broke.forEach { $0.invalidate() }
+            broke = []
+            if tone != nil {
+                let again: () -> Void = { [weak self, weak looper] in
+                    DispatchQueue.main.async {
+                        guard let self, let looper, self.looper === looper,
+                              looper.status == .failed || player.currentItem?.status == .failed else { return }
+                        looper.disableLooping()
+                        player.removeAllItems()
+                        self.begin(asset, tone: nil)
+                    }
+                }
+                broke = [looper.observe(\.status, options: [.new]) { _, _ in again() },
+                         player.observe(\.currentItem?.status, options: [.new]) { _, _ in again() }]
+            }
+            player.play()
+        }
     }
 
     func makeUIView(context: Context) -> ClipView {
@@ -4519,9 +4583,6 @@ private struct LoopingClip: UIViewRepresentable {
         player.isMuted = true
         // Plays as soon as there's a frame, rather than waiting to buffer more (a few seconds of clip).
         player.automaticallyWaitsToMinimizeStalling = false
-        let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = 1
-        v.looper = AVPlayerLooper(player: player, templateItem: item)
         v.playerLayer.player = player
         v.playerLayer.videoGravity = .resizeAspect
         let ready = onReady
@@ -4533,7 +4594,18 @@ private struct LoopingClip: UIViewRepresentable {
                                                           queue: .main) { [weak v] _ in
             MainActor.assumeIsolated { v?.resume() }
         }
-        player.play()
+        // A clip on this Apple TV is made clear as it plays. (Google's clip still streaming in plays as it comes: its
+        // frames can't be read ahead without holding it up. Its file follows in a moment.)
+        let clip = asset
+        if (clip as? AVURLAsset)?.url.isFileURL == true {
+            v.loading = Task { @MainActor [weak v] in
+                let tone = await ClipTone.composition(for: clip)
+                guard !Task.isCancelled, let v else { return }
+                v.begin(clip, tone: tone)
+            }
+        } else {
+            v.begin(clip, tone: nil)
+        }
         return v
     }
 
@@ -4543,6 +4615,9 @@ private struct LoopingClip: UIViewRepresentable {
         if let a = v.active { NotificationCenter.default.removeObserver(a) }
         v.active = nil
         v.ready?.invalidate(); v.ready = nil
+        v.loading?.cancel(); v.loading = nil
+        v.broke.forEach { $0.invalidate() }
+        v.broke = []
         v.playerLayer.player?.pause()
         v.looper = nil
     }

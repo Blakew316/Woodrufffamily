@@ -721,6 +721,10 @@ enum CameraEventMedia {
 
     /// The most pixels across a picture is looked at or cut from: a camera's stream at its full size.
     static let fullSide = 1920
+    /// A picture under this many pixels across is small: the stream in its first seconds, or with a poor connection.
+    /// It isn't cut close (enlarged, that came out a fog), and the Mac puts a full-size one in its place when one
+    /// comes (`EventPicture.better`).
+    static let leastSide = 1280
 
     /// The alert's picture close on its subject, as Google Home's is: [file] (a picture, or a clip's frame [time]
     /// seconds in) cut to [focus] (a unit rectangle from the top left) at the picture's full size, written beside
@@ -731,7 +735,11 @@ enum CameraEventMedia {
     /// it): cut from that, not from the file read back (one more JPEG between the camera and the close-up).
     /// The cut is at least a good third of the picture's shorter side (`widened`), and a picture still small (a
     /// stream in its first seconds, under 1280 across) isn't cut at all: enlarged, either came out a fog.
-    static func closeUp(_ file: URL, focus: CGRect, at time: Double? = nil, image given: CGImage? = nil) async -> URL? {
+    /// [subject]: where the person the alert is about is in the whole picture, when it's about one (a unit rectangle
+    /// from its top left): somebody standing in shade with daylight behind them is brought out of it
+    /// (`PictureTone.shadeCurve`).
+    static func closeUp(_ file: URL, focus: CGRect, at time: Double? = nil, image given: CGImage? = nil,
+                        subject: CGRect? = nil) async -> URL? {
         #if os(iOS)
         // (An iPhone's notification step has little memory: a clip's frame is made a little smaller there, as it
         // always was. A picture is decoded once at its own size, which takes less than making a smaller copy of it.)
@@ -741,9 +749,18 @@ enum CameraEventMedia {
         #endif
         var source = given
         if source == nil { source = await picture(file, maxSide: side, at: time) }
-        guard let image = source, max(image.width, image.height) >= 1280,
-              let cut = SubjectCrop.crop(image, unit: widened(focus, width: image.width, height: image.height)),
+        guard let image = source, max(image.width, image.height) >= leastSide else { return nil }
+        let window = widened(focus, width: image.width, height: image.height)
+        guard let cut = SubjectCrop.crop(image, unit: window),
               cut.width >= 64, cut.height >= 64, let f = folder else { return nil }
+        // Where the person is in the cut.
+        var who: CGRect?
+        if let subject, window.width > 0, window.height > 0 {
+            let r = CGRect(x: (subject.minX - window.minX) / window.width, y: (subject.minY - window.minY) / window.height,
+                           width: subject.width / window.width, height: subject.height / window.height)
+                .intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+            if !r.isNull, r.width > 0.03, r.height > 0.03 { who = r }
+        }
         // Made clear first, on its own tones (a car seen across the street from the porch came out milky): then
         // enlarged and sharpened, which shows more of edges that are there. (On an iPhone, whose notification step has
         // little memory, only a cut of a size it can spare a copy of: the Mac's own close-up is made clear anyway.)
@@ -752,9 +769,11 @@ enum CameraEventMedia {
         #else
         let room = true
         #endif
-        let clear = room ? (PictureTone.clarified(cut) ?? cut) : cut
+        let clear = room ? (PictureTone.clarified(cut, subject: who) ?? cut) : cut
         #if os(macOS)
-        let shown = enlarged(clear) ?? clear
+        // A small cut is made larger and sharpened as it is; one large enough has its edges made crisper (the stream
+        // is soft, and the close-up is what's looked at).
+        let shown = enlarged(clear) ?? crisp(clear) ?? clear
         #else
         let shown = clear
         #endif
@@ -797,6 +816,20 @@ enum CameraEventMedia {
             if let sharper = sharpen.outputImage { out = sharper }
         }
         return ci.createCGImage(out, from: whole)
+    }
+
+    /// [image] with its edges a little crisper (an unsharp mask two pixels wide, at half strength: tried on the
+    /// family's own alert pictures, brickwork and a car's lines come out clearer and nothing rings). nil when it
+    /// can't be made.
+    static func crisp(_ image: CGImage) -> CGImage? {
+        guard image.width >= 64, image.height >= 64, let sharpen = CIFilter(name: "CIUnsharpMask") else { return nil }
+        let source = CIImage(cgImage: image)
+        // (Its edges repeated outwards first, so the picture's border isn't darkened.)
+        sharpen.setValue(source.clampedToExtent(), forKey: kCIInputImageKey)
+        sharpen.setValue(2.0, forKey: kCIInputRadiusKey)
+        sharpen.setValue(0.5, forKey: kCIInputIntensityKey)
+        guard let out = sharpen.outputImage else { return nil }
+        return ci.createCGImage(out, from: source.extent)
     }
 
     /// The Mac's close-up of [key]'s event, while it's fresh (CameraShare's GET /close): the iPhones attach it as it

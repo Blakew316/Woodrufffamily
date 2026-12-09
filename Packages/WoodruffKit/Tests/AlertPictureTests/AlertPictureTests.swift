@@ -183,4 +183,54 @@ final class AlertPictureTests: XCTestCase {
         XCTAssertEqual(Int(curve[120]), 171, accuracy: 2)
         XCTAssertEqual(Int(curve[245]), 253, accuracy: 2)
     }
+
+    // MARK: Somebody in shade (PictureTone.shadeCurve)
+
+    func testSomebodyInThePorchsShadeAgainstASunlitStreetIsBroughtOut() throws {
+        // The family's front door: the visitor dark all through under the porch, the street behind them in the sun.
+        let person = histogram([(20, 70, 20_000)])
+        let cut = histogram([(20, 70, 20_000), (150, 240, 80_000)])
+        let curve = try XCTUnwrap(PictureTone.shadeCurve(after: nil, subject: person, picture: cut))
+        // Their middle tone comes well up, never past where it's aimed; the street hardly moves; nothing runs backwards.
+        XCTAssertGreaterThan(Int(curve[45]), 70)
+        XCTAssertLessThanOrEqual(Int(curve[45]), PictureTone.shadeTo + 2)
+        XCTAssertLessThan(Int(curve[230]) - 230, 3)
+        XCTAssertEqual(curve[0], 0)
+        XCTAssertEqual(curve[255], 255)
+        for v in 0..<255 { XCTAssertLessThanOrEqual(curve[v], curve[v + 1]) }
+    }
+
+    func testSomebodyInTheSunInADarkCoatIsLeftAsTheyAre() {
+        // Dark clothes, a lit face and hands: a tenth and more of them is bright, so it isn't shade.
+        let person = histogram([(15, 60, 12_000), (150, 220, 8_000)])
+        let cut = histogram([(15, 60, 12_000), (120, 240, 88_000)])
+        XCTAssertNil(PictureTone.shadeCurve(after: nil, subject: person, picture: cut))
+    }
+
+    func testASubjectNoDarkerThanThePictureIsLeftAsItIs() {
+        // As bright as what's round them.
+        XCTAssertNil(PictureTone.shadeCurve(after: nil, subject: histogram([(100, 180, 20_000)]),
+                                            picture: histogram([(90, 200, 100_000)])))
+        // A night picture, dark all over: lifting it is the whole picture's curve's job, not this one's.
+        XCTAssertNil(PictureTone.shadeCurve(after: nil, subject: histogram([(10, 60, 20_000)]),
+                                            picture: histogram([(10, 70, 100_000)])))
+    }
+
+    func testTheShadeIsJudgedOnThePictureAsItsOwnCurveLeavesIt() throws {
+        // A cut its own curve has already cleared: the visitor's tones are read through that curve first, and one
+        // that curve brings out of the shade isn't lifted a second time.
+        let person = histogram([(20, 70, 20_000)])
+        let cut = histogram([(20, 70, 20_000), (150, 240, 80_000)])
+        let lifted = (0...255).map { UInt8(min(255, $0 * 3)) }
+        XCTAssertNil(PictureTone.shadeCurve(after: lifted, subject: person, picture: cut))
+        XCTAssertNotNil(PictureTone.shadeCurve(after: (0...255).map { UInt8($0) }, subject: person, picture: cut))
+    }
+
+    func testTheShareOfAPictureUnderABrightness() throws {
+        let even = histogram([(0, 99, 100_000)])
+        XCTAssertEqual(try XCTUnwrap(PictureTone.middle(even, through: nil)), 49, accuracy: 1)
+        XCTAssertEqual(try XCTUnwrap(PictureTone.middle(even, through: nil, share: 0.9)), 89, accuracy: 1)
+        // Too few pixels to judge by.
+        XCTAssertNil(PictureTone.middle(histogram([(0, 9, 30)]), through: nil))
+    }
 }

@@ -884,7 +884,9 @@ final class NestAlerts {
             /// Activity); nil when that picture couldn't be read, and nothing changed. [toTVs]: its picture goes to the
             /// Google TVs and the LG too (once per alert: the first time it has one). On the main actor, as all it
             /// touches is (a function made inside the task isn't, by itself).
-            @MainActor func show(_ got: (file: URL, source: EventPicture.Source)?, again: Bool, toTVs: Bool) async -> (picture: String, cut: Bool, push: Task<Bool, Never>?)? {
+            /// [small]: its picture is under 1280 pixels across (the stream was at a low size just then).
+            /// [larger]: it's the same alert again with a full-size picture in a small one's place.
+            @MainActor func show(_ got: (file: URL, source: EventPicture.Source)?, again: Bool, toTVs: Bool, larger: Bool = false) async -> (picture: String, cut: Bool, push: Task<Bool, Never>?, small: Bool)? {
                 if again {
                     c.sound = nil
                     c.interruptionLevel = .passive
@@ -966,7 +968,11 @@ final class NestAlerts {
                 // the iPhones fetch it for theirs (the camera share's GET /close).
                 var close: URL?
                 if let shown {
-                    if let focus { close = await CameraEventMedia.closeUp(shown, focus: focus, image: made?.image) }
+                    // (For a person, where they are: the frame picked from the stream says; else the middle of the
+                    // framing put round them.)
+                    let who: CGRect? = SubjectCrop.kind(title) == .person
+                        ? (picked?.subject ?? focus.map { $0.insetBy(dx: $0.width * 0.15, dy: $0.height * 0.1) }) : nil
+                    if let focus { close = await CameraEventMedia.closeUp(shown, focus: focus, image: made?.image, subject: who) }
                     if let a = CameraEventMedia.attachment(close ?? shown) { c.attachments = [a] }
                 }
                 // In the log: what the picture is, how large, and how large the close-up cut from it (a small one is a
@@ -993,10 +999,11 @@ final class NestAlerts {
                     let kind = CameraEventMedia.alertKind(title)
                     TVCameraPicture.send(camera: camera, name: body, kind: kind == "event" ? "motion" : kind, event: event,
                                          session: eventSession, at: happened ?? received, cropped: close != nil, file: forTVs,
-                                         rank: TVCameraPicture.rank(source: got?.source.rawValue, cropped: close != nil),
+                                         rank: TVCameraPicture.rank(source: got?.source.rawValue, cropped: close != nil) + (larger ? TVCameraPicture.overSmall : 0),
                                          taken: keptAt ?? happened ?? received)
                 }
-                let result = (picture: what, cut: close != nil, push: pushing)
+                let result = (picture: what, cut: close != nil, push: pushing,
+                              small: made.map { max($0.image.width, $0.image.height) < CameraEventMedia.leastSide } ?? false)
                 guard !quiet else { return result }
                 // The camera's page lists its last events: this one's picture is kept for it, and its clip (now, if
                 // Google's has come; else when it does, a few seconds after the event or in a later message).
@@ -1046,8 +1053,11 @@ final class NestAlerts {
             Task {
                 var line = CameraEventMedia.alertLine(camera: body, title: title, happened: happened, shown: shownAt,
                                                       picture: first?.picture ?? "none", cut: first?.cut ?? false)
-                if let better = await race.better(than: got?.source, until: received.addingTimeInterval(20)),
-                   let then = await show(better, again: true, toTVs: true) {
+                // (One that went out small, the stream at a low size just then, also gets the same moment at the
+                // stream's full size when that comes in the next ten seconds.)
+                let small = first?.small ?? false
+                if let better = await race.better(than: got?.source, small: small, until: received.addingTimeInterval(20)),
+                   let then = await show(better, again: true, toTVs: true, larger: small && better.source.rawValue >= (got?.source.rawValue ?? 0)) {
                     let after = happened.map { String(format: " %.1f s after it happened", Date().timeIntervalSince($0)) } ?? ""
                     line += "; a better one\(after): \(then.picture), \(then.cut ? "close on its subject" : "whole")"
                 }
@@ -1473,16 +1483,49 @@ private final class EventPicture {
     /// While the moment it happened is still being picked from the stream, a frame of the stream now that came first
     /// waits for it (as `result` does), until [deadline]: the alert was updated with that frame, and the moment, a better
     /// one, never came.
-    func better(than sent: Source?, until deadline: Date) async -> (file: URL, source: Source)? {
+    /// [small]: the alert went out with a picture under 1280 pixels across (Google's stream sends a small one for a
+    /// while after it starts, and when its connection is poor: seven of a hundred of the family's alerts, a blur on
+    /// the phone). The stream's later frames are then looked through every second and a half for ten seconds, and
+    /// the moment at full size is a better picture too (`larger`).
+    func better(than sent: Source?, small: Bool = false, until deadline: Date) async -> (file: URL, source: Source)? {
         let bar = sent?.rawValue ?? Int.max
-        guard bar > Source.google.rawValue else { return nil }
+        guard bar > Source.google.rawValue || small else { return nil }
+        let lookUntil = Date().addingTimeInterval(10)
+        var nextLook = Date().addingTimeInterval(1.2)
         while Date() < deadline {
             if let b = best, b.source.rawValue < bar,
                !(findingMoment && b.source.rawValue > Source.moment.rawValue) { return b }
+            if small, Date() >= nextLook {
+                if Date() < lookUntil {
+                    nextLook = Date().addingTimeInterval(1.5)
+                    if let got = await larger() { return got }
+                } else if bar <= Source.google.rawValue {
+                    // (Nothing else can come for it.)
+                    return nil
+                }
+            }
             try? await Task.sleep(nanoseconds: 200_000_000)
         }
         if let b = best, b.source.rawValue < bar { return b }
         return nil
+    }
+
+    /// The moment it happened, picked again from the stream's frames now that later ones have come, when that brings
+    /// a full-size frame that still shows what the alert is about: the person for a person's alert, something
+    /// clearly changed for a vehicle's or a package's (a clear picture of an empty drive is no better than a small
+    /// one with the car in it), any for motion.
+    private func larger() async -> (file: URL, source: Source)? {
+        guard !findingMoment, let happened,
+              let got = await StreamMoment.pick(camera: camera, key: key, happened: happened, title: title),
+              let size = CameraEventMedia.pixelSize(got.file), max(size.width, size.height) >= CameraEventMedia.leastSide else { return nil }
+        switch SubjectCrop.kind(title) {
+        case .person: if got.subject == nil { return nil }
+        case .whole: break
+        default: if got.moved == nil { return nil }
+        }
+        momentWhy = got.why + ", at the stream’s full size"
+        momentPick = got
+        return (got.file, .moment)
     }
 }
 #endif

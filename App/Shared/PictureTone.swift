@@ -37,7 +37,9 @@ enum PictureTone {
     /// darker than `shade` and at least `shadeGap` darker than the picture's, the dark tones are lifted until it
     /// reaches `shadeTo`, by at most `mostShadeLift`. Black stays black and the bright parts hardly move (the lift is
     /// `x(1-x)³`: most of it a quarter of the way up).
-    static let shade = 80, shadeGap = 30, shadeTo = 104
+    /// Only a subject dark all through (nine tenths of it under `shadeTop`): somebody in the sun in a black coat has
+    /// a lit face and hands, and stays as they are.
+    static let shade = 80, shadeGap = 30, shadeTo = 104, shadeTop = 125
     static let mostShadeLift = 1.7
 
     /// The curve every red, green and blue value goes through, for a picture whose brightness values (0 to 255) are
@@ -119,15 +121,17 @@ enum PictureTone {
         return moved < 8 ? nil : table
     }
 
-    /// The brightness below which half of what [histogram] counts is, once through [table] (nil: as it is).
-    static func middle(_ histogram: [Int], through table: [UInt8]?) -> Int? {
+    /// The brightness below which [share] (half, unless said) of what [histogram] counts is, once through [table]
+    /// (nil: as it is).
+    static func middle(_ histogram: [Int], through table: [UInt8]?, share: Double = 0.5) -> Int? {
         guard histogram.count == 256 else { return nil }
         let total = histogram.reduce(0, +)
         guard total >= 64 else { return nil }
+        let target = Double(total) * share
         var sum = 0
         for (v, n) in histogram.enumerated() {
             sum += n
-            if sum * 2 >= total { return table.map { Int($0[v]) } ?? v }
+            if Double(sum) >= target { return table.map { Int($0[v]) } ?? v }
         }
         return nil
     }
@@ -138,7 +142,8 @@ enum PictureTone {
     static func shadeCurve(after table: [UInt8]?, subject: [Int], picture: [Int]) -> [UInt8]? {
         guard table == nil || table?.count == 256,
               let s = middle(subject, through: table), let p = middle(picture, through: table),
-              s < shade, p - s >= shadeGap, s > 2 else { return nil }
+              let top = middle(subject, through: table, share: 0.9),
+              s < shade, p - s >= shadeGap, s > 2, top < shadeTop else { return nil }
         let m = Double(s) / 255
         let lift = min(mostShadeLift, (Double(shadeTo) / 255 - m) / (m * (1 - m) * (1 - m) * (1 - m)))
         guard lift > 0.15 else { return nil }
@@ -163,6 +168,35 @@ enum PictureTone {
     }
 
     #if canImport(CoreGraphics)
+    /// How bright [image] is: its brightness values counted (256 counts) on about 200,000 of its pixels, evenly
+    /// spread; nil when it can't be read. (A frame of an event's video, for the clip's curve: `ClipTone`.)
+    static func histogram(_ image: CGImage) -> [Int]? {
+        let w = image.width, h = image.height
+        guard w > 0, h > 0, w * h <= 16_000_000,
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: space,
+                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue),
+              let data = ctx.data else { return nil }
+        ctx.interpolationQuality = .none
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let rowBytes = ctx.bytesPerRow
+        let px = data.bindMemory(to: UInt8.self, capacity: rowBytes * h)
+        let step = max(1, Int((Double(w * h) / 200_000).squareRoot()))
+        var counts = [Int](repeating: 0, count: 256)
+        var y = 0
+        while y < h {
+            let row = px + y * rowBytes
+            var x = 0
+            while x < w {
+                let p = row + x * 4
+                counts[(Int(p[0]) * 77 + Int(p[1]) * 150 + Int(p[2]) * 29) >> 8] += 1
+                x += step
+            }
+            y += step
+        }
+        return counts
+    }
+
     /// [image] made clear (`curve`), or nil when it's clear as it is (or couldn't be read). [band]: the rows that will
     /// be seen (shares of the picture's height, from its top), when it's shown cut to a wide tile: the widgets show
     /// the middle of a square doorbell picture, the street through the porch, and that band is made clear by its own
