@@ -614,22 +614,35 @@ extension CameraShare {
 /// POST /api/camera-picture to every Woodruff TV this Mac is paired with (`Fleet.hubs`; the Apple TVs aren't among
 /// them, and get theirs from GET /events), with the pairing key as every request to them carries it. It never holds
 /// up an alert: it goes on its own, three seconds for each TV and once more at most, and a TV on a build from before
-/// (it answers 404) is left be.
+/// (it answers 404) is left be. A better picture of the same alert that comes in its first twenty seconds is sent the
+/// same way: a TV puts it in the first one's place when its `rank` is higher (so the same picture reaching a TV twice,
+/// from this Mac and passed on by a linked TV, changes nothing the second time; a TV on an older build keeps its first).
 enum TVCameraPicture {
+    /// How good a picture is, for a TV to tell a better one from the same one sent twice: the event's own picture
+    /// over the stream's moment, that over a frame of the stream now, the camera's kept still last; and of two from
+    /// the same place, the close-up over the whole picture. [source]: `EventPicture.Source`'s number (0 the best).
+    nonisolated static func rank(source: Int?, cropped: Bool) -> Int {
+        let place = max(0, 9 - (source ?? 9))
+        return place * 2 + (cropped ? 1 : 0)
+    }
+
     /// [kind]: doorbell, person, motion or vehicle. [file]: the close-up, or the whole picture when nothing was found
-    /// to close in on ([cropped] false).
+    /// to close in on ([cropped] false). [taken]: when the picture itself was taken (the event's time, or earlier for
+    /// the camera's kept still).
     @MainActor
-    static func send(camera: String, name: String, kind: String, event: String?, session: String?, at: Date, cropped: Bool, file: URL) {
+    static func send(camera: String, name: String, kind: String, event: String?, session: String?, at: Date, cropped: Bool, file: URL,
+                     rank: Int = 0, taken: Date? = nil) {
         guard PushRelay.updaterRole() == "hub", !Demo.isOn else { return }
         let hubs = Fleet.shared.hubs
         guard !hubs.isEmpty else { return }
         let ms = Int64(at.timeIntervalSince1970 * 1000)
         Task.detached(priority: .utility) {
             guard let jpeg = await CameraEventMedia.smallJPEG(file, maxSide: 720, bytes: 150_000) else { return }
-            let fields: [String: Any] = [
+            var fields: [String: Any] = [
                 "camera": camera, "name": name, "kind": kind, "event": event ?? "", "session": session ?? "",
-                "at": ms, "cropped": cropped, "picture": jpeg.base64EncodedString(),
+                "at": ms, "cropped": cropped, "rank": rank, "picture": jpeg.base64EncodedString(),
             ]
+            if let taken { fields["taken"] = Int64(taken.timeIntervalSince1970 * 1000) }
             guard let body = try? JSONSerialization.data(withJSONObject: fields) else { return }
             await withTaskGroup(of: Void.self) { group in
                 for hub in hubs {
@@ -641,8 +654,14 @@ enum TVCameraPicture {
                                 return
                             } catch let e as TVError {
                                 // It answered: an older build (404), a key it turns down, or anything else it won't
-                                // take is not sent again.
-                                if let status = e.status, status < 500 { return }
+                                // take is not sent again. Anything but the older build is said in the log (a TV that
+                                // turned every picture down left nothing there).
+                                if let status = e.status, status < 500 {
+                                    if status != 404 {
+                                        PushRelay.log.notice("camera picture for \(name, privacy: .public): \(hub.name, privacy: .public) turned it down (\(status, privacy: .public))")
+                                    }
+                                    return
+                                }
                             } catch {}
                             if attempt == 0 { try? await Task.sleep(nanoseconds: 1_000_000_000) }
                         }
