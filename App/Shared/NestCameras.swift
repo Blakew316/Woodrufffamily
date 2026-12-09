@@ -401,13 +401,17 @@ final class NestCameras {
             .sorted { ($0.doorbell ? 0 : 1, $0.name) < ($1.doorbell ? 0 : 1, $1.name) }
             // Signed out while Google answered: nothing comes back.
             guard connected else { return }
-            // The cameras Google lists without event snapshots aren't asked for them (`keepNoSnapshots`).
-            CameraEventMedia.keepNoSnapshots(devices.compactMap { d -> String? in
+            // The cameras that make no event snapshots aren't asked for them (`keepNoSnapshots`): the ones Google
+            // lists without them, and every one that streams over WebRTC. (Google still lists snapshots for the
+            // family's six, moved over from the Nest app, and refuses every one asked for: the list stayed empty, and
+            // each alert went on spending camera commands on them, on every device.)
+            let unlisted = devices.compactMap { d -> String? in
                 guard let name = d["name"] as? String, let traits = d["traits"] as? [String: Any],
                       traits["sdm.devices.traits.CameraLiveStream"] != nil,
                       traits["sdm.devices.traits.CameraEventImage"] == nil else { return nil }
                 return name
-            }.sorted())
+            }
+            CameraEventMedia.keepNoSnapshots(Array(Set(unlisted + found.filter { $0.webRTC }.map { $0.id })).sorted())
             // Only a real change reaches Home (and is kept for the next launch); most looks find the same cameras.
             if found != cameras {
                 cameras = found
