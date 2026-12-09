@@ -2117,7 +2117,9 @@ class Updater(object):
         STUCK_AFTER isn't running its main thread. It's quit and opened again, but only:
         - once it has been seen alive (so an app that never writes, or can't, is quit once at most, not over and over):
           the one running now, by the process id it writes after the time. What another process wrote (the app before
-          an update, or before a rollback to a build that never writes) says nothing about this one;
+          an update, or before a rollback to a build that never writes) says nothing about this one. The app writes
+          its first word the moment it starts, so one that froze in its start has its own to go stale; one that froze
+          before even that is left (it can't be told from a build that never writes);
         - when two looks CLOSED_GRACE to STUCK_WITHIN apart both find it so (a Mac just woken finds what was written
           before it slept, and the app writes again within 20 seconds: looks further apart than that start over);
         - when the Mac was awake for CLOSED_GRACE between those two looks (one that slept between them, or woke for a

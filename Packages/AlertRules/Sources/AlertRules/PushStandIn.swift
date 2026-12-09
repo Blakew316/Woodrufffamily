@@ -19,13 +19,15 @@ import Foundation
 /// - no other Mac says it has the job.
 /// Of the followers heard ready, the one with the lowest id takes it at once. Another takes it when that one hasn't
 /// within `grace` (it just woke, or it isn't at home), and a MacBook off its charger only after `batteryGrace`: a
-/// desktop goes first.
+/// desktop goes first. A Mac whose search of the network has just failed can't hear whether another has the job: it
+/// doesn't take it until the search shows something again, or `fresh` has passed (`deaf`).
 ///
 /// The Mac that has the job keeps it, at home, until the Mac Studio is heard or reached again. Another follower
 /// heard ready doesn't take it away, and nor does this Mac's own sleep. It gives way only to a lower id that has the
 /// job too (two that took it in the same moment), and it isn't taken for away on one look at which it can't show
-/// it's at home (`patience`). Every alert has its own id, so one sent by two Macs in the moment they overlap shows
-/// once on an iPhone.
+/// it's at home (`patience`). But one plainly on another network (a MacBook opened somewhere else) is away at once,
+/// and tells the iPhones nothing: from there it knows nothing of the Mac Studio. Every alert has its own id, so one
+/// sent by two Macs in the moment they overlap shows once on an iPhone.
 ///
 /// A follower on a build from before this can't say whether it has the job, and takes it by the old rule (the lowest
 /// id sends). So a lower id on such a build is waited for, and given way to, as before: one sends, not two.
@@ -65,12 +67,16 @@ public enum PushStandIn {
         public var quiet: [String]
         /// A MacBook off its charger.
         public var onBattery: Bool
+        /// This Mac can't hear the others just now (`deaf(since:now:)`): one of them may have the job.
+        public var deaf: Bool
 
         public init(role: String?, ready: Bool, atHome: Bool, hubLast: Date, hubHeard: Bool, followers: [String], id: String,
-                    standing: Bool = false, standers: [String] = [], quiet: [String] = [], onBattery: Bool = false) {
+                    standing: Bool = false, standers: [String] = [], quiet: [String] = [], onBattery: Bool = false,
+                    deaf: Bool = false) {
             self.role = role; self.ready = ready; self.atHome = atHome; self.hubLast = hubLast
             self.hubHeard = hubHeard; self.followers = followers; self.id = id
             self.standing = standing; self.standers = standers; self.quiet = quiet; self.onBattery = onBattery
+            self.deaf = deaf
         }
     }
 
@@ -85,6 +91,8 @@ public enum PushStandIn {
         if s.quiet.contains(where: { $0 < s.id }) { return false }
         // The Mac that has the job keeps it: it gives way only to a lower id that has it too.
         if s.standing { return s.standers.allSatisfy { s.id <= $0 } }
+        // It can't hear the others just now: one of them may have it.
+        if s.deaf { return false }
         // Somebody has it.
         if !s.standers.isEmpty { return false }
         // A desktop goes first.
@@ -101,11 +109,21 @@ public enum PushStandIn {
         s.role == "follower" && s.ready && !s.hubHeard && now.timeIntervalSince(s.hubLast) >= after / 2
     }
 
+    /// Whether this Mac can't hear the others at [now]: its search of the network failed at [since] and has shown
+    /// nothing since (nil: it hasn't failed, or it has shown something). For `fresh` at most: what another Mac last
+    /// said would count no more by then, and a search that never comes back doesn't keep this Mac from the job for
+    /// good.
+    public static func deaf(since: Date?, now: Date) -> Bool {
+        guard let since else { return false }
+        return now.timeIntervalSince(since) < fresh
+    }
+
     /// Whether this Mac counts as at home at a look: it showed so ([atHome]), or it has the job and has failed to for
     /// fewer than `patience` looks running ([misses], this look among them). One look says little: a TV slow to
-    /// answer, the Wi‑Fi not back after waking.
-    public static func countsAsHome(atHome: Bool, standing: Bool, misses: Int) -> Bool {
-        atHome || (standing && misses < patience)
+    /// answer, the Wi‑Fi not back after waking. Not when it's plainly on another network ([elsewhere]: it has an
+    /// address, and the family's TVs aren't on that network): that Mac is away, and isn't waited for.
+    public static func countsAsHome(atHome: Bool, standing: Bool, misses: Int, elsewhere: Bool = false) -> Bool {
+        atHome || (standing && !elsewhere && misses < patience)
     }
 
     /// Why a Mac starts or stops sending in the Mac Studio's place.
@@ -117,6 +135,8 @@ public enum PushStandIn {
         case hubBack
         /// It stops: another Mac has the job.
         case anotherMac
+        /// It stops: it's on another network, away from home.
+        case away
         /// It stops for any other reason: it can't show it's at home any more, or it no longer sends.
         case stopped
     }
@@ -137,7 +157,9 @@ public enum PushStandIn {
 
     /// What the iPhones are told when the Mac called [name] starts or stops sending in the Mac Studio's place; nil
     /// for nothing. The Mac Studio is said to be back only when it is: a Mac that stops for another reason says that
-    /// it stopped, and one that leaves the job to another Mac says nothing (the alerts go on).
+    /// it stopped, and one that leaves the job to another Mac says nothing (the alerts go on). Nor does one that finds
+    /// itself away from home: it can't say whether the Mac Studio answers, and at home another Mac may have the job
+    /// by now (its words would take the place of that Mac's on the iPhones).
     public static func notice(_ change: Change, name: String) -> Notice? {
         switch change {
         case .started(let told):
@@ -146,7 +168,7 @@ public enum PushStandIn {
                           sound: !told, passive: told)
         case .hubBack:
             return Notice(title: "The Mac Studio is back", body: "It sends the alerts again.", sound: false, passive: true)
-        case .anotherMac:
+        case .anotherMac, .away:
             return nil
         case .stopped:
             return Notice(title: "\(name) stopped sending the alerts", body: "The Mac Studio still isn’t answering.",

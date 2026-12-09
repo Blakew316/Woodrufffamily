@@ -37,9 +37,22 @@ enum SubjectCrop {
     /// [moved]: where the picture changed around the event, when that's known: of several figures, the one there is
     /// who the alert is about; with nobody found, whatever changed there is.
     static func unitFocus(in image: CGImage, kind: Kind, moved: Moved? = nil) -> CGRect? {
+        unitFocusAndFigure(in: image, kind: kind, moved: moved).focus
+    }
+
+    /// `unitFocus`, and with it where the person is when the alert is about one and one was found in the picture:
+    /// their own rectangle, head to foot (a unit rectangle from the top left), looked for once. No figure for
+    /// anything else the framing was put round (where the picture changed, with nobody found; an animal; whatever
+    /// stands out): that has no head, and isn't somebody who could be standing in shade (`PictureTone.shadeCurve`).
+    static func unitFocusAndFigure(in image: CGImage, kind: Kind, moved: Moved? = nil) -> (focus: CGRect?, figure: CGRect?) {
         let w = CGFloat(image.width), h = CGFloat(image.height)
-        guard kind != .whole, w > 0, h > 0, let f = framing(in: image, kind: kind, moved: moved) else { return nil }
-        return CGRect(x: f.minX / w, y: f.minY / h, width: f.width / w, height: f.height / h)
+        guard kind != .whole, w > 0, h > 0, let found = subjectBox(in: image, kind: kind, moved: moved) else { return (nil, nil) }
+        // Vision's box is in unit coordinates with the origin at the bottom left: flipped to the top left here.
+        let box = turned(found.box)
+        let f = frame(CGRect(x: box.minX * w, y: box.minY * h, width: box.width * w, height: box.height * h),
+                      in: CGSize(width: w, height: h))
+        return (f.map { CGRect(x: $0.minX / w, y: $0.minY / h, width: $0.width / w, height: $0.height / h) },
+                found.person ? box : nil)
     }
 
     /// The framing of a subject already found at [box] (shares of the picture, from its top left; the picture
@@ -60,15 +73,6 @@ enum SubjectCrop {
             .intersection(CGRect(x: 0, y: 0, width: w, height: h))
         guard !r.isNull, r.width >= 1, r.height >= 1 else { return nil }
         return image.cropping(to: r)
-    }
-
-    /// The framing in the image's pixels (top-left origin, as CGImage cropping counts them).
-    private static func framing(in image: CGImage, kind: Kind, moved: Moved?) -> CGRect? {
-        guard let box = subjectBox(in: image, kind: kind, moved: moved) else { return nil }
-        let w = CGFloat(image.width), h = CGFloat(image.height)
-        // Vision's box is in unit coordinates with the origin at the bottom left: flipped to the top left here.
-        let pixels = CGRect(x: box.minX * w, y: (1 - box.maxY) * h, width: box.width * w, height: box.height * h)
-        return frame(pixels, in: CGSize(width: w, height: h))
     }
 
     /// [box] with room around it, between square and 4:3 (wider for a wide subject), at least a good quarter of the
@@ -132,7 +136,9 @@ enum SubjectCrop {
     }
 
     /// Vision's box round what the alert is about (several of them together), in unit coordinates, bottom-left origin.
-    private static func subjectBox(in image: CGImage, kind: Kind, moved: Moved?) -> CGRect? {
+    /// [person]: it's round somebody found in the picture (an alert about a person), not round where the picture
+    /// changed with nobody found.
+    private static func subjectBox(in image: CGImage, kind: Kind, moved: Moved?) -> (box: CGRect, person: Bool)? {
         let handler = VNImageRequestHandler(cgImage: image, options: [:])
         var boxes: [CGRect] = []
         switch kind {
@@ -162,11 +168,14 @@ enum SubjectCrop {
         case .whole:
             return nil
         }
-        // Nobody found: whoever it was is where the picture changed, when that's known.
-        if boxes.isEmpty, kind == .person, let changed = patch(moved) { boxes = [changed] }
         boxes = boxes.filter { !$0.isNull && $0.width > 0 && $0.height > 0 }
+        let person = kind == .person && !boxes.isEmpty
+        // Nobody found: whoever it was is where the picture changed, when that's known.
+        if boxes.isEmpty, kind == .person, let changed = patch(moved), !changed.isNull, changed.width > 0, changed.height > 0 {
+            boxes = [changed]
+        }
         guard let first = boxes.first else { return nil }
-        return boxes.dropFirst().reduce(first) { $0.union($1) }
+        return (boxes.dropFirst().reduce(first) { $0.union($1) }, person)
     }
 
     /// A box measured down from the picture's top as one measured up from its bottom (Vision's way), and back.

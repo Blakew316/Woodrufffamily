@@ -8,10 +8,11 @@ final class PushStandInTests: XCTestCase {
     /// Mac Studio 2 at home, the Mac Studio gone for [gone] seconds.
     private func seen(gone: TimeInterval = 600, role: String? = "follower", ready: Bool = true, atHome: Bool = true,
                       hubHeard: Bool = false, followers: [String] = [], id: String = "B", standing: Bool = false,
-                      standers: [String] = [], quiet: [String] = [], onBattery: Bool = false) -> PushStandIn.Seen {
+                      standers: [String] = [], quiet: [String] = [], onBattery: Bool = false,
+                      deaf: Bool = false) -> PushStandIn.Seen {
         PushStandIn.Seen(role: role, ready: ready, atHome: atHome, hubLast: now.addingTimeInterval(-gone),
                          hubHeard: hubHeard, followers: followers, id: id, standing: standing, standers: standers,
-                         quiet: quiet, onBattery: onBattery)
+                         quiet: quiet, onBattery: onBattery, deaf: deaf)
     }
 
     func testAFollowerAtHomeSendsOnceTheMacStudioHasBeenGoneThreeMinutes() {
@@ -110,6 +111,23 @@ final class PushStandInTests: XCTestCase {
         XCTAssertTrue(PushStandIn.standsIn(seen(followers: ["C"], id: "B", standing: true, quiet: ["C"]), now: now))
     }
 
+    func testAMacThatCantHearTheOthersDoesntTakeTheJob() {
+        // The MacBook (A) has the job. Mac Studio 2's (B) search of the network fails: it hears nobody now, the
+        // MacBook neither, and would take itself for the only Mac at home.
+        XCTAssertTrue(PushStandIn.standsIn(seen(gone: 86_400, id: "B"), now: now))
+        XCTAssertFalse(PushStandIn.standsIn(seen(gone: 86_400, id: "B", deaf: true), now: now))
+        XCTAssertFalse(PushStandIn.standsIn(seen(gone: 86_400, id: "B", onBattery: true, deaf: true), now: now))
+        // The Mac that has the job keeps it meanwhile.
+        XCTAssertTrue(PushStandIn.standsIn(seen(id: "B", standing: true, deaf: true), now: now))
+        // Its search failed, and has shown nothing since, for four and a half minutes at most: what another Mac last
+        // said would count no more by then.
+        XCTAssertFalse(PushStandIn.deaf(since: nil, now: now))
+        XCTAssertTrue(PushStandIn.deaf(since: now, now: now))
+        XCTAssertTrue(PushStandIn.deaf(since: now.addingTimeInterval(-269), now: now))
+        XCTAssertFalse(PushStandIn.deaf(since: now.addingTimeInterval(-270), now: now))
+        XCTAssertFalse(PushStandIn.deaf(since: now.addingTimeInterval(-3_600), now: now))
+    }
+
     func testAClockSetBackIsNotAMacStudioGone() {
         XCTAssertFalse(PushStandIn.standsIn(seen(gone: -3_600), now: now))
     }
@@ -133,6 +151,18 @@ final class PushStandInTests: XCTestCase {
         XCTAssertTrue(PushStandIn.countsAsHome(atHome: false, standing: true, misses: 3))
         XCTAssertFalse(PushStandIn.countsAsHome(atHome: false, standing: true, misses: 4))
         XCTAssertFalse(PushStandIn.countsAsHome(atHome: false, standing: true, misses: 9))
+    }
+
+    func testAMacOnAnotherNetworkIsAwayAtOnce() {
+        // The MacBook had the job when its lid was closed, and is opened at the office: on that network at its
+        // first look, it isn't waited for.
+        XCTAssertFalse(PushStandIn.countsAsHome(atHome: false, standing: true, misses: 1, elsewhere: true))
+        XCTAssertFalse(PushStandIn.countsAsHome(atHome: false, standing: false, misses: 0, elsewhere: true))
+        // With no address yet (the Wi‑Fi not back after waking) it can't tell, and that look passes.
+        XCTAssertTrue(PushStandIn.countsAsHome(atHome: false, standing: true, misses: 1, elsewhere: false))
+        // And it tells the iPhones nothing: from there it knows nothing of the Mac Studio, and at home another Mac
+        // may have the job by now.
+        XCTAssertNil(PushStandIn.notice(.away, name: "The MacBook Pro"))
     }
 
     func testAMacCountsAsHeardWhileItMayHaveMissedTwoRenewals() {

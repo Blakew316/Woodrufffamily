@@ -33,8 +33,9 @@ public enum WebOSAutoUpdate {
     }
 
     /// What's remembered for a TV once a try at the build [tag] is counted, on top of what was tried there before
-    /// ([tried]). A try that turns out not to be one (a film started while the package came down, and the TV was left
-    /// alone) is taken back by keeping [tried] as it was: the TV is seen to at the next look, not an hour on.
+    /// ([tried]). A try that turns out not to be one (a film started while the package came down, or another Mac put
+    /// the build on then, and the TV was left alone) is taken back by keeping [tried] as it was: the TV is seen to at
+    /// the next look, not an hour on.
     public static func counted(_ tried: Tried?, tag: String, now: Date) -> Tried {
         let before = tried.flatMap { $0.tag == tag ? $0.tries : nil } ?? 0
         return Tried(tag: tag, tries: before + 1, at: now)
@@ -270,10 +271,11 @@ extension Fleet {
                 if ipk == nil { ipk = try await ReleaseFeed(token: githubToken).download(asset) }
                 guard let ipk else { continue }
                 // A film may have started while the package came down (someone who has just switched the TV on picks
-                // one then): looked at once more, and left alone if so. That was no try: what was counted above is
-                // put back, so the TV is seen to at the next look once nothing plays there, not an hour on.
+                // one then), or another Mac may have put the build on: looked at once more, and left alone if so.
+                // That was no try: what was counted above is put back, so a TV left for a film is seen to at the next
+                // look once nothing plays there, not an hour on.
                 await refresh()
-                guard let still = tvs.first(where: { $0.id == tv.id }), still.playing == nil else {
+                guard let still = tvs.first(where: { $0.id == tv.id }), still.playing == nil, behind(still) else {
                     tried[tv.id] = triedBefore
                     Saved.save(WebOSAutoUpdate.key, tried)
                     continue

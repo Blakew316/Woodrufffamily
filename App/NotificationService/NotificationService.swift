@@ -40,12 +40,14 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
     /// And when it already has the Mac's small picture. (Away from home the Mac Studio's full picture can't be reached
     /// at all, and every alert was held four seconds for it.)
     private static let quick: TimeInterval = 2
-    /// And when it has that small picture and the Mac Studio's sharp one has been coming on this iPhone (it came the
-    /// last time: `CameraEventMedia.macMisses`). An iPhone asleep in a pocket has no network for its first second or
-    /// two, so in two seconds its first try hung and its second had half a second: the alert went out with the push's
-    /// small picture, a blur when opened, and the sharp one took its place a second later. With the Mac out of reach
-    /// (away from home with Tailscale off) the first alert still waits this long, about 3.6 seconds when Google has
-    /// no picture of it either; the ones after it wait the two seconds, until the Mac's picture comes again.
+    /// And when it has that small picture and the Mac Studio's sharp one has been coming on this iPhone (the last
+    /// alert that waited for it to the end got it: `CameraEventMedia.macMisses`). An iPhone asleep in a pocket has no
+    /// network for its first second or two, so in two seconds its first try hung and its second had half a second:
+    /// the alert went out with the push's small picture, a blur when opened, and the sharp one took its place a
+    /// second later. With the Mac out of reach (away from home with Tailscale off) the first alert Google has no
+    /// picture for either still waits this long, about 3.6 seconds; the ones after it wait the two seconds, until
+    /// the Mac's picture comes again. (An alert that Google's picture lets go, a second and a half in, isn't counted
+    /// either way.)
     private static let patient: TimeInterval = 3.6
     /// And for the same alert again (the Mac Studio's quiet update of it with a better picture): the first one stays
     /// on screen meanwhile, so nobody waits, and in two seconds the update often went out with the push's small
@@ -160,8 +162,13 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
             }
             closeTask?.cancel(); wholeTask.cancel()
             let macClose = closeUp.state.value, got = whole.state.value
-            // Whether the Mac Studio's picture came, for how long the next alert waits for it (`patient`).
-            if thumb != nil { CameraEventMedia.noteMac(reached: macClose != nil || got?.fromMac == true) }
+            // Whether the Mac Studio's picture came, for how long the next alert waits for it (`patient`). It counts
+            // as not coming only when it was waited for to the end and nothing came at all. When Google's picture
+            // ends the wait, a second and a half in, nothing is said either way: an iPhone still waking its Wi‑Fi
+            // hasn't asked the Mac by then. (That counted against the Mac, and the next alert, on a camera Google
+            // has no picture for, waited the two seconds and went out with the push's small picture.)
+            let reached = macClose != nil || got?.fromMac == true
+            if thumb != nil, reached || got == nil { CameraEventMedia.noteMac(reached: reached) }
             // No picture yet (the push had none): what came goes in now as it is, before anything is decoded, looked
             // at or cut from it below. That can take the second left before the hard stop, and the alert went out with
             // no picture at all, though one had come. Its close-up takes its place when it's ready in time. Nothing

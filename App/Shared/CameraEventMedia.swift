@@ -920,8 +920,10 @@ enum CameraEventMedia {
     /// [subject]: where the person is in the picture, when whoever picked it already knows (a frame of the stream:
     /// `StreamMoment`), in shares of the picture from its top left: the framing is put round that, and nobody is
     /// looked for again.
+    /// What comes back as [figure]: where the person is, when they were looked for here and found (the same shares):
+    /// the close-up brings somebody in shade out by it (`closeUp`). Nil when nobody was found, or [subject] said.
     static func keepEventPicture(_ file: URL, key: String, title: String, moved: SubjectCrop.Moved? = nil,
-                                 subject: CGRect? = nil) async -> (file: URL, focus: CGRect?, image: CGImage, still: Data?, clipTime: Double?)? {
+                                 subject: CGRect? = nil) async -> (file: URL, focus: CGRect?, image: CGImage, still: Data?, clipTime: Double?, figure: CGRect?)? {
         let kind = SubjectCrop.kind(title)
         var moved = moved
         var clipTime: Double?
@@ -953,16 +955,19 @@ enum CameraEventMedia {
             guard let full = jpeg(sent, quality: 0.9), (try? full.write(to: out, options: .atomic)) != nil else { return nil }
         }
         var focus: CGRect?
+        var figure: CGRect?
         if kind != .whole, let subject {
             focus = SubjectCrop.unitFocus(around: subject, width: image.width, height: image.height)
         } else {
             let look = max(image.width, image.height) > 1280 ? (scaled(image, maxSide: 1280) ?? image) : image
             // (The looking takes a moment with the Mac's detector: off the main thread.)
             let changed = moved
-            focus = await Task.detached(priority: .userInitiated) { SubjectCrop.unitFocus(in: look, kind: kind, moved: changed) }.value
+            let seen = await Task.detached(priority: .userInitiated) { SubjectCrop.unitFocusAndFigure(in: look, kind: kind, moved: changed) }.value
+            focus = seen.focus
+            figure = seen.figure
         }
         let still = widgetStill(sent)
-        return (out, focus, sent, still, clipTime)
+        return (out, focus, sent, still, clipTime, figure)
     }
 
     /// A focus as the push carries it ("x,y,w,h", unit rectangle from the top left).

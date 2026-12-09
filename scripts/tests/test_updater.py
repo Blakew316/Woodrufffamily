@@ -3367,6 +3367,26 @@ class HubAppStuck(UpdaterTest):
         self.assertFalse(self.state()["app_alive_seen"])
         self.assertIsNone(self.state()["app_stuck_since"])
 
+    def test_one_that_froze_just_after_an_update_is_still_quit_and_opened_again(self):
+        # The new app writes its first word the moment it starts, and freezes in its start. That word is its own
+        # (its process id), and minutes old by the end of the deploy: stuck, a minute on.
+        self.wrote(4.8)
+        self.run_once(5)
+        self.env.release = NEWER
+
+        def updated(env, opts):
+            if "mac" in opts["parts"]:
+                env.mac_pid = "5151"                    # the new build's process
+                self.wrote(0, "%d 5151\n" % (T0 + timedelta(minutes=6)).timestamp())   # its first word, and its last
+                env.clock += timedelta(minutes=5)       # the iPhone build, and the rest of the deploy
+            return all_ok(env, opts)
+        self.env.deploy = updated
+        self.env.quick_looks = 3
+        self.run_once(6)
+        self.assertEqual(self.state()["mac"]["commit"], NEWER)
+        self.assertEqual(self.env.mac_kills, [("-TERM", "5151")])
+        self.assertEqual(len(self.env.mac_opens), 1)
+
     def test_what_it_wrote_that_cant_be_read_is_nothing_to_go_by(self):
         self.wrote(5)
         self.run_once(5)

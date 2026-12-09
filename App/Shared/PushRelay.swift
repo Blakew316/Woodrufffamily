@@ -124,6 +124,9 @@ final class PushRelay {
     /// word shown again isn't a change).
     @ObservationIgnored private var freshSaid: [String: String] = [:]
     @ObservationIgnored private var freshChanged: [String: Date] = [:]
+    /// When the search for the other Macs failed, while it has shown nothing since: until it does, this Mac can't hear
+    /// whether another has the job (`PushStandIn.deaf`).
+    @ObservationIgnored private var deafSince: Date?
     /// The Mac, a follower: it sends in the Mac Studio's place, which can't be found from home (`PushStandIn`).
     private(set) var standingIn = false
     #if os(macOS)
@@ -940,11 +943,16 @@ final class PushRelay {
         }
         var seen = PushStandIn.Seen(role: role, ready: ready, atHome: false, hubLast: hubLast, hubHeard: hubHeard,
                                     followers: followers, id: DeviceID.value, standing: standingIn, standers: standers,
-                                    quiet: quiet, onBattery: Self.onBattery())
+                                    quiet: quiet, onBattery: Self.onBattery(),
+                                    deaf: PushStandIn.deaf(since: deafSince, now: Date()))
+        // This Mac is plainly on another network: it has an address, and the family's TVs aren't on that network.
+        var elsewhere = false
         if !back, standingIn || PushStandIn.nearlyDue(seen, now: Date()) {
             let shown = await Self.atHome()
+            // (With no address at all, the Wi‑Fi isn't back yet after waking: that says nothing.)
+            elsewhere = !shown && !Fleet.shared.atHome && !LANScan.recentPrefixes().isEmpty
             if shown || !standingIn { misses = 0 } else { misses += 1 }
-            seen.atHome = PushStandIn.countsAsHome(atHome: shown, standing: standingIn, misses: misses)
+            seen.atHome = PushStandIn.countsAsHome(atHome: shown, standing: standingIn, misses: misses, elsewhere: elsewhere)
             // (What was heard while it asked counts too.)
             if hubHeard { back = true }
             seen.hubLast = hubLast
@@ -952,6 +960,7 @@ final class PushRelay {
             seen.followers = followers
             seen.standers = standers
             seen.quiet = quiet
+            seen.deaf = PushStandIn.deaf(since: deafSince, now: Date())
         }
         let on = PushStandIn.standsIn(seen, now: Date())
         if on != standingIn {
@@ -960,6 +969,9 @@ final class PushRelay {
                                     why: "the Mac Studio hasn’t been heard or reached from home for \(Int(Date().timeIntervalSince(hubLast))) s")
             } else if back {
                 await setStandingIn(.hubBack, why: "the Mac Studio is back")
+            } else if elsewhere {
+                // (A MacBook that had the job when its lid was closed, opened somewhere else.)
+                await setStandingIn(.away, why: "this Mac is on another network")
             } else if !seen.atHome {
                 await setStandingIn(.stopped, why: "this Mac can’t show it’s at home")
             } else if (seen.standers + seen.quiet).contains(where: { $0 < seen.id }) {
@@ -1058,7 +1070,7 @@ final class PushRelay {
     /// Starts or stops sending in the Mac Studio's place, and says so: in the log, in the family's log, and to the
     /// iPhones (they'd otherwise hear nothing of a Mac Studio that's off until something was missed). What the
     /// iPhones are told goes by [change] (`PushStandIn.notice`): the Mac Studio is back only when it was heard or
-    /// reached, and a Mac that leaves the job to another says nothing.
+    /// reached, and a Mac that leaves the job to another, or finds itself away from home, says nothing.
     private func setStandingIn(_ change: PushStandIn.Change, why: String) async {
         var on = false
         if case .started = change { on = true }
@@ -1149,6 +1161,8 @@ final class PushRelay {
             Task { @MainActor in
                 guard let self else { return }
                 self.browseRetry = 5
+                // (The search shows something again: the others can be heard.)
+                self.deafSince = nil
                 self.heard = found
                 self.heardFollower = said
                 self.heardStanding = has
@@ -1173,6 +1187,9 @@ final class PushRelay {
                 self.heardStanding = [:]
                 self.heardFresh = [:]
                 self.otherRelays = []
+                // Nothing can be heard until the search shows something again, a Mac that has the job neither: this
+                // Mac doesn't take it meanwhile (`PushStandIn.deaf`; from the first failure of several running).
+                self.deafSince = self.deafSince ?? Date()
                 // (Nothing is heard now, the Mac Studio neither: not left as it was until the next renewal.)
                 self.recount()
                 let wait = self.browseRetry

@@ -37,10 +37,13 @@ enum PictureTone {
     /// darker than `shade` and at least `shadeGap` darker than the picture's, the dark tones are lifted until it
     /// reaches `shadeTo`, by at most `mostShadeLift`. Black stays black and the bright parts hardly move (the lift is
     /// `x(1-x)³`: most of it a quarter of the way up).
-    /// Only a subject dark all through (nine tenths of it under `shadeTop`), head and all: somebody in the sun in a
-    /// black coat has a lit face, and stays as they are. Their head is looked at by itself (`litFace`): the subject
-    /// is counted in the middle of its rectangle, which on somebody standing is coat and legs, so a clear picture of
-    /// them in the sun was lifted, lighter and flatter.
+    /// Only a subject dark all through (nine tenths of it under `shadeTop`) in a picture that is bright round them
+    /// (its own middle at `shadeTop` or brighter: the daylight behind). The subject is counted in the middle of its
+    /// rectangle, which on somebody standing is coat and legs: dark clothes in the sun are as dark there as shade,
+    /// and a clear picture of them was lifted, lighter and flatter. On a drive or a lawn the picture round them
+    /// isn't that bright, and it stays as it came; so does one where their head, looked at by itself (`litFace`), is
+    /// lit. Both only ever hold the lift back. Somebody in dark clothes on pale ground whose face doesn't show (seen
+    /// from behind, or under a hood) is still taken for somebody in shade.
     static let shade = 80, shadeGap = 30, shadeTo = 104, shadeTop = 125
     static let mostShadeLift = 1.7
 
@@ -140,12 +143,12 @@ enum PictureTone {
 
     /// [table] (the picture's own curve; nil: none, the picture as it is) with the dark tones lifted, for a picture
     /// cut close on a subject in shade: [subject] counts the subject's brightness values, [picture] the whole cut's.
-    /// nil when the subject isn't in shade (the picture keeps [table]).
+    /// nil when the subject isn't in shade with daylight behind (the picture keeps [table]).
     static func shadeCurve(after table: [UInt8]?, subject: [Int], picture: [Int]) -> [UInt8]? {
         guard table == nil || table?.count == 256,
               let s = middle(subject, through: table), let p = middle(picture, through: table),
               let top = middle(subject, through: table, share: 0.9),
-              s < shade, p - s >= shadeGap, s > 2, top < shadeTop else { return nil }
+              s < shade, p - s >= shadeGap, p >= shadeTop, s > 2, top < shadeTop else { return nil }
         let m = Double(s) / 255
         let lift = min(mostShadeLift, (Double(shadeTo) / 255 - m) / (m * (1 - m) * (1 - m) * (1 - m)))
         guard lift > 0.15 else { return nil }
@@ -158,7 +161,8 @@ enum PictureTone {
 
     /// Whether the subject's head is lit: [head] counts the brightness values of the head by itself (`headPatch`),
     /// and its middle, once through [table] (the picture's own curve; nil: as it is), is at `shadeTop` or brighter.
-    /// Somebody in the sun in dark clothes, not in shade. (A head too small to count says nothing: false.)
+    /// Somebody in the sun in dark clothes, not in shade. It takes a face turned to the camera in a rectangle drawn
+    /// close round them: half the patch has to be lit. (A head too small to count says nothing: false.)
     static func litFace(_ head: [Int], through table: [UInt8]?) -> Bool {
         guard table == nil || table?.count == 256, let m = middle(head, through: table) else { return false }
         return m >= shadeTop

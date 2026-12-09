@@ -17,7 +17,8 @@ enum AliveNote {
             .appendingPathComponent("Library/Application Support/Woodruff Family/Updater/app-alive")
     }
 
-    /// What the file holds: seconds since 1970, then this app's process id (for whoever reads the folder by hand).
+    /// What the file holds: seconds since 1970, then this app's process id. The updater goes by a note only when the
+    /// process now running wrote it (`restart_if_stuck` in `scripts/updater.py`), so both stay, in this order.
     nonisolated static func line(at time: Date, pid: Int32) -> String {
         "\(Int(time.timeIntervalSince1970)) \(pid)\n"
     }

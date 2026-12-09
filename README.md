@@ -202,20 +202,29 @@ click makes it the whole window, another goes back to live). The Apple TV plays 
 and Woodruff is on screen; while an alert's card is up there, Play/Pause on the remote opens its camera (the card
 says so).
 
-The Mac Studio sends the pushes. When it can't be found from home for three minutes (off, asleep or off the network),
-another of the family's Macs sends in its place until it's back (`PushStandIn`): one that is at home (a TV answers
-it), has the push key and has Send from This Mac on. While it does, an iPhone's alert has the push's small picture,
-and the Apple TVs' alerts and the pictures on the TVs' cards wait for the Mac Studio. A Mac Studio whose Woodruff is
-open but frozen is quit and opened again by its updater: the app writes the time every 20 seconds (`AliveNote`), and
-one that has written nothing for three minutes, at two looks in a row, is taken for stuck. When three alerts in a row
-reach an iPhone without a push (they came late, and only because Woodruff was open there), Settings on that iPhone
-says so under Needs Attention, with what it found when it looked: the Mac Studio not answering, or on and sending
-nothing (those alerts turned off there, or Send from This Mac off).
+The Mac Studio sends the pushes. When it can't be found from home (off, asleep or off the network), another of the
+family's Macs sends in its place until it's back (`PushStandIn`): about three minutes after a Mac Studio that stopped
+cleanly, up to about eight after one that dropped off the network without a word. That Mac is at home (behind a
+router it was behind while it heard the Mac Studio, or with a TV answering it), has the push key and has Send from
+This Mac on. A desktop goes before a MacBook off its charger, and the Mac that has the job keeps it; a MacBook that
+had it and is opened on another network stops at once. The Macs hear each other on the Wi‑Fi
+(`_woodruffrelay._tcp`, which the Mac app must list among its Bonjour services in `project.yml`: without it none
+heard another, and none stood in). While another Mac sends, an iPhone's alert has the push's small picture, and
+vehicle alerts, the Apple TVs' alerts and the pictures on the TVs' cards wait for the Mac Studio. A Mac Studio whose
+Woodruff is open but frozen is quit and opened again by its updater: the app writes the time and its process id every
+20 seconds from the moment it starts (`AliveNote`), and one that has written nothing for three minutes, at two looks
+in a row, is taken for stuck. The updater goes only by what the process now running wrote, so a healthy app isn't
+quit after a rollback to a build that writes nothing. When three alerts in a row reach an iPhone without a push (they
+came late, and only because Woodruff was open there), Settings on that iPhone says so under Needs Attention, with
+what it found when it looked (said for an hour after): the Mac Studio not answering, or on and sending nothing (those
+alerts turned off there, or Send from This Mac off).
 
 The alert's picture is cleared of fog on the Mac before it goes out (`PictureTone`). It is judged by its body, all
 but its darkest and lightest 3%: one dark thing and one bright thing in a picture grey all over (a room under night
 vision) used to make it count as clear. Somebody in the porch's shade against a sunlit street is brought out too,
-by the close-up's own part of the picture. An alert that came with a picture too small for its place (the push's own)
+by the close-up's own part of the picture, when the person was found in the picture. It is held back when the
+close-up round them isn't bright or their head is lit: dark clothes in the sun aren't shade. An alert that came with
+a picture too small for its place (the push's own)
 has it replaced by the full-size one as soon as that arrives, on the iPhone's alert and on a TV's card. The event's
 video is cleared the same way as it plays (`ClipTone`: one curve for the whole clip, so it doesn't flicker; the file
 stays as the camera made it).
@@ -289,7 +298,7 @@ summary of what was installed where, and names the temporary folder its logs are
   - `TVClient.swift`: every route. A TV paired here is called directly; a linked TV goes through its hub's `/api/tvs/*` relays.
   - `Fleet.swift`: the observable state: paired hubs, every TV merged from all hubs, polling, health, inbox, releases, LG remotes.
   - `Discovery.swift`: Bonjour browsing and Wake-on-LAN. `LGRemote.swift`: LG's SSAP WebSocket remote.
-  - `Releases.swift`: GitHub releases and version numbers. `WebOSInstaller.swift`: SSH install on LG TVs (Mac). `WebOSAutoUpdate.swift`: the Mac installs a newer LG build by itself. A TV that doesn't answer is taken for behind from the version last seen on it (kept between launches), or looked at over SSH when none was; one whose Woodruff has stopped is started again there, at most once an hour. A TV that was off is knocked at every half minute, so it takes a newer build within a minute or two of being switched on. What it did and why it couldn't is in `lg-updates.log`.
+  - `Releases.swift`: GitHub releases and version numbers. `WebOSInstaller.swift`: SSH install on LG TVs (Mac). `WebOSAutoUpdate.swift`: the Mac installs a newer LG build by itself. A TV that doesn't answer is taken for behind from the version last seen on it (kept between launches), or looked at over SSH when none was; one whose Woodruff has stopped is started again there, at most once an hour. A TV that was off is knocked at every half minute, so it takes a newer build within a minute or two of being switched on. The Mac Studio puts it on; another Mac that can get into the TV waits two minutes first and finds it done, so the TV isn't given the same build twice. A TV where a film starts while the package comes down is left for the next look. What it did and why it couldn't is in `lg-updates.log`.
   - `FilmStartWatch.swift`: how long each film takes to start on a TV's own player, worked out from the TV's answers
     (when its player opened, when it knew the film's length, when it began to play). Each start is a "Playback" line
     in `~/Library/Logs/Woodruff Family/diagnostics.log` on the Macs: the TV app times its starts only in Android's log.

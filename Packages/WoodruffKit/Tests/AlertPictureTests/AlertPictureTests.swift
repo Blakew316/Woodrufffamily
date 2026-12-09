@@ -238,13 +238,14 @@ final class AlertPictureTests: XCTestCase {
         return Int(px[y * rowBytes + x * 4])
     }
 
-    /// Somebody standing in a close-up 400 pixels square, in daylight: bright sky along the top, mid-grey ground, a
-    /// dark coat and dark legs with the ground showing between them, and their head as bright as [head]. `standing`
-    /// is their rectangle, head to foot.
-    private func somebodyStanding(head: UInt8) -> CGImage? {
-        picture(width: 400, height: 400, ground: 140, [
+    /// Somebody standing in a close-up 400 pixels square, in daylight: bright sky along the top, ground as bright as
+    /// [ground] (pale paving unless said), a dark coat and dark legs with the ground showing between them, and under
+    /// dark hair a face as bright as [head]. `standing` is their rectangle, head to foot.
+    private func somebodyStanding(head: UInt8, ground: UInt8 = 140) -> CGImage? {
+        picture(width: 400, height: 400, ground: ground, [
             (x: 0, y: 0, w: 400, h: 40, grey: 230),          // the sky
-            (x: 180, y: 80, w: 40, h: 40, grey: head),       // their head
+            (x: 186, y: 80, w: 28, h: 40, grey: head),       // their head
+            (x: 186, y: 80, w: 28, h: 10, grey: 30),         // its hair
             (x: 150, y: 120, w: 100, h: 140, grey: 20),      // the coat
             (x: 150, y: 260, w: 45, h: 120, grey: 45),       // one leg
             (x: 205, y: 260, w: 45, h: 120, grey: 45),       // and the other
@@ -254,16 +255,30 @@ final class AlertPictureTests: XCTestCase {
     private let standing = CGRect(x: 0.375, y: 0.2, width: 0.25, height: 0.75)
 
     func testSomebodyInTheSunInADarkCoatIsLeftAsTheyAre() throws {
-        // A clear picture: dark clothes, a lit face. The middle of their rectangle is coat and legs, as dark as shade
-        // (with a little of the ground between the legs), and by that alone the whole picture was lifted, lighter
-        // and flatter. Their head says they're in the sun: it goes out as it came.
+        // A clear picture: dark clothes, a lit face, pale paving round them. The middle of their rectangle is coat
+        // and legs, as dark as shade (with a little of the ground between the legs), and by that alone the whole
+        // picture was lifted, lighter and flatter. Their head says they're in the sun: it goes out as it came.
         let sun = try XCTUnwrap(somebodyStanding(head: 190))
         XCTAssertNil(PictureTone.clarified(sun, subject: standing))
         XCTAssertNil(PictureTone.clarified(sun))
     }
 
+    func testDarkClothesOnADriveInTheSunAreNotTakenForShade() throws {
+        // Seen from behind, their head as dark as their coat, on a drive in the sun (105: asphalt, or a lawn). The
+        // head can't say they're in the sun; the picture round them can: it isn't bright, so this isn't shade with
+        // daylight behind, and it goes out as it came. (With pale paving round them the same figure is taken for
+        // somebody in shade: the test below.)
+        let behind = try XCTUnwrap(somebodyStanding(head: 40, ground: 105))
+        XCTAssertNil(PictureTone.clarified(behind, subject: standing))
+        // Facing the camera, their rectangle drawn a little large (4% more on every side): the head's patch is
+        // then a third face, with the drive over it and beside it, and doesn't read as lit. The same.
+        let facing = try XCTUnwrap(somebodyStanding(head: 190, ground: 105))
+        XCTAssertNil(PictureTone.clarified(facing, subject: CGRect(x: 0.365, y: 0.17, width: 0.27, height: 0.81)))
+        XCTAssertNil(PictureTone.clarified(facing))
+    }
+
     func testSomebodyInShadeHeadAndAllIsStillBroughtOut() throws {
-        // The same picture with their head as dark as the rest of them: shade, and the dark tones are lifted.
+        // The first picture with their face as dark as the rest of them: shade, and the dark tones are lifted.
         let shade = try XCTUnwrap(somebodyStanding(head: 40))
         let out = try XCTUnwrap(PictureTone.clarified(shade, subject: standing))
         // Their coat, head and legs come up (20 to 47, 40 to 81, 45 to 88), the ground a little (140 to 162), and
@@ -304,6 +319,12 @@ final class AlertPictureTests: XCTestCase {
         // A night picture, dark all over: lifting it is the whole picture's curve's job, not this one's.
         XCTAssertNil(PictureTone.shadeCurve(after: nil, subject: histogram([(10, 60, 20_000)]),
                                             picture: histogram([(10, 70, 100_000)])))
+    }
+
+    func testWithNoDaylightBehindItIsNotShade() {
+        // Dark clothes on a drive in the sun: darker than what's round them, which isn't bright (its middle 103).
+        XCTAssertNil(PictureTone.shadeCurve(after: nil, subject: histogram([(20, 65, 20_000)]),
+                                            picture: histogram([(20, 65, 15_000), (90, 122, 85_000)])))
     }
 
     func testTheShadeIsJudgedOnThePictureAsItsOwnCurveLeavesIt() throws {

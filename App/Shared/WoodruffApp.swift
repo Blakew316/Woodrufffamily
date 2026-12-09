@@ -113,6 +113,10 @@ struct WoodruffApp: App {
         UpdaterStatus.listenForQuit()
         // Started with no window: the app's start runs all the same (`launch`).
         Task { @MainActor in
+            // This Mac's updater is told the app is alive from its first moment (`launch` starts this again, to no
+            // effect). The updater goes by what this process wrote, not the one before it: an app that froze in its
+            // start, before its first word (ten seconds in at the earliest with no window), was left frozen.
+            AliveNote.start()
             try? await Task.sleep(nanoseconds: 10_000_000_000)
             if !WoodruffApp.launchBegun { await WoodruffApp.launch(Fleet.shared) }
         }

@@ -891,7 +891,7 @@ final class NestAlerts {
                 // and the alerts' small picture shows it (motion: the whole picture).
                 var focus: CGRect?
                 var shown: URL?
-                var made: (file: URL, focus: CGRect?, image: CGImage, still: Data?, clipTime: Double?)?
+                var made: (file: URL, focus: CGRect?, image: CGImage, still: Data?, clipTime: Double?, figure: CGRect?)?
                 // The camera's kept picture (nothing of the moment came, and it can be ten minutes old): when it was
                 // taken. The push carries it ("pt"), so the widgets here and on the iPhones say that time, not now.
                 var keptAt = got?.source == .kept ? CameraStreams.shared.stillAt[camera] : nil
@@ -961,10 +961,12 @@ final class NestAlerts {
                 // the iPhones fetch it for theirs (the camera share's GET /close).
                 var close: URL?
                 if let shown {
-                    // (For a person, where they are, when the frame picked from the stream says: the figure found in
-                    // it. With nobody found nothing is said. The middle of the framing was given then, which isn't a
+                    // (For a person, where they are: the figure found in the frame picked from the stream, which
+                    // says so itself, or the one found in any other picture as it was kept (Google's, a ring's
+                    // first one, the stream's frame now, the camera's latest). With nobody found nothing is said,
+                    // and nobody is brought out of shade. The middle of the framing was given then, which isn't a
                     // figure and has no head to look at: a dark hedge or door there counted as somebody in shade.)
-                    let who: CGRect? = SubjectCrop.kind(title) == .person ? picked?.subject : nil
+                    let who: CGRect? = SubjectCrop.kind(title) == .person ? (picked?.subject ?? made?.figure) : nil
                     if let focus { close = await CameraEventMedia.closeUp(shown, focus: focus, image: made?.image, subject: who) }
                     if let a = CameraEventMedia.attachment(close ?? shown) { c.attachments = [a] }
                 }
