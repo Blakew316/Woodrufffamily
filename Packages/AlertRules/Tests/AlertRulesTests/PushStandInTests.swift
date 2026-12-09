@@ -1,5 +1,5 @@
 import XCTest
-@testable import WoodruffKit
+@testable import AlertRules
 
 /// Which Mac sends the family's alerts while the Mac Studio can't (`PushStandIn`).
 final class PushStandInTests: XCTestCase {

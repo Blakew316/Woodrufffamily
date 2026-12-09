@@ -8,10 +8,11 @@ All work happens on `claude/native-apps`; `README.md` explains the apps, the bui
 Every feature request or bug fix ends with exactly one release:
 
 1. The final commit of the request has `[release]` in its message and is pushed to `claude/native-apps`.
-2. CI (`.github/workflows/build.yml`) runs the quick `check` job (the script tests, about a minute); once it passes,
-   the `release` job fast-forwards the `release` branch to that commit. The full `build` job still runs alongside for
-   the record, but nothing waits for it: the Mac Studio's own build is the gate, and when it fails nothing is
-   installed anywhere (so parse-check every changed Swift file before pushing a `[release]` commit).
+2. CI (`.github/workflows/build.yml`) runs the quick `check` job (the script tests and the alert rules' Swift
+   tests, a minute or two); once it passes, the `release` job fast-forwards the `release` branch to that commit. The
+   full `build` job still runs alongside for the record, but nothing waits for it: the Mac Studio's own build is the
+   gate, and when it fails nothing is installed anywhere (so parse-check every changed Swift file before pushing a
+   `[release]` commit).
 3. Every device then updates itself. Each Mac's updater (`scripts/updater.py`, within about a minute) sees the new
    `release`: the Mac Studio builds and installs the Mac app, installs the iPhone app on both iPhones and shares
    its Mac build in iCloud Drive; the other Macs install that build, or build it themselves. The Mac Studio then
@@ -30,7 +31,8 @@ Every feature request or bug fix ends with exactly one release:
   (build 412)". The apps show the same build in Settings > General. If the Mac Studio's build failed (its status
   says so), nothing was installed: fix it and push a new `[release]` commit. If the `release` job failed for a one-off reason such as a network error,
   re-run it (`gh run rerun <id> --failed`).
-- The Swift tests don't hold a release (they need a Mac, and nothing waits for the `build` job). So also look at that
+- Only the alert rules' Swift tests (`Packages/AlertRules`, Foundation only, run on Linux in `check`) hold a release.
+  The other Swift tests don't (they need a Mac, and nothing waits for the `build` job). So also look at that
   run's `build` job once it ends: when its "WoodruffKit tests" step is red, fix it and ship again in the same turn.
 - If the `release` job says GitHub won't let its token move `release` past a change to `.github/workflows`, push
   it yourself once the build job is green: `git push origin <sha>:release` (a fast-forward, never `--force`).
@@ -76,9 +78,9 @@ Every feature request or bug fix ends with exactly one release:
   in the private repository `Blakew316/woodrufffiles-webos` (`webos/`). Whatever changes in the Google TVs' app goes
   into the webOS port in the same request, and that request isn't done until both have their release (a push to the
   port's `main` publishes `webos-N`). Nobody presses anything: the Mac app on a Mac that can reach the LG over SSH
-  installs a newer `webos-N` by itself (`WebOSAutoUpdate`, half a minute after the app opens and every ten minutes;
-  what it did and why it couldn't is in `~/Library/Logs/Woodruff Family/lg-updates.log`). No SSH key or token goes
-  into a repository.
+  installs a newer `webos-N` by itself (`WebOSAutoUpdate`, half a minute after the app opens, every ten minutes, and
+  as an LG that was off comes on; what it did and why it couldn't is in
+  `~/Library/Logs/Woodruff Family/lg-updates.log`). No SSH key or token goes into a repository.
 - A Mac-only request doesn't change the iOS app.
 - No decorative icons in menus or rows. Keep UI text plain and short.
 - Don't ask the user to review screenshots.

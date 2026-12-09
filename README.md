@@ -69,7 +69,8 @@ The family's Macs, iPhones and Apple TVs update themselves. Once each Mac is set
 them, and nothing needs a remote session.
 
 **How a release happens.** A commit pushed to `claude/native-apps` with `[release]` in its message is a release.
-CI builds and tests it, and only if all of that works does it move the `release` branch to that commit. Commits
+CI's quick check runs the scripts' tests and the alert rules' tests (`Packages/AlertRules`), and only if they pass
+does it move the `release` branch to that commit; the Mac Studio's own build is the gate after that. Commits
 without `[release]` are built but not shipped. To ship a commit that's already pushed, open **Build apps** in the
 repository's Actions tab, choose **Run workflow** and tick **Ship this commit to every device**. To go back to an
 earlier build, move `release` back to it: `git push --force origin <commit>:release`.
@@ -198,16 +199,32 @@ names the group.
 An alert held down on an iPhone or iPad has **Live**, which opens the camera on its stream; a tap on it opens the
 moment as before. On the Mac the alert's picture stays in a corner of the camera's window once the stream is on (a
 click makes it the whole window, another goes back to live). The Apple TV plays two soft notes when the doorbell rings
-and Woodruff is on screen. The Mac Studio alone sends the pushes: when three alerts in a row reach an iPhone without
-one (they came late, and only because Woodruff was open there), Settings on that iPhone says so under Needs Attention.
+and Woodruff is on screen; while an alert's card is up there, Play/Pause on the remote opens its camera (the card
+says so).
+
+The Mac Studio sends the pushes. When it can't be found from home for three minutes (off, asleep or off the network),
+another of the family's Macs sends in its place until it's back (`PushStandIn`): one that is at home (a TV answers
+it), has the push key and has Send from This Mac on. While it does, an iPhone's alert has the push's small picture,
+and the Apple TVs' alerts and the pictures on the TVs' cards wait for the Mac Studio. A Mac Studio whose Woodruff is
+open but frozen is quit and opened again by its updater: the app writes the time every 20 seconds (`AliveNote`), and
+one that has written nothing for three minutes, at two looks in a row, is taken for stuck. When three alerts in a row
+reach an iPhone without a push (they came late, and only because Woodruff was open there), Settings on that iPhone
+says so under Needs Attention, with what it found when it looked: the Mac Studio not answering, or on and sending
+nothing (those alerts turned off there, or Send from This Mac off).
 
 The alert's picture is cleared of fog on the Mac before it goes out (`PictureTone`). It is judged by its body, all
 but its darkest and lightest 3%: one dark thing and one bright thing in a picture grey all over (a room under night
-vision) used to make it count as clear. The event's video is played as the camera made it.
+vision) used to make it count as clear. Somebody in the porch's shade against a sunlit street is brought out too,
+by the close-up's own part of the picture. An alert that came with a picture too small for its place (the push's own)
+has it replaced by the full-size one as soon as that arrives, on the iPhone's alert and on a TV's card. The event's
+video is cleared the same way as it plays (`ClipTone`: one curve for the whole clip, so it doesn't flicker; the file
+stays as the camera made it).
 
 Google allows the family about ten camera commands a minute. The TVs count theirs together (`POST
 /api/camera-commands`, each device's own, as ages), and the Mac tells every TV its own, so a TV waits rather than
-start a stream Google would refuse. The iPhones' commands aren't counted.
+start a stream Google would refuse. An iPhone or iPad tells the TVs its own too. The ones its notification add-on
+sends with Woodruff closed (a snapshot for an alert's picture) can't reach a TV from there: they're told when
+Woodruff is next opened on that iPhone, if that's within the minute.
 
 Until the app exists in App Store Connect the upload says "Not Set Up" in the Mac app's Settings window (⌘,) under
 General and is tried again every 6 hours (or at Check for Updates Now). To turn uploads off, add `"testflight": false` to the
@@ -261,13 +278,18 @@ summary of what was installed where, and names the temporary folder its logs are
 
 ## How it's built
 
+- `Packages/AlertRules`: the alert rules every Apple device runs, on Foundation alone: which Mac sends the pushes
+  (`PushStandIn`), what's decided about a camera event Google sends (`AlertEventRules`: what's old news, what's one
+  alert, a second ring) and the Mac's picture message to the TVs (`TVPictureMessage`, tested against the one message
+  the Google TVs' and the LG's own tests read). GitHub's quick check runs its `swift test` on Linux, so a failing
+  rule holds a release. WoodruffKit hands the package on to the apps.
 - `Packages/WoodruffKit`: everything that isn't UI (shared by both apps, unit-tested with `swift test`).
   - `Transport.swift`: HTTP to a TV. The key goes in the URL, the `tvx` cookie and `X-Tvx`, so both Android and webOS accept it.
   - `Models.swift`: the TVs' JSON, field for field.
   - `TVClient.swift`: every route. A TV paired here is called directly; a linked TV goes through its hub's `/api/tvs/*` relays.
   - `Fleet.swift`: the observable state: paired hubs, every TV merged from all hubs, polling, health, inbox, releases, LG remotes.
   - `Discovery.swift`: Bonjour browsing and Wake-on-LAN. `LGRemote.swift`: LG's SSAP WebSocket remote.
-  - `Releases.swift`: GitHub releases and version numbers. `WebOSInstaller.swift`: SSH install on LG TVs (Mac). `WebOSAutoUpdate.swift`: the Mac installs a newer LG build by itself. A TV that doesn't answer is taken for behind from the version last seen on it (kept between launches), or looked at over SSH when none was; one whose Woodruff has stopped is started again there, at most once an hour. What it did and why it couldn't is in `lg-updates.log`.
+  - `Releases.swift`: GitHub releases and version numbers. `WebOSInstaller.swift`: SSH install on LG TVs (Mac). `WebOSAutoUpdate.swift`: the Mac installs a newer LG build by itself. A TV that doesn't answer is taken for behind from the version last seen on it (kept between launches), or looked at over SSH when none was; one whose Woodruff has stopped is started again there, at most once an hour. A TV that was off is knocked at every half minute, so it takes a newer build within a minute or two of being switched on. What it did and why it couldn't is in `lg-updates.log`.
   - `FilmStartWatch.swift`: how long each film takes to start on a TV's own player, worked out from the TV's answers
     (when its player opened, when it knew the film's length, when it began to play). Each start is a "Playback" line
     in `~/Library/Logs/Woodruff Family/diagnostics.log` on the Macs: the TV app times its starts only in Android's log.

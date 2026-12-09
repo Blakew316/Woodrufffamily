@@ -641,13 +641,12 @@ enum TVCameraPicture {
         let hubs = Fleet.shared.hubs
         guard !hubs.isEmpty else { return }
         let ms = Int64(at.timeIntervalSince1970 * 1000)
+        let takenMs = taken.map { Int64($0.timeIntervalSince1970 * 1000) }
         Task.detached(priority: .utility) {
             guard let jpeg = await CameraEventMedia.smallJPEG(file, maxSide: 720, bytes: 150_000) else { return }
-            var fields: [String: Any] = [
-                "camera": camera, "name": name, "kind": kind, "event": event ?? "", "session": session ?? "",
-                "at": ms, "cropped": cropped, "rank": rank, "picture": jpeg.base64EncodedString(),
-            ]
-            if let taken { fields["taken"] = Int64(taken.timeIntervalSince1970 * 1000) }
+            // The names the TVs read it by are TVPictureMessage's, tested against the message the TVs' own tests keep.
+            let fields = TVPictureMessage.fields(camera: camera, name: name, kind: kind, event: event, session: session, at: ms,
+                                                 cropped: cropped, rank: rank, picture: jpeg.base64EncodedString(), taken: takenMs)
             guard let body = try? JSONSerialization.data(withJSONObject: fields) else { return }
             await withTaskGroup(of: Void.self) { group in
                 for hub in hubs {

@@ -68,20 +68,14 @@ final class NestAlerts {
     private var resent: Set<String> = []
     #endif
     private var lastRing: [String: (at: Date, key: String)] = [:]
-    private static let ringsApart: TimeInterval = 8
-    /// Whether a press at [at] is the doorbell pressed again within a few seconds of the ring said at [last] (one alert).
-    static func pressedAgain(_ at: Date, after last: Date?) -> Bool {
-        guard let last else { return false }
-        return abs(at.timeIntervalSince(last)) < ringsApart
-    }
+    /// Whether a press at [at] is the doorbell pressed again within a few seconds of the ring said at [last] (one
+    /// alert). The rule, and the others `handle` goes by, are `AlertEventRules` (tested before a release ships).
+    static func pressedAgain(_ at: Date, after last: Date?) -> Bool { AlertEventRules.pressedAgain(at, after: last) }
     /// When the last camera online or offline message applied for each camera happened (Google's time): an older one
     /// that comes after it (Google doesn't keep them in order) changes nothing.
     private var connectivityAt: [String: Date] = [:]
     /// Whether a camera's online or offline message from [at] is newer than the last one applied ([last]).
-    static func newerConnectivity(_ at: Date, than last: Date?) -> Bool {
-        guard let last else { return true }
-        return at >= last
-    }
+    static func newerConnectivity(_ at: Date, than last: Date?) -> Bool { AlertEventRules.newerConnectivity(at, than: last) }
     /// A visit's clip that came before any alert for it (its ClipPreview message ahead of the ring's or the person's),
     /// with when: the alert, when it comes, has it.
     private var clipFor: [String: (url: String, at: Date)] = [:]
@@ -517,7 +511,7 @@ final class NestAlerts {
             let late = Int(age)
             PushRelay.log.notice("camera event reached this device \(late, privacy: .public) s after it happened")
             // Older than a quarter of an hour (the phone was asleep a long time): old news, not shown.
-            if late > 900 {
+            if AlertEventRules.isOld(late: late) {
                 PushRelay.log.notice("camera event dropped: \(late, privacy: .public) s old")
                 return []
             }
@@ -525,7 +519,7 @@ final class NestAlerts {
         eventHappened = happened
         #if os(iOS) || os(tvOS)
         // Caught up later (the iPhone was closed or asleep when the Mac's push should have come): shown, quietly.
-        let catchingUp = age.map { $0 > 60 } ?? false
+        let catchingUp = AlertEventRules.caughtUpLater(age: age)
         #else
         let catchingUp = false
         #endif
@@ -536,17 +530,17 @@ final class NestAlerts {
         let kinds = events.keys.map { $0.components(separatedBy: ".").last ?? $0 }.sorted().joined(separator: ", ")
         PushRelay.log.notice("camera event from \(name, privacy: .public): \(kinds, privacy: .public)\(clip != nil ? " (with clip)" : "", privacy: .public)")
         // The ring first, then a person, then motion: one visit is one alert, and the most telling one.
-        func rank(_ t: String) -> Int { t.hasSuffix(".Chime") ? 0 : t.hasSuffix(".Person") ? 1 : t.hasSuffix(".Motion") ? 2 : 3 }
-        for (type, value) in events.sorted(by: { rank($0.key) < rank($1.key) }) {
+        for (type, value) in events.sorted(by: { AlertEventRules.rank($0.key) < AlertEventRules.rank($1.key) }) {
             // The same event, however often Google sends it, is one key (and one notification, by its id).
-            let session = (value as? [String: Any])?["eventSessionId"] as? String ?? ev["eventId"] as? String ?? messageID ?? UUID().uuidString
+            let session = AlertEventRules.session(eventSession: (value as? [String: Any])?["eventSessionId"] as? String,
+                                                  messageEvent: ev["eventId"] as? String, messageID: messageID) ?? UUID().uuidString
             // Its snapshot, for the cameras without clips (Google makes it only within 30 seconds of the event).
             let eventID = (value as? [String: Any])?["eventId"] as? String
             // A press of the doorbell is its own event: a second press in the same visit has its own id, and is its
             // own alert. (One visit was one key, so a second ring a minute after the first went unsaid everywhere.)
             // Google's later messages about the same press carry the same id, and stay one alert.
-            let ring = type.hasSuffix(".Chime")
-            let key = ring && !(eventID ?? "").isEmpty ? "\(type)|\(session)|\(eventID ?? "")" : "\(type)|\(session)"
+            let ring = AlertEventRules.isRing(type)
+            let key = AlertEventRules.key(type: type, session: session, eventID: eventID)
             guard seen[key] == nil else { continue }
             seen[key] = Date()
             // Alerted for already, before this app started again: not a second alert. (Google sends a second
@@ -600,8 +594,7 @@ final class NestAlerts {
                 // A ring always tells (someone's at the door now), unless the doorbell was pressed again within a few
                 // seconds of the ring just said (pressed twice at once: one alert).
                 let pressedAgain = ring && Self.pressedAgain(pressed, after: lastRing[device]?.at)
-                let tells = ring ? !pressedAgain
-                    : type.hasSuffix(".Person") && was.localizedCaseInsensitiveContains("motion")
+                let tells = AlertEventRules.tells(type: type, was: was, pressedAgain: pressedAgain)
                 if !tells {
                     PushRelay.log.notice("camera event not alerted: \(type.components(separatedBy: ".").last ?? type, privacy: .public) is part of a visit already alerted for")
                     continue

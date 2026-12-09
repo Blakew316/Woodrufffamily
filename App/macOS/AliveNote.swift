@@ -1,4 +1,5 @@
 import Foundation
+import WoodruffKit
 
 /// The Mac app's word to this Mac's updater that it's alive: the time, written every 20 seconds from the main actor
 /// to `app-alive` in the updater's folder. An app that's open but frozen sends no alert and nothing else notices; the
