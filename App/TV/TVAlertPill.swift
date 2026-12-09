@@ -541,8 +541,10 @@ final class TVAlerts {
     }
 
     /// Whether the remote's Play/Pause opens the alert on screen now: its card is up in the app, with nothing playing
-    /// or open over it (over a film, a camera or a sheet the pill only shows, and the button is theirs).
-    var takesPlayPause: Bool { current != nil && !covered }
+    /// or open over it (over a film, a camera or a sheet the pill only shows, and the button is theirs). An alert with
+    /// no card (its picture late, or too small for one) is the small pill in the app too, which says nothing of the
+    /// button: a film's tile still plays its film.
+    var takesPlayPause: Bool { current?.card != nil && !covered }
 
     /// Play/Pause on the remote while an alert's card is up: its camera opens from wherever the remote is, with no
     /// move up to the card in the seconds it's there. Whether the press was taken (else it's the caller's: a film's

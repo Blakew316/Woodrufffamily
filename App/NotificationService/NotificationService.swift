@@ -40,11 +40,12 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
     /// And when it already has the Mac's small picture. (Away from home the Mac Studio's full picture can't be reached
     /// at all, and every alert was held four seconds for it.)
     private static let quick: TimeInterval = 2
-    /// And when it has that small picture and the Mac Studio's sharp one has been coming on this iPhone (it came for
-    /// one of the last two alerts: `CameraEventMedia.macMisses`). An iPhone asleep in a pocket has no network for its
-    /// first second or two, so in two seconds its first try hung and its second had half a second: the alert went out
-    /// with the push's small picture, a blur when opened, and the sharp one took its place a second later. With the
-    /// Mac out of reach (away from home with Tailscale off) nothing is waited for beyond the two seconds.
+    /// And when it has that small picture and the Mac Studio's sharp one has been coming on this iPhone (it came the
+    /// last time: `CameraEventMedia.macMisses`). An iPhone asleep in a pocket has no network for its first second or
+    /// two, so in two seconds its first try hung and its second had half a second: the alert went out with the push's
+    /// small picture, a blur when opened, and the sharp one took its place a second later. With the Mac out of reach
+    /// (away from home with Tailscale off) the first alert still waits this long, about 3.6 seconds when Google has
+    /// no picture of it either; the ones after it wait the two seconds, until the Mac's picture comes again.
     private static let patient: TimeInterval = 3.6
     /// And for the same alert again (the Mac Studio's quiet update of it with a better picture): the first one stays
     /// on screen meanwhile, so nobody waits, and in two seconds the update often went out with the push's small
@@ -114,7 +115,7 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
         }
         // The hard stop: the alert goes with what it has. Set before anything is written to the shared container, so a
         // write held up there can't hold the alert back.
-        let wait = repeated ? Self.again : hasPicture ? (CameraEventMedia.macMisses < 2 ? Self.patient : Self.quick) : Self.budget
+        let wait = repeated ? Self.again : hasPicture ? (CameraEventMedia.macMisses < 1 ? Self.patient : Self.quick) : Self.budget
         let deadline = Date().addingTimeInterval(wait)
         DispatchQueue.global().asyncAfter(deadline: .now() + wait + 1) { [weak self] in self?.finish() }
         // The widgets' line has the event at once, dated when it happened (they reload when the alert is shown), and the

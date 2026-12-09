@@ -287,7 +287,9 @@ targets:
         LSApplicationCategoryType: public.app-category.utilities
         LSMinimumSystemVersion: "26.0"
         NSLocalNetworkUsageDescription: Woodruff finds and controls the family’s TVs, Sonos speakers and lights on your network.
-        NSBonjourServices: [_woodruff._tcp, _sonos._tcp, _woodruffsync._tcp, _woodruffatv._tcp, _airplay._tcp]
+        # _woodruffrelay: the Macs tell each other which of them sends the alerts (PushRelay). macOS refuses, without
+        # a word to the app, any name that isn't here: left out, no Mac ever heard another.
+        NSBonjourServices: [_woodruff._tcp, _sonos._tcp, _woodruffsync._tcp, _woodruffatv._tcp, _airplay._tcp, _woodruffrelay._tcp]
         NSPhotoLibraryUsageDescription: Add photos and videos to Family Memories on the TVs.
         NSUserActivityTypes: [com.woodruff.family.remote]
         NSLocationUsageDescription: Your city sets the weather shown on your TVs' Home screens.

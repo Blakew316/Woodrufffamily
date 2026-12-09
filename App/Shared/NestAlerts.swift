@@ -961,10 +961,10 @@ final class NestAlerts {
                 // the iPhones fetch it for theirs (the camera share's GET /close).
                 var close: URL?
                 if let shown {
-                    // (For a person, where they are: the frame picked from the stream says; else the middle of the
-                    // framing put round them.)
-                    let who: CGRect? = SubjectCrop.kind(title) == .person
-                        ? (picked?.subject ?? focus.map { $0.insetBy(dx: $0.width * 0.15, dy: $0.height * 0.1) }) : nil
+                    // (For a person, where they are, when the frame picked from the stream says: the figure found in
+                    // it. With nobody found nothing is said. The middle of the framing was given then, which isn't a
+                    // figure and has no head to look at: a dark hedge or door there counted as somebody in shade.)
+                    let who: CGRect? = SubjectCrop.kind(title) == .person ? picked?.subject : nil
                     if let focus { close = await CameraEventMedia.closeUp(shown, focus: focus, image: made?.image, subject: who) }
                     if let a = CameraEventMedia.attachment(close ?? shown) { c.attachments = [a] }
                 }
@@ -1595,13 +1595,18 @@ struct AlertsSection: View {
 /// The alerts this iPhone had to show by itself because the Mac's push for them never came. With the Mac Studio's app
 /// closed or its internet out (and no other Mac at home to send in its place), alerts came only while Woodruff was
 /// open on the iPhone, late, and nothing on the iPhone said why. Three in a row and Settings says so
-/// (`NeedsAttention`), with what this iPhone found of the Mac Studio when it looked; one push arriving clears it.
+/// (`NeedsAttention`), with what this iPhone found of the Mac Studio when it looked (for an hour after it looked);
+/// one push arriving clears it.
 enum PushMissing {
     private static let key = "alerts.pushMissing"
     /// What the Mac Studio was found to be, the last time an alert came without its push: "up" (its app answers: it's
     /// on, and sent nothing), "down" (asked from the home network, it didn't answer), or nothing kept (it couldn't be
     /// told: away from home, with no way in).
     private static let foundKey = "alerts.pushMissing.macStudio"
+    /// When it was found so (seconds since 1970). It was looked at once, then: the Mac Studio may have been turned
+    /// on, or off, since. So Settings says what was found in the past, and after `foundFor` not at all.
+    private static let foundAtKey = "alerts.pushMissing.macStudioAt"
+    private static let foundFor: TimeInterval = 3600
     /// How long the Mac's push is given to come after all before an alert counts as one it never brought.
     private static let patience: Double = 90
 
@@ -1629,7 +1634,13 @@ enum PushMissing {
         let found = await macStudio()
         // (A push came while it was asked: there's nothing to say.)
         guard UserDefaults.standard.object(forKey: key) != nil else { return }
-        if let found { UserDefaults.standard.set(found, forKey: foundKey) } else { UserDefaults.standard.removeObject(forKey: foundKey) }
+        if let found {
+            UserDefaults.standard.set(found, forKey: foundKey)
+            UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: foundAtKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: foundKey)
+            UserDefaults.standard.removeObject(forKey: foundAtKey)
+        }
     }
 
     /// "up" when the Mac Studio's app answers at one of its addresses (its camera share, open whenever the app is);
@@ -1650,22 +1661,32 @@ enum PushMissing {
         guard UserDefaults.standard.object(forKey: key) != nil else { return }
         UserDefaults.standard.removeObject(forKey: key)
         UserDefaults.standard.removeObject(forKey: foundKey)
+        UserDefaults.standard.removeObject(forKey: foundAtKey)
     }
 
     /// What Settings says, when the last three alerts all came without the Mac's push.
     static var problem: String? {
         guard CameraEventMedia.notesPushes, (UserDefaults.standard.stringArray(forKey: key) ?? []).count >= 3 else { return nil }
-        return text(found: UserDefaults.standard.string(forKey: foundKey))
+        return text(found: fresh(UserDefaults.standard.string(forKey: foundKey),
+                                 foundAt: UserDefaults.standard.double(forKey: foundAtKey), now: Date()))
     }
 
-    /// [found]: "up", "down" or nil (`foundKey`).
+    /// [found] while it can still be said at [now]: nil once it's more than an hour since it was found ([foundAt],
+    /// seconds since 1970), or when no time was kept with it (0).
+    static func fresh(_ found: String?, foundAt: Double, now: Date) -> String? {
+        guard let found, foundAt > 0, now.timeIntervalSince1970 - foundAt <= foundFor else { return nil }
+        return found
+    }
+
+    /// [found]: "up", "down" or nil (`foundKey`). What was found is said in the past: it was true when this iPhone
+    /// looked, and may not be now.
     static func text(found: String?) -> String {
         switch found {
         case "up":
-            return "The last three alerts came late. The Mac Studio is on with Woodruff open, but it sent no push for them. "
+            return "The last three alerts came late. The Mac Studio was on with Woodruff open, but sent no push for them. "
                 + "In Woodruff’s Settings on the Mac Studio, check that the same alerts are turned on and that Send from This Mac is on."
         case "down":
-            return "The last three alerts came late: the Mac Studio isn’t answering, and no other Mac sent them. "
+            return "The last three alerts came late: the Mac Studio wasn’t answering when this iPhone looked, and no other Mac sent them. "
                 + "Check that the Mac Studio is on, with Woodruff open."
         default:
             return "The last three alerts came late: the Mac Studio’s push for them never arrived. "

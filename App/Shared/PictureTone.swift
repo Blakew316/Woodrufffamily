@@ -37,8 +37,10 @@ enum PictureTone {
     /// darker than `shade` and at least `shadeGap` darker than the picture's, the dark tones are lifted until it
     /// reaches `shadeTo`, by at most `mostShadeLift`. Black stays black and the bright parts hardly move (the lift is
     /// `x(1-x)³`: most of it a quarter of the way up).
-    /// Only a subject dark all through (nine tenths of it under `shadeTop`): somebody in the sun in a black coat has
-    /// a lit face and hands, and stays as they are.
+    /// Only a subject dark all through (nine tenths of it under `shadeTop`), head and all: somebody in the sun in a
+    /// black coat has a lit face, and stays as they are. Their head is looked at by itself (`litFace`): the subject
+    /// is counted in the middle of its rectangle, which on somebody standing is coat and legs, so a clear picture of
+    /// them in the sun was lifted, lighter and flatter.
     static let shade = 80, shadeGap = 30, shadeTo = 104, shadeTop = 125
     static let mostShadeLift = 1.7
 
@@ -154,6 +156,14 @@ enum PictureTone {
         }
     }
 
+    /// Whether the subject's head is lit: [head] counts the brightness values of the head by itself (`headPatch`),
+    /// and its middle, once through [table] (the picture's own curve; nil: as it is), is at `shadeTop` or brighter.
+    /// Somebody in the sun in dark clothes, not in shade. (A head too small to count says nothing: false.)
+    static func litFace(_ head: [Int], through table: [UInt8]?) -> Bool {
+        guard table == nil || table?.count == 256, let m = middle(head, through: table) else { return false }
+        return m >= shadeTop
+    }
+
     /// How much of the band's own curve each of [height] rows takes, the band being rows [top] up to [bottom]: all of
     /// it inside, none of it far outside, and between the two over [ramp] rows on either side (no edge to see where
     /// the one tone meets the other).
@@ -197,12 +207,18 @@ enum PictureTone {
         return counts
     }
 
+    /// Where the head of the person in [subject] is (their rectangle, head to foot): its top eighth, the middle third
+    /// across.
+    static func headPatch(of subject: CGRect) -> CGRect {
+        CGRect(x: subject.minX + subject.width / 3, y: subject.minY, width: subject.width / 3, height: subject.height / 8)
+    }
+
     /// [image] made clear (`curve`), or nil when it's clear as it is (or couldn't be read). [band]: the rows that will
     /// be seen (shares of the picture's height, from its top), when it's shown cut to a wide tile: the widgets show
     /// the middle of a square doorbell picture, the street through the porch, and that band is made clear by its own
     /// curve; the rest by the whole picture's (the doorbell's lock screen widget shows nearly all of it).
-    /// [subject]: where who or what the picture is cut close on is in it (a unit rectangle from its top left), for a
-    /// subject in shade (`shadeCurve`).
+    /// [subject]: where the person the picture is cut close on is in it (a unit rectangle from its top left, round
+    /// them head to foot), for somebody in shade (`shadeCurve`; with a lit face they aren't, `litFace`).
     static func clarified(_ image: CGImage, band: (top: Double, bottom: Double)? = nil, subject: CGRect? = nil) -> CGImage? {
         let w = image.width, h = image.height
         guard w > 0, h > 0, w * h <= 16_000_000,
@@ -236,12 +252,19 @@ enum PictureTone {
         let all = histogram(0, h)
         var whole = curve(all)
         // Cut close on somebody in shade: the dark tones lifted too. The subject is counted in the middle of its own
-        // rectangle (its edges are what's behind it).
+        // rectangle (its edges are what's behind it), and its head by itself first: a lit face isn't in shade.
         if let subject, band == nil {
-            let r = subject.insetBy(dx: subject.width * 0.2, dy: subject.height * 0.12)
-            let left = min(max(0, Int(r.minX * Double(w))), w - 1), right = min(w, max(left + 1, Int(r.maxX * Double(w))))
-            let top = min(max(0, Int(r.minY * Double(h))), h - 1), bottom = min(h, max(top + 1, Int(r.maxY * Double(h))))
-            if let lifted = shadeCurve(after: whole, subject: histogram(top, bottom, left, right), picture: all) { whole = lifted }
+            /// How bright the part of the picture in [r] is (a unit rectangle, kept inside the picture).
+            func counted(_ r: CGRect) -> [Int] {
+                let left = min(max(0, Int(r.minX * Double(w))), w - 1), right = min(w, max(left + 1, Int(r.maxX * Double(w))))
+                let top = min(max(0, Int(r.minY * Double(h))), h - 1), bottom = min(h, max(top + 1, Int(r.maxY * Double(h))))
+                return histogram(top, bottom, left, right)
+            }
+            if !litFace(counted(headPatch(of: subject)), through: whole),
+               let lifted = shadeCurve(after: whole, subject: counted(subject.insetBy(dx: subject.width * 0.2, dy: subject.height * 0.12)),
+                                       picture: all) {
+                whole = lifted
+            }
         }
         var rows: (top: Int, bottom: Int)?
         var inBand: [UInt8]?
