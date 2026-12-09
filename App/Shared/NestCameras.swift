@@ -1533,6 +1533,8 @@ struct CameraLiveView: View {
     #if os(iOS)
     /// The event's clip playing in the picture: the card's Full Screen button opens it in the system's player.
     @State private var clipOnCard: ReplayClip?
+    /// The event whose moment has had its turn with live (given way to it by itself, or picked from the list): each once.
+    @State private var settled: String?
     #endif
     #if os(macOS)
     /// Mac, opened from an alert: its picture of the moment, shown until the stream is live.
@@ -1653,6 +1655,14 @@ struct CameraLiveView: View {
         #if os(iOS)
         // Away from the app: its sound has stopped (`CameraStreams.background`), and its button says so.
         .onChange(of: streams.wentAway) { _, _ in muted = true }
+        // An alert tapped within half a minute of what it's about is about what's happening now: its moment stays
+        // only until the live picture is up, then live shows by itself, with Replay a tap away. It took a second tap
+        // on a small symbol to see who was still at the door. An older alert keeps its moment first, as before.
+        .onChange(of: streams.status[camera.id], initial: true) { _, status in
+            guard status == "Live", !showLive, let r = replay, settled != r.key, Date().timeIntervalSince(r.at) < 30 else { return }
+            settled = r.key
+            withAnimation(.smooth(duration: 0.25)) { showLive = true }
+        }
         #endif
     }
 
@@ -1855,6 +1865,8 @@ struct CameraLiveView: View {
                     guard streams.expanded == camera.id else { return }
                     streams.replay = CameraReplay(camera: camera.id, key: event.key, event: nil, clip: nil, title: event.title,
                                                   at: Date(timeIntervalSince1970: event.at), media: file)
+                    // (Picked to be looked at: it doesn't give way to live by itself, however new.)
+                    settled = event.key
                     withAnimation(.smooth(duration: 0.25)) { showLive = false }
                 }
                 #endif
@@ -1950,10 +1962,20 @@ struct CameraLiveView: View {
         .overlay(alignment: .bottomTrailing) {
             HStack(spacing: 8) {
                 if replay != nil {
+                    #if os(iOS)
+                    // In words (it was a small symbol nobody took for a button).
+                    Button(showLive ? "Replay" : "Live") {
+                        settled = replay?.key
+                        withAnimation(.smooth(duration: 0.25)) { showLive.toggle() }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.glass)
+                    #else
                     GlassCircle(symbol: showLive ? "gobackward" : "dot.radiowaves.left.and.right", size: 30) {
                         withAnimation(.smooth(duration: 0.25)) { showLive.toggle() }
                     }
                     .accessibilityLabel(showLive ? "Replay" : "Live")
+                    #endif
                 }
                 // Apple TV's cameras are pictures without sound: no sound button there (it did nothing). And no Full
                 // Screen: the picture takes most of the screen there already, so it was only a stop for the remote.
@@ -3873,7 +3895,7 @@ struct EventReplayView: View {
     private func macClip() async -> URL? {
         if let f = CameraHistoryStore.has(replay.key, "mp4") { return f }
         let until = min(replay.at, Date()).addingTimeInterval(18)
-        var round = 0, missed = 0, asked = false, pause = 3.0
+        var round = 0, missed = 0, asks = 0, pause = 3.0
         while round < 3 || (image != nil && Date() < until) {
             if round > 0 { try? await Task.sleep(nanoseconds: UInt64(pause * 1_000_000_000)) }
             round += 1
@@ -3891,12 +3913,16 @@ struct EventReplayView: View {
                 pause = 1
                 continue
             }
-            guard let e = list.first(where: { $0.key == replay.key }) else { continue }
-            if !asked, CameraHistoryStore.has(replay.key, "jpg") == nil {
-                asked = true
-                if await CameraHistoryClient.picture(e) != nil, !Task.isCancelled, remote == nil, file?.pathExtension != "mp4",
-                   let whole = CameraHistoryStore.has(replay.key, "jpg") { await show(whole) }
+            // (Whether or not the event is still in the Mac's list: an alert tapped hours later isn't, and its whole
+            // picture is still kept there. Asked twice at most.)
+            if asks < 2, CameraHistoryStore.has(replay.key, "jpg") == nil {
+                asks += 1
+                if let whole = await CameraHistoryClient.wholePicture(replay.key) {
+                    asks = 2
+                    if !Task.isCancelled, remote == nil, file?.pathExtension != "mp4" { await show(whole) }
+                }
             }
+            guard let e = list.first(where: { $0.key == replay.key }) else { continue }
             if e.clip { return await CameraHistoryClient.keepClip(e) }
         }
         return nil

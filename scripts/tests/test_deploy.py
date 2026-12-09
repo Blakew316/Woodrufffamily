@@ -430,6 +430,9 @@ class SigningRetries(DeployHarness):
         self.refuse("widgets-push")
         self.iphone()
         self.assertEqual(self.xcodebuilds(), [("build", None, None, None), ("build", APP, WIDGETS, NOTIFY)])
+        # Its result says what it went without (it read as any other build that worked).
+        self.assertTrue(self.rows(self.results)[0][3].endswith("; built without the widgets' push"),
+                        self.rows(self.results)[0][3])
 
     def test_iphone_without_the_notification_group_keeps_the_widgets_push(self):
         # (Nothing is built without the widgets' push first: Apple didn't refuse it.)
