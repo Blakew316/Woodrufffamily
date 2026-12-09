@@ -45,6 +45,8 @@ final class NestAlerts {
     private var wakeWatch: NSObjectProtocol?
     #endif
     private var own: String?
+    /// How many messages the last listen brought (the next is made at once after one that brought any).
+    private var lastPullBrought = 0
     /// When a listen last worked (the Mac's watchdog checks this).
     private(set) var lastHeard: Date?
     /// When Google last answered anything asked here about the alerts. A listen that times out counts as one that worked
@@ -130,12 +132,17 @@ final class NestAlerts {
             var wait: Double = 1
             while !Task.isCancelled {
                 guard let self else { return }
+                let began = Date()
                 let ok = await self.pullOnce(timeout: 55)
                 // After an error, again within a few seconds: 2, 4, 8, then 15 at most, each a little shorter by chance so
                 // the family's devices don't all ask at once. (It doubled to two minutes: a Mac could be that late with
                 // an alert after the network dropped.)
                 wait = ok ? 1 : min(15, max(2, wait * 2))
-                let pause = ok ? wait : wait * Double.random(in: 0.7...1)
+                // After a listen Google held open, or one that brought something: the next at once. (A second went by
+                // after every listen with none open, and an event in that second waited it out. Only an empty answer
+                // that came straight back still waits the second, so a Google that isn't holding isn't asked in a spin.)
+                let held = Date().timeIntervalSince(began) > 2 || self.lastPullBrought > 0
+                let pause = ok ? (held ? 0.05 : wait) : wait * Double.random(in: 0.7...1)
                 try? await Task.sleep(nanoseconds: UInt64(pause * 1_000_000_000))
             }
         }
@@ -181,13 +188,15 @@ final class NestAlerts {
     /// One listen (the background refresh on iPhone calls this too). True when it worked.
     @discardableResult
     func pullOnce(timeout: Double) async -> Bool {
+        lastPullBrought = 0
         let nest = NestCameras.shared
         guard nest.connected else { status = "Connect the cameras first"; return false }
         guard nest.canAlert else { status = "Connect the cameras again to turn on alerts"; return false }
         do {
             let sub = try await subscription()
             let r = try await call("POST", "\(sub):pull", ["maxMessages": 10], timeout: timeout)
-            beat(received: (r["receivedMessages"] as? [Any])?.count ?? 0)
+            lastPullBrought = (r["receivedMessages"] as? [Any])?.count ?? 0
+            beat(received: lastPullBrought)
             var acks: [String] = []
             for m in r["receivedMessages"] as? [[String: Any]] ?? [] {
                 var alerts: [Task<Bool, Never>] = []

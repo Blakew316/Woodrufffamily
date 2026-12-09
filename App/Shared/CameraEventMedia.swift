@@ -228,7 +228,29 @@ enum CameraEventMedia {
             let answered = Answered()
             let idle = min(left, 1.5)
             let jobs: [@Sendable () async -> (jpeg: Data, takenAt: Date?)?] = hosts.map { h in
-                { await macEvent(h, key: key, token: token, timeout: idle, close: close, answered: answered) }
+                {
+                    guard isHomeAddress(h) else {
+                        return await macEvent(h, key: key, token: token, timeout: idle, close: close, answered: answered)
+                    }
+                    // The home address is asked again by itself, a moment after it fails. (It was asked again only once
+                    // every address had given up: with Tailscale off, its address never answers, so each try waited
+                    // out that second and a half, and one try was all the alert's two seconds had room for. An alert
+                    // at home then kept the push's small picture.)
+                    var wait = 0.25
+                    while !Task.isCancelled {
+                        let left = deadline.timeIntervalSinceNow
+                        // (Still on the home network: on another Wi‑Fi that address is another machine.)
+                        guard left > 0.3, usableHosts([h], mine: wifiAddress()).contains(h) else { return nil }
+                        if let got = await macEvent(h, key: key, token: token, timeout: min(left, 1.5), close: close, answered: answered) {
+                            return got
+                        }
+                        // The Mac answered and has no close-up of this event: nothing to ask again for.
+                        if close, answered.isSet { return nil }
+                        try? await Task.sleep(nanoseconds: UInt64(min(wait, max(0, deadline.timeIntervalSinceNow - 0.3)) * 1_000_000_000))
+                        wait = min(wait + 0.15, 1)
+                    }
+                    return nil
+                }
             }
             if let got = await FirstOf<(jpeg: Data, takenAt: Date?)>(jobs.count).run(jobs, deadline: deadline) {
                 let file = f.appendingPathComponent(close ? "close-\(key).jpg" : "\(key).jpg")
@@ -264,6 +286,34 @@ enum CameraEventMedia {
         }
     }
 
+    /// Whether [host] is a private address (the Mac Studio's on the home network), not its Tailscale one.
+    static func isHomeAddress(_ host: String) -> Bool {
+        let p = host.split(separator: ".").compactMap { Int($0) }
+        guard p.count == 4 else { return false }
+        return p[0] == 10 || (p[0] == 192 && p[1] == 168) || (p[0] == 172 && (16...31).contains(p[1]))
+    }
+
+    /// Why asking the Mac Studio for an alert's picture brought none, a few words for each try, for the alert's line
+    /// in the family's log. (An alert that kept the push's small picture said nothing of why.)
+    private final class Trouble: @unchecked Sendable {
+        private let lock = NSLock()
+        private var notes: [String] = []
+        func add(_ note: String) {
+            lock.lock(); defer { lock.unlock() }
+            if notes.count < 4 { notes.append(note) }
+        }
+        func take() -> [String] {
+            lock.lock(); defer { lock.unlock() }
+            let all = notes
+            notes = []
+            return all
+        }
+    }
+    private static let macTrouble = Trouble()
+
+    /// What went wrong asking the Mac Studio since this was last read, "" when nothing did.
+    static func takeMacTrouble() -> String { macTrouble.take().joined(separator: "; ") }
+
     /// This device's own IPv4 address on its Wi‑Fi (en0), nil when it has none (off Wi‑Fi, or not up yet).
     static func wifiAddress() -> String? {
         var list: UnsafeMutablePointer<ifaddrs>?
@@ -295,8 +345,25 @@ enum CameraEventMedia {
         guard let url = c.url else { return nil }
         var r = URLRequest(url: url, timeoutInterval: timeout)
         r.cachePolicy = .reloadIgnoringLocalCacheData
-        guard let (d, resp) = try? await URLSession.shared.data(for: r), let code = (resp as? HTTPURLResponse)?.statusCode else { return nil }
-        guard code == 200, d.count > 500 else { answered.set(); return nil }
+        let began = Date()
+        let asked = (close ? "close-up" : "picture") + " by " + (isHomeAddress(host) ? "home address" : "Tailscale")
+        let got: (Data, URLResponse)
+        do {
+            got = try await URLSession.shared.data(for: r)
+        } catch {
+            // (Called off because another address answered first, or the alert had to go: not a failure.)
+            if !Task.isCancelled, (error as NSError).code != NSURLErrorCancelled {
+                macTrouble.add("\(asked): error \((error as NSError).code) after \(Int(Date().timeIntervalSince(began) * 1000)) ms")
+            }
+            return nil
+        }
+        let d = got.0, resp = got.1
+        guard let code = (resp as? HTTPURLResponse)?.statusCode else { return nil }
+        guard code == 200, d.count > 500 else {
+            answered.set()
+            macTrouble.add("\(asked): answer \(code), \(d.count) bytes, after \(Int(Date().timeIntervalSince(began) * 1000)) ms")
+            return nil
+        }
         // When the picture was taken, in seconds since 1970, when it isn't the moment (`CameraShare`, X-Picture-Taken).
         let taken = (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "X-Picture-Taken").flatMap { Double($0) }
         return (d, taken.map { Date(timeIntervalSince1970: $0) })
@@ -534,9 +601,13 @@ enum CameraEventMedia {
         var pause = 0.5
         var renewed = false
         var refused = 0
+        // Asked twice at most for one event: each asking is one of the ten camera commands Google allows the family a
+        // minute, and live video waits behind them.
+        var asks = 0
         while !Task.isCancelled {
             let left = deadline.timeIntervalSinceNow
-            guard left > 0.5, let token = await bearer(using) else { return nil }
+            guard asks < 2, left > 0.5, let token = await bearer(using) else { return nil }
+            asks += 1
             var r = URLRequest(url: cmd, timeoutInterval: min(left, 8))
             r.httpMethod = "POST"
             r.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -567,6 +638,9 @@ enum CameraEventMedia {
                     return nil
                 }
                 if code == 401, using == nil, !renewed { renewed = true; forgetAccess(); continue }
+                // Too many commands this minute: not asked again for this event. (It was, every half second to two and
+                // a half, until the deadline, by every device at once: each one more command against the same limit.)
+                if code == 429 { return nil }
                 // A camera that makes no snapshots (the newer ones send clips), or the event's 30 seconds are over:
                 // asked once more in case it was a moment too soon, then left.
                 if (400..<500).contains(code), code != 429 {
