@@ -750,17 +750,9 @@ enum CameraEventMedia {
     /// same shape, until its shorter side is [share] of the picture's shorter side, and kept inside the picture. The
     /// close-up of somebody far off was cut 300 pixels across from a 1080p frame and enlarged more than twice: soft
     /// however it was sharpened. A wider cut shows them a little smaller and clear.
+    /// (The rule is `SubjectCrop.widened`, where its numbers are tested.)
     static func widened(_ focus: CGRect, width: Int, height: Int, share: Double = 0.36) -> CGRect {
-        let w = Double(width), h = Double(height)
-        var fw = Double(focus.width) * w, fh = Double(focus.height) * h
-        guard w > 0, h > 0, fw > 0, fh > 0 else { return focus }
-        let least = min(w, h) * share
-        guard min(fw, fh) < least else { return focus }
-        let k = least / min(fw, fh)
-        fw = min(fw * k, w)
-        fh = min(fh * k, h)
-        let x = min(max(0, Double(focus.midX) * w - fw / 2), w - fw), y = min(max(0, Double(focus.midY) * h - fh / 2), h - fh)
-        return CGRect(x: x / w, y: y / h, width: fw / w, height: fh / h)
+        SubjectCrop.widened(focus, width: width, height: height, share: share)
     }
 
     #if os(macOS)
