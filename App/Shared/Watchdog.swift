@@ -5,7 +5,7 @@ import WoodruffKit
 #if os(macOS)
 /// The Mac keeps listening for camera alerts: every 15 minutes it checks that a listen has worked, and Google has
 /// answered, lately, and when not for ten minutes it starts listening again from scratch. If that doesn't bring it back
-/// within half an hour, Settings' Needs Attention says so. It also sends the weekly health note.
+/// within a quarter of an hour, Settings’ Needs Attention says so, and the sending Mac tells the family. It also sends the weekly health note.
 @Observable @MainActor
 final class AlertWatchdog {
     static let shared = AlertWatchdog()
@@ -49,6 +49,7 @@ final class AlertWatchdog {
         let answered = alerts.answered(within: 600)
         if let heard, Date().timeIntervalSince(heard) < 600, answered {
             if firstMiss != nil { PushRelay.log.notice("camera listener: watchdog: listening again") }
+            if problem != nil { tellFamily(stopped: false) }
             problem = nil
             firstMiss = nil
             return
@@ -57,12 +58,30 @@ final class AlertWatchdog {
         firstMiss = since
         PushRelay.log.notice("camera listener: watchdog: \(answered ? "no listen" : "no answer from Google", privacy: .public) for 10 minutes or more, starting again")
         alerts.restartListening()
-        if Date().timeIntervalSince(since) >= 30 * 60 {
+        // (Said after a quarter of an hour, not half an hour; and to the family, once: only this Mac's own Settings
+        // said so, and nobody looks there while alerts simply don't come.)
+        if Date().timeIntervalSince(since) >= 14 * 60 {
+            if problem == nil { tellFamily(stopped: true) }
             let last = min(heard ?? since, alerts.lastAnswer ?? since)
             let when = last.formatted(date: .omitted, time: .shortened)
             problem = "This Mac hasn’t been able to listen for camera alerts since \(when). It keeps trying by itself. "
                 + "Status: \(alerts.status)"
         }
+    }
+}
+
+extension AlertWatchdog {
+    /// The Mac that sends the family's alerts tells every iPhone (and says here) that it can't hear the cameras, once
+    /// for each time it stops; and, in that alert's place and without a sound, that it hears them again. (Apple's
+    /// push host isn't Google's: the one usually still answers when the other doesn't.)
+    fileprivate func tellFamily(stopped: Bool) {
+        guard PushRelay.shared.isSender else { return }
+        let name = Host.current().localizedName ?? "The Mac"
+        let c = UNMutableNotificationContent()
+        c.title = stopped ? "Camera alerts stopped" : "Camera alerts are back"
+        c.body = stopped ? "\(name) can’t hear the cameras. It keeps trying by itself." : "\(name) hears the cameras again."
+        if stopped { c.sound = .default }
+        Notifier.deliver(c, id: "camera-listening")
     }
 }
 
@@ -103,7 +122,8 @@ enum WeeklyNote {
         if !gone.isEmpty { lines.append("Not responding: " + gone.prefix(4).joined(separator: ", ") + (gone.count > 4 ? " and more." : ".")) }
         let offTVs = fleet.tvs.filter { !$0.isUnpaired && !$0.online }.map(\.name)
         if !offTVs.isEmpty && offTVs.count < fleet.tvs.count { lines.append("Off now: " + offTVs.joined(separator: ", ") + ".") }
-        let issues = NeedsAttentionSection.issues(fleet).map(\.title)
+        // (Not this Mac's own notification switches: they're its own business, said on it.)
+        let issues = NeedsAttentionSection.issues(fleet).filter { $0.id != "notify" }.map(\.title)
         lines.append(issues.isEmpty ? "Nothing needs fixing." : "Needs attention: " + issues.joined(separator: ", ") + ".")
 
         let c = UNMutableNotificationContent()
