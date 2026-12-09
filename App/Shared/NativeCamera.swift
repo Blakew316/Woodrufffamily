@@ -401,7 +401,10 @@ final class FrameGrabber: NSObject, RTCVideoRenderer, @unchecked Sendable {
             return nil
         }
         guard let small = Self.fitted(full, maxSide: maxSide) else { return nil }
-        return Self.encoded(small, quality: 0.75)
+        // A picture asked for at the camera's full size is an alert's (it's cut close on its subject, enlarged and
+        // saved again): saved finer, so that isn't done to a picture already coarse. The small ones asked for every
+        // second (Vehicle Alerts, the Apple TVs) stay as light as they were.
+        return Self.encoded(small, quality: maxSide >= 1600 ? 0.9 : 0.75)
     }
 
     /// [frame] as a picture: the hardware decoder's own when it has one (the usual case), scaled down to [maxSide]
@@ -477,9 +480,9 @@ final class FrameGrabber: NSObject, RTCVideoRenderer, @unchecked Sendable {
     /// 24 MB per camera. They were 1280 pixels across, two a second, and the close-up of somebody across a room came
     /// out about 200 pixels across: a fog on the alert.
     private static let momentEvery: TimeInterval = 0.4
-    private static let momentBytes = 24_000_000
+    private static let momentBytes = 40_000_000
     static let momentSide = 1920
-    private static let momentQuality = 0.82
+    private static let momentQuality = 0.9
     static let greyWidth = 64, greyHeight = 36
     /// Made in the background, one at a time for each camera (several cameras' at once: a full-size picture takes
     /// a few times longer to make than the smaller ones did, and one queue for every camera would fall behind).

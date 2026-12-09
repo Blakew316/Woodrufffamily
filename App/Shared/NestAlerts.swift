@@ -786,7 +786,7 @@ final class NestAlerts {
         let macCam = NestCameras.shared.cameras.first { $0.id == camera }
         let macTag = title.localizedCaseInsensitiveContains("person") ? "Person"
             : title.localizedCaseInsensitiveContains("motion") ? "Motion" : title.localizedCaseInsensitiveContains("ring") || title.localizedCaseInsensitiveContains("door") ? "Ring" : "Event"
-        if !quiet, MacCameraShare.save(id: camera, name: macCam?.name ?? body, doorbell: macCam?.doorbell ?? false, event: macTag) {
+        if !quiet, MacCameraShare.save(id: camera, name: macCam?.name ?? body, doorbell: macCam?.doorbell ?? false, event: macTag, eventAt: happened) {
             WidgetCenter.shared.reloadTimelines(ofKind: MacCameraShare.kind); WidgetCenter.shared.reloadTimelines(ofKind: "com.woodruff.family.widget.tvs")
         }
         // Apple's object detector, where this Mac has it, ready before the picture is picked: it finds the person
@@ -795,7 +795,10 @@ final class NestAlerts {
         let race = EventPicture(camera: camera, event: event, clip: clip, key: short, happened: happened, title: title)
         if let session { racing[session] = race }
         race.start(given: picture)
-        let googleWait: Double = EventPicture.googleGives(camera) ? Self.pictureWait : 0
+        // A ring is answered now: the first picture in hand goes with it (somebody is standing at the door in any of
+        // them), and a better one takes its place after. It waited up to two seconds for Google's or the moment's.
+        let ring = macTag == "Ring"
+        let googleWait: Double = !ring && EventPicture.googleGives(camera) ? Self.pictureWait : 0
         return Task { [weak self] in
             /// The alert with [got] as its picture, shown here and sent on: what its picture is, whether it's cut close
             /// on who or what was seen, and its push to the iPhones, still going (nil when none went). [again]: the same
@@ -876,7 +879,7 @@ final class NestAlerts {
                 // the iPhones fetch it for theirs (the camera share's GET /close).
                 var close: URL?
                 if let shown {
-                    if let focus { close = await CameraEventMedia.closeUp(shown, focus: focus) }
+                    if let focus { close = await CameraEventMedia.closeUp(shown, focus: focus, image: made?.image) }
                     if let a = CameraEventMedia.attachment(close ?? shown) { c.attachments = [a] }
                 }
                 // In the log: what the picture is, how large, and how large the close-up cut from it (a small one is a
@@ -931,7 +934,7 @@ final class NestAlerts {
                 }
                 return result
             }
-            let got = await race.result(googleWait: googleWait, cap: Self.pictureWait, staleCap: Self.pictureWait, last: Self.pictureWait)
+            let got = await race.result(googleWait: googleWait, cap: Self.pictureWait, staleCap: Self.pictureWait, last: Self.pictureWait, atOnce: ring)
             let first = await show(got, again: false, toTVs: true)
             let shownAt = Date()
             // A better picture than the one it went out with, when one comes in the event's first twenty seconds: the
@@ -1338,11 +1341,13 @@ private final class EventPicture {
     /// with nothing at all by [cap], the camera's latest picture if it's from the last half minute, and by [staleCap]
     /// whatever its age (an older one shows an earlier moment, while the stream started for this, or Google's clip a few
     /// seconds behind the event, can still bring this one); nil only when there's still nothing after [last] seconds.
-    func result(googleWait: Double, cap: Double, staleCap: Double, last: Double) async -> (file: URL, source: Source)? {
+    /// [atOnce] (a ring): the first picture there is, whatever it's of, without waiting for a better.
+    func result(googleWait: Double, cap: Double, staleCap: Double, last: Double, atOnce: Bool = false) async -> (file: URL, source: Source)? {
         let t0 = Date()
         while true {
             let waited = Date().timeIntervalSince(t0)
             if let b = best {
+                if atOnce { return b }
                 // The moment it happened is still being picked: a frame of the stream now waits for it.
                 let picking = findingMoment && b.source.rawValue > Source.moment.rawValue && waited < cap
                 if b.source.rawValue <= Source.google.rawValue || ((googleBusy == 0 || waited >= googleWait) && !picking) { return b }

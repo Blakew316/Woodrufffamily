@@ -26,7 +26,7 @@ import os
 /// not being the hardware decoder's, by the encoder itself, lost, kept), and each clip's log line says it.
 ///
 /// Limits, so nothing grows without bound:
-/// - Memory: about 3.5 Mbit/s, so about 11 MB per camera for its 24 s and the keyframe before; never more than 24 MB
+/// - Memory: about 6 Mbit/s, so about 19 MB per camera for its 24 s and the keyframe before; never more than 24 MB
 ///   or 800 frames per camera, nor more than 8 cameras (192 MB at the very worst; about 65 MB for the family's six).
 ///   At most 8 frames per camera wait for its encoder (more are dropped, not queued), and at most 10 scaled frames
 ///   (3 MB each at 1080p) are made per camera; with an encoder keeping up, 1 or 2 are in use. A clip being made holds
@@ -254,9 +254,10 @@ enum CameraRecorder {
         static func at(_ date: Date) -> Double { now() + date.timeIntervalSinceNow }
     }
 
-    /// The average bit rate for a [width] by [height] picture: about 3.5 Mbit/s for 1080p.
+    /// The average bit rate for a [width] by [height] picture: about 6 Mbit/s for 1080p (24 seconds of it is 19 MB,
+    /// inside `maxBytes`). It was 3.5: a face in the clip, or in a picture taken from it, came out in blocks.
     fileprivate static func bitRate(width: Int, height: Int) -> Int {
-        Int(min(max(Double(width) * Double(height) * 1.7, 500_000), 5_000_000))
+        Int(min(max(Double(width) * Double(height) * 3.0, 500_000), 7_000_000))
     }
 }
 

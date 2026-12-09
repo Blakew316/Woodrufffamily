@@ -677,7 +677,11 @@ enum CameraEventMedia {
     /// it; nil when it can't be made or would be tiny (the alert then shows the picture whole).
     /// The Mac makes a small cut larger (`enlarged`): opened on an iPhone, a cut 300 pixels across is shown over a
     /// thousand across, and stretched there it's a blur.
-    static func closeUp(_ file: URL, focus: CGRect, at time: Double? = nil) async -> URL? {
+    /// [given]: the picture already in memory, when the caller has it (the Mac, which has just made the file from
+    /// it): cut from that, not from the file read back (one more JPEG between the camera and the close-up).
+    /// The cut is at least a good third of the picture's shorter side (`widened`), and a picture still small (a
+    /// stream in its first seconds, under 1280 across) isn't cut at all: enlarged, either came out a fog.
+    static func closeUp(_ file: URL, focus: CGRect, at time: Double? = nil, image given: CGImage? = nil) async -> URL? {
         #if os(iOS)
         // (An iPhone's notification step has little memory: a clip's frame is made a little smaller there, as it
         // always was. A picture is decoded once at its own size, which takes less than making a smaller copy of it.)
@@ -685,8 +689,11 @@ enum CameraEventMedia {
         #else
         let side = fullSide
         #endif
-        guard let image = await picture(file, maxSide: side, at: time),
-              let cut = SubjectCrop.crop(image, unit: focus), cut.width >= 64, cut.height >= 64, let f = folder else { return nil }
+        var source = given
+        if source == nil { source = await picture(file, maxSide: side, at: time) }
+        guard let image = source, max(image.width, image.height) >= 1280,
+              let cut = SubjectCrop.crop(image, unit: widened(focus, width: image.width, height: image.height)),
+              cut.width >= 64, cut.height >= 64, let f = folder else { return nil }
         // Made clear first, on its own tones (a car seen across the street from the porch came out milky): then
         // enlarged and sharpened, which shows more of edges that are there. (On an iPhone, whose notification step has
         // little memory, only a cut of a size it can spare a copy of: the Mac's own close-up is made clear anyway.)
@@ -704,6 +711,23 @@ enum CameraEventMedia {
         guard let data = jpeg(shown, quality: 0.9) else { return nil }
         let out = f.appendingPathComponent("close-" + file.deletingPathExtension().lastPathComponent + ".jpg")
         return (try? data.write(to: out, options: .atomic)) != nil ? out : nil
+    }
+
+    /// [focus] (a unit rectangle from the top left of a picture [width] by [height]) grown about its middle, in the
+    /// same shape, until its shorter side is [share] of the picture's shorter side, and kept inside the picture. The
+    /// close-up of somebody far off was cut 300 pixels across from a 1080p frame and enlarged more than twice: soft
+    /// however it was sharpened. A wider cut shows them a little smaller and clear.
+    static func widened(_ focus: CGRect, width: Int, height: Int, share: Double = 0.36) -> CGRect {
+        let w = Double(width), h = Double(height)
+        var fw = Double(focus.width) * w, fh = Double(focus.height) * h
+        guard w > 0, h > 0, fw > 0, fh > 0 else { return focus }
+        let least = min(w, h) * share
+        guard min(fw, fh) < least else { return focus }
+        let k = least / min(fw, fh)
+        fw = min(fw * k, w)
+        fh = min(fh * k, h)
+        let x = min(max(0, Double(focus.midX) * w - fw / 2), w - fw), y = min(max(0, Double(focus.midY) * h - fh / 2), h - fh)
+        return CGRect(x: x / w, y: y / h, width: fw / w, height: fh / h)
     }
 
     #if os(macOS)
