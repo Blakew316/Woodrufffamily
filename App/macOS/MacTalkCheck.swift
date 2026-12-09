@@ -126,12 +126,13 @@ enum MacTalkCheck {
         var kind: String?
         var way = ""
         func close() { if let kind { out.append(way.isEmpty ? kind : "\(kind) \(way)") } }
-        for line in sdp.split(whereSeparator: { $0 == "\n" || $0 == "\r" }) {
+        // ("\r\n" is one Character in Swift: split as text lines, not by characters.)
+        for line in sdp.components(separatedBy: .newlines) where !line.isEmpty {
             if line.hasPrefix("m=") {
                 close()
                 kind = String(line.dropFirst(2).prefix { $0 != " " })
                 way = ""
-            } else if ["a=sendrecv", "a=sendonly", "a=recvonly", "a=inactive"].contains(String(line)) {
+            } else if ["a=sendrecv", "a=sendonly", "a=recvonly", "a=inactive"].contains(line) {
                 way = String(line.dropFirst(2))
             }
         }
@@ -163,15 +164,38 @@ enum MacTalkCheck {
                 : cameras.first { $0.name.lowercased().contains(want.lowercased()) }
             guard let cam = picked else { throw Problem(words: "no camera called \(want)") }
             say("CHECK   camera: \(cam.name)")
-            for sends in [false, true] {
+            // Google allows a handful of camera commands a minute for the whole family: one stream is asked for (the
+            // one that would send sound; "-macTalkCheckPlain YES" asks for the app's usual one instead), and asked
+            // once more after a minute when Google says it's had too many.
+            let given = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+            let plain = (given["macTalkCheckPlain"] as? String) == "YES"
+            for sends in [!plain] {
                 let offer = try await offer(sends: sends)
                 say("OFFER   \(sends ? "sending sound too" : "receiving only"): \(sections(offer))")
-                let r = await request("POST", NestCameras.sdm + "\(cam.id):executeCommand", token: token, json: [
+                var r = await request("POST", NestCameras.sdm + "\(cam.id):executeCommand", token: token, json: [
                     "command": "sdm.devices.commands.CameraLiveStream.GenerateWebRtcStream", "params": ["offerSdp": offer],
                 ])
+                if r.code == 429 {
+                    say("WAIT    Google says too many requests; asking once more in 75 s")
+                    try? await Task.sleep(nanoseconds: 75_000_000_000)
+                    r = await request("POST", NestCameras.sdm + "\(cam.id):executeCommand", token: token, json: [
+                        "command": "sdm.devices.commands.CameraLiveStream.GenerateWebRtcStream", "params": ["offerSdp": offer],
+                    ])
+                }
                 let results = r.body["results"] as? [String: Any] ?? [:]
                 if r.code == 200, let answer = results["answerSdp"] as? String {
                     say("ANSWER  \(r.code): \(sections(answer))")
+                    // Its sound section's own lines, for the record (no addresses or keys).
+                    var inAudio = false
+                    for line in answer.components(separatedBy: .newlines) {
+                        if line.hasPrefix("m=") { inAudio = line.hasPrefix("m=audio") }
+                        if inAudio, line.hasPrefix("m=") || line.hasPrefix("a=mid") || line.hasPrefix("a=rtpmap") || line.hasPrefix("a=send")
+                            || line.hasPrefix("a=recv") || line.hasPrefix("a=inactive") || line.hasPrefix("a=msid") || line.hasPrefix("a=ssrc") {
+                            say("        \(line.prefix(90))")
+                        }
+                    }
+                    // Left a few seconds before it's stopped (commands are counted by the minute).
+                    try? await Task.sleep(nanoseconds: 15_000_000_000)
                     if let session = results["mediaSessionId"] as? String {
                         let stop = await request("POST", NestCameras.sdm + "\(cam.id):executeCommand", token: token, json: [
                             "command": "sdm.devices.commands.CameraLiveStream.StopWebRtcStream", "params": ["mediaSessionId": session],
@@ -182,7 +206,6 @@ enum MacTalkCheck {
                     let error = r.body["error"] as? [String: Any]
                     say("REFUSED \(r.code): \((error?["status"] as? String) ?? "") \((error?["message"] as? String) ?? "")")
                 }
-                try? await Task.sleep(nanoseconds: 3_000_000_000)
             }
         } catch let p as Problem {
             say("PROBLEM \(p.words)")
