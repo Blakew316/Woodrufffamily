@@ -4,10 +4,11 @@ import ImageIO
 import AVKit
 import WoodruffKit
 
-// The cameras' alerts on Apple TV: a small Liquid Glass pill at the top right ("Person seen", "Front Driveway · now",
-// with a round picture of who or what was seen), for about five seconds. The Mac Studio (the hub) hears Google's
+// The cameras' alerts on Apple TV, at the top right ("Person seen", "Front Driveway · now"): a card with the event's
+// picture where nothing plays under it (about nine seconds, a ring of the doorbell eighteen), and over a film a small
+// Liquid Glass pill with a round picture of who or what was seen (about five seconds). The Mac Studio (the hub) hears Google's
 // camera events and keeps its last few alerts for the Apple TVs (CameraShare's GET /events); the Apple TV asks it
-// every second, at home or through Tailscale, and never listens to Google itself for these. Selecting the pill
+// twice a second, at home or through Tailscale, and never listens to Google itself for these. Selecting the pill
 // opens that camera with the event's picture; Back puts it away. It never takes the remote's focus by itself, and
 // over a video or an open camera it only shows (nothing there can move to it).
 
@@ -36,8 +37,15 @@ final class TVAlerts {
         var happened: Date? = nil
         var source = "none yet"
         var cut = false
+        /// The Mac Studio's word for it: person, door, motion, vehicle or event.
+        var kind = "event"
+        /// The event's picture at the card's size, on who or what was seen (nil: the small pill everywhere).
+        var card: UIImage?
 
-        static func == (a: Item, b: Item) -> Bool { a.id == b.id && a.thumb === b.thumb }
+        /// The doorbell rang: it stays longer, and goes ahead of what's waiting.
+        var ring: Bool { kind == "door" }
+
+        static func == (a: Item, b: Item) -> Bool { a.id == b.id && a.thumb === b.thumb && a.card === b.card }
     }
 
     /// The alert on screen.
@@ -54,6 +62,14 @@ final class TVAlerts {
     /// The Mac's time of the newest alert seen: only newer ones are asked for.
     @ObservationIgnored private var cursor: Int64?
     @ObservationIgnored private var seen: [String: Date] = [:]
+    /// When the Mac Studio last answered for alerts. The TV this Apple TV is plugged into is told Woodruff is on its
+    /// screen only while that's recent: told so with the Mac Studio out of reach, it held its own alerts for a pill
+    /// that could never come.
+    @ObservationIgnored private var answeredAt = Date.distantPast
+    private var reachable: Bool { Date().timeIntervalSince(answeredAt) < 12 }
+    /// The alerts whose first picture is still being fetched, and a better picture that came for one meanwhile.
+    @ObservationIgnored private var preparing: Set<String> = []
+    @ObservationIgnored private var better: [String: Shot] = [:]
     /// The address that answered last, tried first next time.
     @ObservationIgnored private var good: String?
     @ObservationIgnored private var window: UIWindow?
@@ -62,6 +78,13 @@ final class TVAlerts {
     @ObservationIgnored private var held = false
 
     private static let shownFor: TimeInterval = 5
+    /// Where nothing plays under it: long enough to move up to it and press Select (five seconds wasn't).
+    private static let shownForOpen: TimeInterval = 9
+    /// A ring of the doorbell.
+    private static let shownForRing: TimeInterval = 18
+    /// What each picture is, for the family's log.
+    private static let eventSource = "the Mac Studio’s picture of it"
+    private static let nowSource = "the camera’s picture now"
     /// How long one stays at least when another is waiting.
     private static let shownAtLeast: TimeInterval = 2.5
     /// What happened while Woodruff wasn't on screen (another app, or the screen saver) is shown when it is again,
@@ -78,18 +101,20 @@ final class TVAlerts {
         // Back from another app: the connections to the Mac Studio kept from before are dead, and the first alert's
         // picture asked down one waited out its three seconds (the alert came up without it). Each starts afresh.
         URLSession.shared.flush {}
-        // Earlier alerts' pictures (kept only for opening the camera from the pill) don't pile up.
+        // (An earlier build's alert pictures, in the temporary folder: let go.)
         Task.detached(priority: .utility) { Self.tidy() }
-        // Every second (a few bytes each time, from a Mac in the same house). It was every three, and an alert
-        // reached the Apple TV up to three seconds after the phones had it, before its picture was even fetched.
+        // Not counted as in reach until the Mac Studio has answered.
+        answeredAt = .distantPast
+        // Twice a second (a few bytes each time, from a Mac in the same house). It was every three seconds, then
+        // every one, and an alert reached the Apple TV that long after the phones had it.
         loop = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.poll()
                 if let self {
-                    self.tellScreen(!self.held)
+                    self.tellScreen(!self.held && self.reachable)
                     self.forgetFilmMode()
                 }
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                try? await Task.sleep(nanoseconds: 500_000_000)
             }
         }
     }
@@ -142,32 +167,30 @@ final class TVAlerts {
         return true
     }
 
-    /// The alerts' pictures from over an hour ago, deleted.
+    /// The alerts' pictures an earlier build kept in the temporary folder, deleted (they're kept where the camera's
+    /// replay looks now, `CameraEventMedia.folder`, and let go from there ten minutes on).
     nonisolated private static func tidy() {
         let fm = FileManager.default
-        let files = (try? fm.contentsOfDirectory(at: fm.temporaryDirectory, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
-        for f in files where f.lastPathComponent.hasPrefix("tv-alert-") {
-            if let d = (try? f.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
-               d.timeIntervalSinceNow < -3600 {
-                try? fm.removeItem(at: f)
-            }
-        }
+        let files = (try? fm.contentsOfDirectory(at: fm.temporaryDirectory, includingPropertiesForKeys: nil)) ?? []
+        for f in files where f.lastPathComponent.hasPrefix("tv-alert-") { try? fm.removeItem(at: f) }
     }
 
-    /// In the background: no asking, and nothing left on screen to come back to.
+    /// In the background: no asking, and nothing left on screen. What was waiting its turn waits on: it's shown on
+    /// the way back while it's still recent (`onScreen`). It was thrown away.
     func pause() {
         tellScreen(false)
         loop?.cancel(); loop = nil
         timer?.cancel(); timer = nil
-        queue.removeAll()
         holding = false
         current = nil
         covered = false
         hideWindow()
     }
 
+    /// The Mac Studio's addresses to ask, the one that answered last first. Its home address only on the home
+    /// network (`CameraShareHosts`): the family's key isn't sent to whatever has that address on another one.
     private var hosts: [String] {
-        let all = (UserDefaults.standard.string(forKey: CameraShareKey.hostsKey) ?? "").split(separator: ",").map(String.init).filter { !$0.isEmpty }
+        let all = CameraShareHosts.usable()
         return (good.flatMap { all.contains($0) ? [$0] : nil } ?? []) + all.filter { $0 != good }
     }
 
@@ -188,6 +211,7 @@ final class TVAlerts {
                   let feed = try? JSONDecoder().decode(CameraShareFeed.self, from: d) else { continue }
             if Task.isCancelled { return }
             good = h
+            answeredAt = Date()
             take(feed, host: h, token: token)
             return
         }
@@ -209,7 +233,7 @@ final class TVAlerts {
             // The same alert again: the Mac Studio found a better picture for it after it went. Put in its place while
             // it's still on screen or waiting.
             if seen[e.key] != nil {
-                if current?.id == e.key || queue.contains(where: { $0.id == e.key }) {
+                if current?.id == e.key || preparing.contains(e.key) || queue.contains(where: { $0.id == e.key }) {
                     Task { if let shot = await self.shot(e, host: host, token: token) { self.update(e.key, shot) } }
                 }
                 continue
@@ -226,6 +250,7 @@ final class TVAlerts {
     private struct Shot {
         var file: URL?
         var thumb: UIImage?
+        var card: UIImage?
         var source: String
         var cut: Bool
     }
@@ -234,26 +259,60 @@ final class TVAlerts {
     /// without them, and they're put in when they come. (It waited for them, three seconds and more for each address
     /// that didn't answer.)
     private func prepare(_ e: CameraShareEvent, at: Date, happened: Date?, host: String, token: String) async {
+        preparing.insert(e.key)
         let getting = Task { await self.shot(e, host: host, token: token) }
-        let soon = await FirstOf<Shot>(1).run([{ await getting.value }], deadline: Date().addingTimeInterval(2))
-        guard loop != nil else { return }
-        enqueue(Item(id: e.key, camera: e.camera, name: e.name, title: e.title, at: at, thumb: soon?.thumb,
-                     picture: soon?.file, event: e.event, clip: e.clip, happened: happened,
-                     source: soon?.source ?? "none yet", cut: soon?.cut ?? false))
-        if soon == nil, let late = await getting.value { update(e.key, late) }
+        var soon = await FirstOf<Shot>(1).run([{ await getting.value }], deadline: Date().addingTimeInterval(2))
+        preparing.remove(e.key)
+        // The Mac Studio's own picture of the event came meanwhile (it says each alert as soon as it has decided on
+        // it, and again once its picture is kept): that one.
+        if let b = better.removeValue(forKey: e.key), soon == nil || b.source == Self.eventSource { soon = b }
+        let item = Item(id: e.key, camera: e.camera, name: e.name, title: e.title, at: at, thumb: soon?.thumb,
+                        picture: soon?.file, event: e.event, clip: e.clip, happened: happened,
+                        source: soon?.source ?? "none yet", cut: soon?.cut ?? false, kind: e.kind, card: soon?.card)
+        // The app went to the background meanwhile: it waits with the others for the way back.
+        guard loop != nil else {
+            queue.removeAll { $0.id == item.id }
+            queue.append(item)
+            if queue.count > Self.missedAtMost { queue.removeFirst(queue.count - Self.missedAtMost) }
+            return
+        }
+        enqueue(item)
+        if soon == nil {
+            if let late = await getting.value { update(e.key, late); return }
+            // No picture at all (the camera's stream on the Mac Studio had stopped): asked once more in a moment, as
+            // the first ask starts it again.
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard loop != nil, current?.id == e.key || queue.contains(where: { $0.id == e.key }) else { return }
+            if let again = await shot(e, host: host, token: token) { update(e.key, again) }
+        }
     }
 
-    /// The picture of an alert on screen or waiting, put in its place.
+    /// The picture of an alert on screen or waiting, put in its place. (The camera's picture now never takes the
+    /// place of the Mac Studio's picture of the event.)
     private func update(_ id: String, _ shot: Shot) {
-        if current?.id == id {
+        if preparing.contains(id) {
+            if shot.source == Self.eventSource || better[id] == nil { better[id] = shot }
+            return
+        }
+        if let c = current, c.id == id, !(c.source == Self.eventSource && shot.source != Self.eventSource) {
             withAnimation(.smooth(duration: 0.25)) {
                 if let t = shot.thumb { current?.thumb = t }
                 if let f = shot.file { current?.picture = f }
+                if shot.card != nil || shot.thumb != nil { current?.card = shot.card }
+                current?.source = shot.source
+                current?.cut = shot.cut
+            }
+            // In the family's log (its first line said what it came up with: "none yet", or the camera's picture now).
+            if shot.thumb != nil {
+                let after = String(format: "%.1f", Date().timeIntervalSince(c.shownAt))
+                let what = c.thumb == nil ? "its picture" : "a better one"
+                Diagnostics.shared.noteAlert("\(c.name): \(what) put in \(after) s after its alert came up: \(shot.source), \(shot.cut ? "close on its subject" : "whole")")
             }
         }
-        for i in queue.indices where queue[i].id == id {
+        for i in queue.indices where queue[i].id == id && !(queue[i].source == Self.eventSource && shot.source != Self.eventSource) {
             if let t = shot.thumb { queue[i].thumb = t }
             if let f = shot.file { queue[i].picture = f }
+            if shot.card != nil || shot.thumb != nil { queue[i].card = shot.card }
             queue[i].source = shot.source
             queue[i].cut = shot.cut
         }
@@ -278,10 +337,14 @@ final class TVAlerts {
                 r.cachePolicy = .reloadIgnoringLocalCacheData
                 // No answer from this address: the next one.
                 guard let (d, resp) = try? await URLSession.shared.data(for: r),
-                      let code = (resp as? HTTPURLResponse)?.statusCode else { continue }
-                if code == 200, d.count > 500 {
+                      let http = resp as? HTTPURLResponse else { continue }
+                let code = http.statusCode
+                // The camera's picture now, only when it is: the Mac Studio says how old the one it has is, and one
+                // from before the event (its stream stopped a while) showed a drive nobody was on yet.
+                let age = path == "/still" ? http.value(forHTTPHeaderField: "X-Frame-Age").flatMap(Double.init) ?? 0 : 0
+                if code == 200, d.count > 500, age <= 30 {
                     data = d
-                    source = path == "/event" ? "the Mac Studio’s picture of it" : "the camera’s picture now"
+                    source = path == "/event" ? Self.eventSource : Self.nowSource
                 }
                 // An answer, picture or not: the Mac's other addresses would say the same (they're the same Mac), and
                 // away from home its home address only times out, holding the alert up three seconds or more.
@@ -289,15 +352,53 @@ final class TVAlerts {
             }
         }
         guard let data else { return nil }
-        let u = FileManager.default.temporaryDirectory.appendingPathComponent("tv-alert-\(e.key).jpg")
+        // Kept where the camera's replay looks for the event's picture (`CameraEventMedia.cached`): the camera opened
+        // from the alert shows this one at once and asks nobody. Kept in the temporary folder under another name,
+        // the replay asked Google for a snapshot these cameras never make, each ask one of the ten camera commands
+        // the family has a minute.
+        let folder = CameraEventMedia.folder ?? FileManager.default.temporaryDirectory
+        let u = folder.appendingPathComponent("\(e.key).jpg")
         let focus = CameraEventMedia.focus(e.focus)
         let kind = SubjectCrop.kind(e.title)
-        // Kept for the replay (the camera opened from the pill) and made round, both off the main thread.
-        let made = await Task.detached(priority: .userInitiated) { () -> (file: URL?, round: (image: UIImage, cut: Bool)?) in
+        // Kept, made round and cut for the card, all off the main thread.
+        let made = await Task.detached(priority: .userInitiated) { () -> (file: URL?, round: (image: UIImage, cut: Bool)?, card: UIImage?) in
             let kept = (try? data.write(to: u, options: .atomic)) != nil
-            return (file: kept ? u : nil, round: Self.roundThumb(data, focus: focus, kind: kind))
+            return (file: kept ? u : nil, round: Self.roundThumb(data, focus: focus, kind: kind), card: Self.card(data, focus: focus))
         }.value
-        return Shot(file: made.file, thumb: made.round?.image, source: source, cut: made.round?.cut ?? false)
+        return Shot(file: made.file, thumb: made.round?.image, card: made.card, source: source, cut: made.round?.cut ?? false)
+    }
+
+    /// The event's picture for the card: a 16:9 window of it on who or what was seen (the Mac's framing), never under
+    /// 960 pixels across in the picture, so it's never enlarged (a person across a yard, cut tight and stretched, is a
+    /// fog); the whole picture when nobody was picked out. Nil when the picture is too small for a card.
+    nonisolated private static func card(_ data: Data, focus: CGRect?) -> UIImage? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(src, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                                                       kCGImageSourceThumbnailMaxPixelSize: CameraEventMedia.fullSide,
+                                                                       kCGImageSourceCreateThumbnailWithTransform: true] as CFDictionary)
+        else { return nil }
+        let w = CGFloat(image.width), h = CGFloat(image.height)
+        let most = min(w, h * 16 / 9)
+        guard most >= 960 else { return nil }
+        var across = most
+        if let focus {
+            // Room around the subject: a little over twice its size.
+            let around = max(focus.width * w, focus.height * h * 16 / 9) * 2.2
+            across = min(most, max(960, around))
+        }
+        let down = across * 9 / 16
+        let mid = focus.map { CGPoint(x: $0.midX * w, y: $0.midY * h) } ?? CGPoint(x: w / 2, y: h / 2)
+        var window = CGRect(x: mid.x - across / 2, y: mid.y - down / 2, width: across, height: down)
+        window.origin.x = min(max(0, window.minX), w - across)
+        window.origin.y = min(max(0, window.minY), h - down)
+        guard let cut = image.cropping(to: window.integral) else { return nil }
+        // Twice the card's 480 by 270 points: its size on a 4K screen.
+        let out = CGSize(width: 960, height: 540)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let made = UIGraphicsImageRenderer(size: out, format: format).image { _ in UIImage(cgImage: cut).draw(in: CGRect(origin: .zero, size: out)) }
+        return made.preparingForDisplay() ?? made
     }
 
     /// A square of the picture on its subject (the Mac's framing, else found here), small enough for the pill. Cut
@@ -349,6 +450,13 @@ final class TVAlerts {
             return
         }
         if current == nil, timer == nil { show(a); return }
+        // The doorbell: now, ahead of what's waiting. What it takes the place of comes back after it when it had
+        // hardly been up.
+        if a.ring {
+            if let c = current, Date().timeIntervalSince(c.shownAt) < Self.shownAtLeast { queue.insert(c, at: 0) }
+            show(a)
+            return
+        }
         // Waiting: each is shown in turn, a few seconds each (none more than a minute after it came: `next`). Only the
         // newest two were kept, and a third alert in the same moment was never shown.
         queue.append(a)
@@ -376,7 +484,10 @@ final class TVAlerts {
                 }
                 let up = Date().timeIntervalSince(c.shownAt)
                 if self.holding && !self.covered && up < 60 { continue }
-                if up >= (self.queue.isEmpty ? Self.shownFor : Self.shownAtLeast) { self.next(); return }
+                // A ring stays; over a film, five seconds; with nothing playing under it, long enough to reach it.
+                let stay = c.ring ? Self.shownForRing : !self.queue.isEmpty ? Self.shownAtLeast
+                    : self.covered ? Self.shownFor : Self.shownForOpen
+                if up >= stay { self.next(); return }
             }
         }
     }
@@ -402,7 +513,7 @@ final class TVAlerts {
         guard held == on else { return }
         held = !on
         // The TV it's plugged into: told at once (its own alerts show again under the screen saver).
-        if loop != nil { tellScreen(on) }
+        if loop != nil { tellScreen(on && reachable) }
         guard on, loop != nil, current == nil, timer == nil else { return }
         queue.removeAll { $0.at.timeIntervalSinceNow < -Self.missedFor }
         if !queue.isEmpty { show(queue.removeFirst()) }
@@ -419,11 +530,16 @@ final class TVAlerts {
     func open() {
         guard let a = current else { return }
         let streams = CameraStreams.shared
-        streams.replay = CameraReplay(camera: a.camera, key: a.id, event: a.event, clip: a.clip, title: a.title, at: a.at,
-                                      media: a.picture)
+        // With no picture of the event there's no moment to show: straight to live (it opened on a spinner first).
+        if a.picture != nil {
+            streams.replay = CameraReplay(camera: a.camera, key: a.id, event: a.event, clip: a.clip, title: a.title, at: a.at,
+                                          media: a.picture)
+        }
         streams.requested = a.camera
         streams.openFromAlert(a.camera)
-        dismiss()
+        // What was waiting behind it still shows, over the open camera (it was thrown away with this one).
+        timer?.cancel(); timer = nil
+        next()
     }
 
     // MARK: Over everything
@@ -499,17 +615,26 @@ struct TVAlertLayer: View {
             if let a = alerts.current, alerts.covered == windowed {
                 Group {
                     if windowed {
+                        // Over a film or an open camera: the small pill, a ring's a little larger.
                         TVAlertPill(alert: a)
+                            .scaleEffect(a.ring ? 1.2 : 1, anchor: .topTrailing)
                     } else {
-                        // On the remote the pill gets tvOS's own highlight, in the pill's shape: it lifts and catches
-                        // the light while the remote is on it (nothing drawn by hand, and no white platter).
+                        // On the remote it gets tvOS's own highlight, in its own shape: it lifts and catches the light
+                        // while the remote is on it (nothing drawn by hand, and no white platter).
                         Button { alerts.open() } label: {
-                            TVAlertPill(alert: a)
-                                .contentShape(.hoverEffect, Capsule())
-                                .hoverEffect(.highlight)
+                            if let card = a.card {
+                                // Nothing plays under it: the event's picture large enough to see who it is.
+                                TVAlertCard(alert: a, picture: card)
+                                    .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: TVAlertCard.corner, style: .continuous))
+                                    .hoverEffect(.highlight)
+                            } else {
+                                TVAlertPill(alert: a)
+                                    .contentShape(.hoverEffect, Capsule())
+                                    .hoverEffect(.highlight)
+                            }
                         }
                             .buttonStyle(.borderless)
-                            .buttonBorderShape(.capsule)
+                            .buttonBorderShape(a.card != nil ? .roundedRectangle(radius: TVAlertCard.corner) : .capsule)
                             .focused($focused)
                             .onExitCommand { alerts.dismiss() }
                             .focusSection()
@@ -523,6 +648,40 @@ struct TVAlertLayer: View {
         .ignoresSafeArea()
         .allowsHitTesting(!windowed)
         .onChange(of: focused) { _, f in alerts.holding = f }
+    }
+}
+
+/// The card, where nothing plays under it: the event's picture (480 by 270 points) over the same two lines.
+struct TVAlertCard: View {
+    let alert: TVAlerts.Item
+    let picture: UIImage
+    static let corner: CGFloat = 30
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Image(uiImage: picture)
+                .resizable()
+                .scaledToFill()
+                .frame(width: 480, height: 270)
+                .clipped()
+            VStack(alignment: .leading, spacing: 3) {
+                Text(alert.title)
+                    .font(.system(size: 29, weight: .bold))
+                    .foregroundStyle(.white)
+                TimelineView(.periodic(from: .now, by: 15)) { ctx in
+                    Text("\(alert.name) · \(TVAlertPill.ago(alert.at, now: ctx.date))")
+                        .font(.system(size: 23, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.8))
+                }
+            }
+            .lineLimit(1)
+            .padding(.horizontal, 24)
+            .padding(.vertical, 16)
+            .frame(width: 480, alignment: .leading)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: Self.corner, style: .continuous))
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: Self.corner, style: .continuous))
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -576,7 +735,8 @@ struct TVAlertPill: View {
 enum TVDiagnosticsRelay {
     static func send(kind: String, detail: String, build: String) {
         guard let token = CameraShareKey.token() else { return }
-        let hosts = (UserDefaults.standard.string(forKey: CameraShareKey.hostsKey) ?? "").split(separator: ",").map(String.init).filter { !$0.isEmpty }
+        // (Its home address only on the home network, as everything else asked of it: `CameraShareHosts`.)
+        let hosts = CameraShareHosts.usable()
         guard !hosts.isEmpty else { return }
         let name = UIDevice.current.name
         func enc(_ s: String) -> String { s.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "" }

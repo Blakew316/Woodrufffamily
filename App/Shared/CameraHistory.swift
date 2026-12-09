@@ -237,6 +237,18 @@ enum CameraHistoryClient {
         return list
     }
 
+    #if os(tvOS)
+    /// On Apple TV: [event]'s clip from the Mac Studio, kept where the camera's replay looks for it
+    /// (`CameraEventMedia.cached`) and let go from there ten minutes on. Nil when it has none or can't be reached.
+    static func tvClip(_ event: CameraHistoryEvent) async -> URL? {
+        guard event.clip, let folder = CameraEventMedia.folder else { return nil }
+        let f = folder.appendingPathComponent("\(event.key).mp4")
+        if FileManager.default.fileExists(atPath: f.path) { return f }
+        guard let d = await get("/clip", id: event.key, timeout: 15), d.count > 500 else { return nil }
+        return (try? d.write(to: f, options: .atomic)) != nil ? f : nil
+    }
+    #endif
+
     #if os(iOS)
     /// The picture of [event]: the Mac Studio's, kept on this device once fetched; else what its alert showed here.
     static func picture(_ event: CameraHistoryEvent) async -> Data? {
