@@ -630,9 +630,12 @@ struct CameraEventsList: View {
             opening = nil
             guard let file else { return }
             play(event, file)
-            // Its clip, once it's here, takes the picture's place (while the event is still the one shown).
-            guard file.pathExtension != "mp4", event.clip, let got = await fetching.value, got.pathExtension == "mp4",
-                  var shown = CameraStreams.shared.replay, shown.key == event.key, shown.camera == camera else { return }
+            // Its clip, once it's here, takes the picture's place (while the event is still the one shown); and its
+            // whole picture the place of what the alert showed, or the row's own small one (it kept that one).
+            guard file.pathExtension != "mp4", let got = await fetching.value, got != file,
+                  got.pathExtension == "mp4" || got.lastPathComponent == "\(event.key).jpg",
+                  var shown = CameraStreams.shared.replay, shown.key == event.key, shown.camera == camera,
+                  shown.media?.pathExtension != "mp4" else { return }
             shown.media = got
             CameraStreams.shared.replay = shown
         }
