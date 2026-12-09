@@ -11,6 +11,9 @@ struct DoorbellAttributes: ActivityAttributes {
         var at: Date
         /// The Mac's small picture of the ring (base64 JPEG or HEIC, as in its alert), when its push had room for it.
         var thumb: String? = nil
+        /// Counted up by the app each time it has the activity drawn again with a better kept picture (the same state
+        /// twice isn't drawn again).
+        var rev: Int? = nil
     }
     var camera: String
     var name: String

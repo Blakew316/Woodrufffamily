@@ -665,7 +665,9 @@ final class NestAlerts {
         let hold = AlertHold()
         return Task {
             defer { hold.end() }
-            if !quiet { try? await Task.sleep(nanoseconds: UInt64(Self.pushWait * 1_000_000_000)) }
+            // (Not on an iPhone Apple has given no push address: no push can come for it, and every alert waited
+            // the eight seconds for one. A push that comes after all takes this alert's place quietly.)
+            if !quiet, PushRelay.shared.registered { try? await Task.sleep(nanoseconds: UInt64(Self.pushWait * 1_000_000_000)) }
             let shown = await Self.alreadyShown(id: id, key: short)
             // The visit's clip, when it came in a later message meanwhile (a ring's comes a few seconds after it, and
             // without it a doorbell that makes no snapshots had no picture): fetched now, and replayed when it's opened.

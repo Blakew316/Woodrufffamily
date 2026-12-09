@@ -466,7 +466,40 @@ enum CameraEventMedia {
             if replacing, let d = try? Data(contentsOf: file), (try? d.write(to: out, options: .atomic)) != nil { return }
             if !replacing, (try? FileManager.default.copyItem(at: file, to: out)) != nil { return }
         }
-        if let jpeg, jpeg.count > 200 { try? jpeg.write(to: out, options: .atomic) }
+        if let jpeg, jpeg.count > 200 {
+            // (The push's small picture never takes a larger one's place: an update the Mac Studio couldn't be asked
+            // about left the camera's page with a picture 280 pixels across where a sharp one had been.)
+            if replacing, let had = (try? out.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, had > jpeg.count { return }
+            try? jpeg.write(to: out, options: .atomic)
+        }
+    }
+
+    /// The best picture already here for an alert ([key]) that was shown before: the Mac's close-up, else the picture
+    /// it showed, else its whole picture. Nil when none is more than the push's own small picture (about 3 KB).
+    static func firstAlertPicture(_ key: String, least: Int = 8_000) -> URL? {
+        var all: [URL] = []
+        if key.allSatisfy(\.isHexDigit), let f = folder { all.append(f.appendingPathComponent("close-\(key).jpg")) }
+        if let u = historyFile(key, "alert.jpg") { all.append(u) }
+        if let u = historyFile(key, "jpg") { all.append(u) }
+        return all.first { ((try? $0.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0) >= least }
+    }
+
+    /// Noted by the notification step as an alert ([key]) goes out: whether it has only the push's small picture, or
+    /// none ([small]), or a full one. The app, woken by the same push, gives a small one its sharp picture when the
+    /// Mac Studio answers in the seconds after (`AlertSharpen`).
+    static func noteAlertPicture(_ key: String, small: Bool) {
+        guard let s = store, !key.isEmpty else { return }
+        lists.lock(); defer { lists.unlock() }
+        let now = Date().timeIntervalSince1970
+        var all = (s.dictionary(forKey: "alert.small") as? [String: Double] ?? [:]).filter { now - abs($0.value) < 3600 }
+        all[key] = small ? now : -now
+        s.set(all, forKey: "alert.small")
+    }
+
+    /// Whether the alert for [key] went out with only the push's small picture; nil when its step hasn't said yet.
+    static func alertWentSmall(_ key: String) -> Bool? {
+        guard let t = (store?.dictionary(forKey: "alert.small") as? [String: Double])?[key] else { return nil }
+        return t > 0
     }
     #endif
 

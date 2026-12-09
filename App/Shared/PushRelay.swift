@@ -906,8 +906,12 @@ final class PushAppDelegate: NSObject, UIApplicationDelegate {
             return
         }
         let done = WakeDone(completionHandler)
+        let focus = CameraEventMedia.focus(userInfo["f"] as? String)
         let work = Task {
+            // The alert's own picture too, when it went out with only the push's small one.
+            async let sharp: Void = AlertSharpen.run(key: key, focus: focus)
             let kept = await CameraHistoryStore.keepArriving(camera: camera, key: key)
+            await sharp
             // The alert's line in the family's log (its notification step noted it here for the app).
             await MainActor.run { Diagnostics.shared.takeExtensionAlerts() }
             done.call(kept ? .newData : .noData)
@@ -928,6 +932,47 @@ final class PushAppDelegate: NSObject, UIApplicationDelegate {
 }
 
 #if os(iOS)
+/// An alert that went out with only the push's small picture (this iPhone had no network yet when its notification
+/// step asked the Mac Studio, or the Mac was slow to answer) gets the Mac's close-up, or its whole picture, when that
+/// can be had in the seconds after: in the alert's place, quietly, and only while the alert is still in the list (one
+/// opened or cleared doesn't come back). It stayed a picture 280 pixels across for good.
+enum AlertSharpen {
+    static func run(key: String, focus: CGRect?) async {
+        // The step first: it says what its alert went out with (it has three seconds, seven for an update). Before
+        // that the alert isn't in the list, and its own delivery would land second with the small picture.
+        let began = Date(), noted = Date().addingTimeInterval(9)
+        var small: Bool?
+        while Date() < noted, !Task.isCancelled {
+            small = CameraEventMedia.alertWentSmall(key)
+            if small != nil { break }
+            try? await Task.sleep(nanoseconds: 300_000_000)
+        }
+        guard small == true else { return }
+        let deadline = Date().addingTimeInterval(12)
+        var file = await CameraEventMedia.fromMac(key: key, deadline: deadline, close: true)?.file
+        var what = "the Mac’s close-up"
+        if file == nil, !Task.isCancelled, let whole = await CameraEventMedia.fromMac(key: key, deadline: deadline)?.file {
+            file = whole
+            what = "the Mac’s full picture"
+            if let focus, let cut = await CameraEventMedia.closeUp(whole, focus: focus) { file = cut; what += ", close on its subject" }
+        }
+        guard let file, !Task.isCancelled else { return }
+        let center = UNUserNotificationCenter.current()
+        let id = "nest-" + key
+        // (Not one a later push has since given a full picture.)
+        guard let shown = await center.deliveredNotifications().first(where: { $0.request.identifier == id }),
+              CameraEventMedia.alertWentSmall(key) == true,
+              let c = shown.request.content.mutableCopy() as? UNMutableNotificationContent,
+              let a = CameraEventMedia.attachment(file) else { return }
+        c.attachments = [a]
+        c.sound = nil
+        c.interruptionLevel = .passive
+        guard (try? await center.add(UNNotificationRequest(identifier: id, content: c, trigger: nil))) != nil else { return }
+        CameraEventMedia.noteAlertPicture(key, small: false)
+        CameraEventMedia.noteAlertLine("\(c.body): the alert’s small picture replaced by \(what) " + String(format: "%.1f s after it arrived", Date().timeIntervalSince(began)))
+    }
+}
+
 /// iOS is told once that a background wake's work is over, whichever of the work and its time limit ends first.
 private final class WakeDone: @unchecked Sendable {
     private let lock = NSLock()
