@@ -232,6 +232,8 @@ struct WoodruffApp: App {
         VehicleWatch.shared.start()
         // The cameras' pictures for the family's Apple TVs (the Mac Studio only).
         CameraShare.shared.start()
+        // Every Mac tells the TVs the camera commands it sends Google: they count the household's.
+        CameraEventMedia.commandSent = { TVCameraCommands.spent() }
         // A film played by the app itself, when it was opened with -filmCheck (see `FilmCheck`).
         FilmCheck.startIfAsked()
         // A film played in the film window by the app itself, when it was opened with -macFilmCheck (see

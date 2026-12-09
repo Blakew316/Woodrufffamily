@@ -28,6 +28,35 @@ final class WebOSAutoUpdateTests: XCTestCase {
         XCTAssertTrue(WebOSAutoUpdate.lookDue(now, now: now.addingTimeInterval(-60)))
     }
 
+    func testATVThatDoesntAnswerIsTakenForBehindFromTheVersionLastSeenOrLookedAtWhenNoneWas() {
+        let newest = WoodruffVersion("webos-62")
+        // This app is opened again with every release: a TV that hasn't answered since has no version here.
+        XCTAssertTrue(WebOSAutoUpdate.mayBeBehind(lastKnown: "2.0.61", newest: newest))
+        XCTAssertFalse(WebOSAutoUpdate.mayBeBehind(lastKnown: "2.0.62", newest: newest))
+        XCTAssertFalse(WebOSAutoUpdate.mayBeBehind(lastKnown: "2.0.63", newest: newest))
+        // Never seen: it may be, so it's looked at over SSH, where its version is read.
+        XCTAssertTrue(WebOSAutoUpdate.mayBeBehind(lastKnown: nil, newest: newest))
+        XCTAssertTrue(WebOSAutoUpdate.mayBeBehind(lastKnown: "", newest: newest))
+        // No release read: nothing to be behind.
+        XCTAssertFalse(WebOSAutoUpdate.mayBeBehind(lastKnown: "2.0.1", newest: nil))
+    }
+
+    func testTheVersionOnTheTVIsReadFromItsAppInfo() {
+        let appInfo = """
+        {
+          "id": "com.woodruff.family",
+          "version": "2.0.61",
+          "vendor": "Woodruff",
+          "title": "Woodruff Family"
+        }
+        """
+        XCTAssertEqual(WebOSAutoUpdate.version(inAppInfo: appInfo), "2.0.61")
+        XCTAssertEqual(WebOSAutoUpdate.version(inAppInfo: #"{"id":"x","version":"2.0.7"}"#), "2.0.7")
+        XCTAssertNil(WebOSAutoUpdate.version(inAppInfo: ""))
+        XCTAssertNil(WebOSAutoUpdate.version(inAppInfo: "cat: can't open appinfo.json"))
+        XCTAssertNil(WebOSAutoUpdate.version(inAppInfo: #"{"version": "next"}"#))
+    }
+
     func testDraftsPreReleasesAndFilesStillUploadingArePassedBy() throws {
         func release(_ tag: String, _ extra: String = "", state: String? = "uploaded") -> String {
             let file = #"{"name":"woodruff-family.ipk","url":"https://api.github.com/a/1","browser_download_url":"https://github.com/d/1","size":10"#

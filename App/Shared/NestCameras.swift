@@ -330,6 +330,8 @@ final class NestCameras {
             r.setValue("application/json", forHTTPHeaderField: "Content-Type")
             r.httpBody = try JSONSerialization.data(withJSONObject: body)
         }
+        // One of the ten camera commands Google allows the family a minute: the TVs are told (on a Mac).
+        if path.hasSuffix(":executeCommand") { CameraEventMedia.commandSent?() }
         let (d, resp) = try await URLSession.shared.data(for: r)
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         // How far Google's clock is from this device's (its answer's Date): a stream's expiry is by Google's clock.
@@ -1537,8 +1539,11 @@ struct CameraLiveView: View {
     @State private var settled: String?
     #endif
     #if os(macOS)
-    /// Mac, opened from an alert: its picture of the moment, shown until the stream is live.
+    /// Mac, opened from an alert: its picture of the moment, filling the window until the stream is live, then kept
+    /// in a corner (`AlertMoment`).
     @State private var alertPicture: NSImage?
+    /// Mac: the alert's moment clicked, so it fills the window over the live picture until it's clicked again.
+    @State private var momentWhole = false
     #endif
     #if os(tvOS)
     /// Apple TV: the remote is on the picture (the only place it can be), so its buttons are heard there.
@@ -1590,6 +1595,12 @@ struct CameraLiveView: View {
                         .ignoresSafeArea()
                         .allowsHitTesting(false)
                 }
+                // Live now: what the alert saw stays, in a corner. (A Mac whose stream was live already, as the Mac
+                // Studio's always is, showed only the live picture: never the moment the alert was about.) A click
+                // shows it whole, another puts it back; it goes with the alert (`streams.replay`).
+                if streams.status[camera.id] == "Live", let moment = alertPicture, let r = streams.replay, r.camera == camera.id {
+                    AlertMoment(image: moment, caption: "\(r.title) · \(r.at.formatted(date: .omitted, time: .shortened))", whole: $momentWhole)
+                }
                 // A shade from the very top (under the title bar too) behind the name and buttons.
                 VStack(spacing: 0) {
                     LinearGradient(colors: [.black.opacity(0.6), .clear], startPoint: .top, endPoint: .bottom)
@@ -1616,7 +1627,7 @@ struct CameraLiveView: View {
             .onExitCommand { close() }
             // Esc closes it wherever the focus is (onExitCommand only hears it while something in it has focus).
             .background { Button("Close") { close() }.keyboardShortcut(.cancelAction).opacity(0).frame(width: 0, height: 0).accessibilityHidden(true) }
-            .task(id: streams.replay?.key) { await loadAlertPicture() }
+            .task(id: streams.replay?.key) { momentWhole = false; await loadAlertPicture() }
             #elseif os(tvOS)
             tvBody(player)
             #else
@@ -1650,7 +1661,8 @@ struct CameraLiveView: View {
         }
         #if os(iOS) || os(tvOS)
         // A new alert for this camera while it's open (its replay replaced): the alert's moment shows, not live.
-        .onChange(of: replay?.key) { _, key in if key != nil { showLive = false } }
+        // (Unless it was opened with the alert's Live button: then live does, from the start.)
+        .onChange(of: replay?.key, initial: true) { _, key in if key != nil { showLive = replay?.live == true } }
         #endif
         #if os(iOS)
         // Away from the app: its sound has stopped (`CameraStreams.background`), and its button says so.
@@ -3682,6 +3694,42 @@ enum CameraRequest {
 #endif
 
 
+#if os(macOS)
+/// What an alert saw, over its camera's live picture on the Mac: in the bottom corner with what it was and when, in
+/// words; clicked, it fills the window, and a click there puts it back in the corner.
+private struct AlertMoment: View {
+    let image: NSImage
+    let caption: String
+    @Binding var whole: Bool
+
+    var body: some View {
+        Button {
+            withAnimation(.smooth(duration: 0.25)) { whole.toggle() }
+        } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                Image(nsImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .clipShape(RoundedRectangle(cornerRadius: whole ? 0 : 10, style: .continuous))
+                Text(whole ? caption + " · Click for Live" : caption)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(.black.opacity(0.55), in: Capsule())
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .frame(maxWidth: whole ? .infinity : 300)
+        .padding(16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: whole ? .center : .bottomLeading)
+        .background(whole ? Color.black : Color.clear)
+        .accessibilityLabel(whole ? "Show Live" : "Show What the Alert Saw")
+    }
+}
+#endif
+
 /// An alert's moment, replayed above the camera's live view when the alert is tapped.
 struct CameraReplay: Equatable {
     var camera: String
@@ -3694,6 +3742,8 @@ struct CameraReplay: Equatable {
     var media: URL? = nil
     /// The Mac's small picture of the moment, from the push.
     var thumb: String? = nil
+    /// Opened with the alert's Live button: the live picture shows first, the moment a tap away.
+    var live = false
 }
 
 #if os(iOS) || os(tvOS)

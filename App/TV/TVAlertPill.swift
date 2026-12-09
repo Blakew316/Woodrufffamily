@@ -5,7 +5,7 @@ import AVKit
 import WoodruffKit
 
 // The cameras' alerts on Apple TV, at the top right ("Person seen", "Front Driveway · now"): a card with the event's
-// picture where nothing plays under it (about nine seconds, a ring of the doorbell eighteen), and over a film a small
+// picture where nothing plays under it (about nine seconds, a ring of the doorbell eighteen, with a chime: `TVChime`), and over a film a small
 // Liquid Glass pill with a round picture of who or what was seen (about five seconds). The Mac Studio (the hub) hears Google's
 // camera events and keeps its last few alerts for the Apple TVs (CameraShare's GET /events); the Apple TV asks it
 // twice a second, at home or through Tailscale, and never listens to Google itself for these. Selecting the pill
@@ -76,6 +76,8 @@ final class TVAlerts {
     /// The screen saver (or Control Center) is over the app: alerts wait for it to go, newest few, as one shown under
     /// it was over before anybody saw it.
     @ObservationIgnored private var held = false
+    /// The ring whose chime has played.
+    @ObservationIgnored private var chimed: String?
 
     private static let shownFor: TimeInterval = 5
     /// Where nothing plays under it: long enough to move up to it and press Select (five seconds wasn't).
@@ -456,6 +458,14 @@ final class TVAlerts {
         noteShown(a)
         covered = Self.appCovered(except: window)
         if covered { showWindow() }
+        // Its camera's tile glows for a minute, as on the iPhone: easy to find once the card has gone.
+        CameraStreams.shared.noteAlert(a.camera)
+        // The doorbell just rang, and nothing plays or is open here: its chime, once. Never over a film or a camera,
+        // and not for a ring caught up on later.
+        if a.ring, !covered, chimed != a.id, Date().timeIntervalSince(a.at) < 45 {
+            chimed = a.id
+            TVChime.ring()
+        }
         withAnimation(Self.slide) { current = a }
         timer?.cancel()
         timer = Task { [weak self] in

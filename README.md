@@ -195,6 +195,20 @@ when Apple refuses it, the iPhone build and the TestFlight upload fail and say s
 group too, and the iPhones keep the build they have. A retry without the app group comes only after an error that
 names the group.
 
+An alert held down on an iPhone or iPad has **Live**, which opens the camera on its stream; a tap on it opens the
+moment as before. On the Mac the alert's picture stays in a corner of the camera's window once the stream is on (a
+click makes it the whole window, another goes back to live). The Apple TV plays two soft notes when the doorbell rings
+and Woodruff is on screen. The Mac Studio alone sends the pushes: when three alerts in a row reach an iPhone without
+one (they came late, and only because Woodruff was open there), Settings on that iPhone says so under Needs Attention.
+
+The alert's picture is cleared of fog on the Mac before it goes out (`PictureTone`). It is judged by its body, all
+but its darkest and lightest 3%: one dark thing and one bright thing in a picture grey all over (a room under night
+vision) used to make it count as clear. The event's video is played as the camera made it.
+
+Google allows the family about ten camera commands a minute. The TVs count theirs together (`POST
+/api/camera-commands`, each device's own, as ages), and the Mac tells every TV its own, so a TV waits rather than
+start a stream Google would refuse. The iPhones' commands aren't counted.
+
 Until the app exists in App Store Connect the upload says "Not Set Up" in the Mac app's Settings window (⌘,) under
 General and is tried again every 6 hours (or at Check for Updates Now). To turn uploads off, add `"testflight": false` to the
 updater's `config.json`. TestFlight builds use Apple's production push service, so Instant iPhone Alerts need a push
@@ -253,7 +267,7 @@ summary of what was installed where, and names the temporary folder its logs are
   - `TVClient.swift`: every route. A TV paired here is called directly; a linked TV goes through its hub's `/api/tvs/*` relays.
   - `Fleet.swift`: the observable state: paired hubs, every TV merged from all hubs, polling, health, inbox, releases, LG remotes.
   - `Discovery.swift`: Bonjour browsing and Wake-on-LAN. `LGRemote.swift`: LG's SSAP WebSocket remote.
-  - `Releases.swift`: GitHub releases and version numbers. `WebOSInstaller.swift`: SSH install on LG TVs (Mac). `WebOSAutoUpdate.swift`: the Mac installs a newer LG build by itself.
+  - `Releases.swift`: GitHub releases and version numbers. `WebOSInstaller.swift`: SSH install on LG TVs (Mac). `WebOSAutoUpdate.swift`: the Mac installs a newer LG build by itself. A TV that doesn't answer is taken for behind from the version last seen on it (kept between launches), or looked at over SSH when none was; one whose Woodruff has stopped is started again there, at most once an hour. What it did and why it couldn't is in `lg-updates.log`.
   - `FilmStartWatch.swift`: how long each film takes to start on a TV's own player, worked out from the TV's answers
     (when its player opened, when it knew the film's length, when it began to play). Each start is a "Playback" line
     in `~/Library/Logs/Woodruff Family/diagnostics.log` on the Macs: the TV app times its starts only in Android's log.

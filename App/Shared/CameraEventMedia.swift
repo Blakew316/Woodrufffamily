@@ -15,6 +15,10 @@ import CoreImage
 /// The extension can't read the app's keychain, so the app keeps the cameras' Google sign-in in the app group as well
 /// (this iPhone's own container, shared only with Woodruff's extensions).
 enum CameraEventMedia {
+    /// Called as each camera command goes out to Google from here. The family's Macs set it (`TVCameraCommands`: the
+    /// TVs count the household's commands against Google's ten a minute); nil in the notification add-on and elsewhere.
+    static var commandSent: (() -> Void)?
+
     static let group = "group.com.woodruff.family"
     private static let sdm = "https://smartdevicemanagement.googleapis.com/v1/"
 
@@ -641,6 +645,7 @@ enum CameraEventMedia {
             let left = deadline.timeIntervalSinceNow
             guard asks < 2, left > 0.5, let token = await bearer(using) else { return nil }
             asks += 1
+            commandSent?()
             var r = URLRequest(url: cmd, timeoutInterval: min(left, 8))
             r.httpMethod = "POST"
             r.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")

@@ -47,7 +47,11 @@ struct NeedsAttentionSection: View {
         }
         #endif
         #if os(iOS)
-        // A copy of the app built without push, or without the alerts' picture step (the build says it's fine).
+        // The Mac Studio's pushes have stopped reaching this iPhone (not said while notifications are off here: no
+        // push is noted then either, and the row above says that).
+        if NestCameras.shared.connected, AlertPermission.shared.problem == nil {
+            add("push-missing", "Camera Alerts", PushMissing.problem, accounts: false)
+        }
         if !PushRelay.builtWithPush {
             add("build-push", "Camera Alerts", "This copy of Woodruff was built without push: alerts come only while it’s open. The next update puts it right.", accounts: false)
         } else if !(Bundle.main.builtInPlugInsURL.map { FileManager.default.fileExists(atPath: $0.appendingPathComponent("WoodruffNotifications.appex").path) } ?? false) {

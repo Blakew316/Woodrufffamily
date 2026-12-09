@@ -10,6 +10,8 @@ import AppKit
 @MainActor
 enum Notifier {
     static let handler = NotificationHandler()
+    /// The category of a camera's alert: it rides the Mac's push to the iPhones, whose alert then has the Live button.
+    nonisolated static let cameraCategory = "camera.alert"
 
     static func requestPermission() {
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
@@ -28,6 +30,11 @@ enum Notifier {
             ], intentIdentifiers: []),
             UNNotificationCategory(identifier: "message", actions: [
                 UNNotificationAction(identifier: "open", title: "Open", options: [.foreground]),
+            ], intentIdentifiers: []),
+            // A camera's alert (`NestAlerts.post`): Live opens the camera on its live picture, without the alert's
+            // moment first (a tap on the alert itself shows the moment, then live).
+            UNNotificationCategory(identifier: cameraCategory, actions: [
+                UNNotificationAction(identifier: "live", title: "Live", options: [.foreground]),
             ], intentIdentifiers: []),
         ])
         requestPermission()
@@ -180,14 +187,18 @@ final class NotificationHandler: NSObject, UNUserNotificationCenterDelegate, @un
         let action = response.actionIdentifier
         do {
             let fleet = Fleet.shared
-            // A camera or doorbell alert: straight to that camera's live view.
-            if let cameraID, action == UNNotificationDefaultActionIdentifier {
+            // A camera or doorbell alert: straight to that camera's live view. (Its Live button too: until it was
+            // heard here, an action on a camera's alert did nothing.)
+            if let cameraID, action == UNNotificationDefaultActionIdentifier || action == "live" {
                 UserDefaults.standard.set("home", forKey: "section")
                 // What it saw, replayed above the live view: the clip or picture already on this device for this event
                 // (`replayMedia`), shown the moment the camera opens, never fetched again.
                 let content = response.notification.request.content
                 let key = (content.userInfo["key"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? response.notification.request.identifier
-                CameraStreams.shared.replay = Self.replay(content, camera: cameraID, key: key, delivered: response.notification.date)
+                var replay = Self.replay(content, camera: cameraID, key: key, delivered: response.notification.date)
+                // The Live button: the live picture first, the moment a tap away (Replay).
+                replay.live = action == "live"
+                CameraStreams.shared.replay = replay
                 CameraStreams.shared.requested = cameraID
                 // Its live picture starts connecting now, before the camera's view is up and ahead of anything else
                 // the app is starting.

@@ -109,6 +109,16 @@ public enum WebOSInstaller {
         return out.range(of: #""returnValue"\s*:\s*true"#, options: .regularExpression) != nil
     }
 
+    /// The version of Woodruff that's on the TV, read from its appinfo.json over SSH (a TV whose Woodruff doesn't
+    /// answer can't say it itself); nil when it can't be read. Installs from here and from Homebrew Channel are under
+    /// /media/developer, a store app's under /media/cryptofs.
+    public static func installedVersion(_ ssh: WebOSSSH) async -> String? {
+        let read = "for D in /media/developer/apps /media/cryptofs/apps; do F=$D/usr/palm/applications/\(appId)/appinfo.json; "
+            + "[ -f $F ] && { cat $F; exit 0; }; done; exit 0"
+        guard let (code, out) = try? await run(ssh, read, limit: 30), code == 0 else { return nil }
+        return WebOSAutoUpdate.version(inAppInfo: out)
+    }
+
     /// Installs [ipk] and, with [launch], opens Woodruff. [progress] gets one line per step. Throws unless the TV
     /// itself said the package was installed (it used to count a TV that said nothing as done).
     public static func install(_ ipk: URL, on ssh: WebOSSSH, launch: Bool = true, progress: @escaping @Sendable (String) -> Void) async throws {

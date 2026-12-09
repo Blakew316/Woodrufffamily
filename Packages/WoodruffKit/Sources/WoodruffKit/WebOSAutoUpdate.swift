@@ -38,6 +38,22 @@ public enum WebOSAutoUpdate {
         return now.timeIntervalSince(last) >= again || now < last
     }
 
+    /// Whether an LG TV that doesn't answer may be behind the build [newest], going by the version this Mac last saw
+    /// it run ([lastKnown], or what was read on the TV over SSH). One this Mac never saw answer may be: it's looked at
+    /// over SSH, where its version is read.
+    public static func mayBeBehind(lastKnown: String?, newest: WoodruffVersion?) -> Bool {
+        guard let newest else { return false }
+        guard let last = WoodruffVersion(lastKnown) else { return true }
+        return last < newest
+    }
+
+    /// The version in an app's appinfo.json as the TV has it ([text]); nil when there's none to read.
+    public static func version(inAppInfo text: String) -> String? {
+        guard let line = text.range(of: #""version"\s*:\s*"[0-9][0-9.]*""#, options: .regularExpression),
+              let number = text[line].range(of: #"[0-9][0-9.]*"#, options: .regularExpression) else { return nil }
+        return String(text[line][number])
+    }
+
     /// The ways in to try, in order: the one saved for the TV, then each address it's known at, as a rooted TV and as
     /// one in Developer Mode, with the keys this Mac has (the saved key, or ~/.ssh/tv_webos, webos_tv, lgtv_webos).
     public static func ways(saved: WebOSSSH?, hosts: [String?]) -> [WebOSSSH] {
@@ -57,6 +73,8 @@ public enum WebOSAutoUpdate {
 #if os(macOS)
 extension WebOSAutoUpdate {
     static let key = "webos.autoUpdate.2"
+    /// Each LG TV's version as this Mac last saw it (its id → "2.0.61").
+    static let versionsKey = "webos.lastVersions"
     @MainActor static var running = false
     @MainActor static var saidNoReleases = false
     /// What was said once already since the app opened (a TV that's off, or whose address isn't known).
@@ -99,11 +117,26 @@ extension Fleet {
             return
         }
         let tag = release.tag_name
-        let waiting = lg.filter { $0.playing == nil && isBehind($0) }
-        guard !waiting.isEmpty,
-              let asset = release.assets.first(where: { $0.name == "woodruff-family.ipk" }) ?? release.assets.first(where: { $0.name.hasSuffix(".ipk") }) else { return }
+        // Each TV's version as this Mac last saw it. This app is opened again with every release, and a TV that hasn't
+        // answered since has no version here: it was never taken for behind, so it was never looked at over SSH, and
+        // an LG whose Woodruff had stopped stayed on its old build with nothing in the log to say why.
+        var versions: [String: String] = Saved.load(WebOSAutoUpdate.versionsKey) ?? [:]
+        var learned = false
+        for tv in lg { if let v = tv.version, versions[tv.id] != v { versions[tv.id] = v; learned = true } }
+        if learned { Saved.save(WebOSAutoUpdate.versionsKey, versions) }
+        func behind(_ tv: FleetTV) -> Bool {
+            tv.version != nil ? isBehind(tv) : !tv.online && WebOSAutoUpdate.mayBeBehind(lastKnown: versions[tv.id], newest: release.version)
+        }
+        let waiting = lg.filter { $0.playing == nil && behind($0) }
+        // Up to date as far as this Mac knows, and not answering: Woodruff's service there may have stopped.
+        let stopped = lg.filter { !$0.online && !behind($0) }
         WebOSAutoUpdate.running = true
         defer { WebOSAutoUpdate.running = false }
+        guard !waiting.isEmpty,
+              let asset = release.assets.first(where: { $0.name == "woodruff-family.ipk" }) ?? release.assets.first(where: { $0.name.hasSuffix(".ipk") }) else {
+            await wakeStopped(stopped)
+            return
+        }
         var tried: [String: WebOSAutoUpdate.Tried] = Saved.load(WebOSAutoUpdate.key) ?? [:]
         var ipk: URL?
         // This look's copy of the package goes once it's done (each download has a folder of its own).
@@ -119,6 +152,8 @@ extension Fleet {
             let name = tv.name
             let known = extras[tv.id]
             let off = !tv.online
+            // Which build it has isn't known here: it never answered this Mac since versions were kept.
+            let unseen = tv.version == nil && versions[tv.id] == nil
             if off {
                 let look = tv.id + " " + tag
                 guard WebOSAutoUpdate.lookDue(WebOSAutoUpdate.lookedOverSSH[look], now: Date()) else { continue }
@@ -149,19 +184,31 @@ extension Fleet {
                 if !off {
                     WebOSAutoUpdate.say("\(name): \(tag) is waiting, but the TV let this Mac in no way. " + refused.joined(separator: " | "))
                 } else if WebOSAutoUpdate.saidOnce.insert("off " + tv.id + tag).inserted {
-                    WebOSAutoUpdate.say("\(name): \(tag) is waiting for it. It's off or out of reach now, and gets it within ten minutes of being on.")
+                    WebOSAutoUpdate.say(unseen
+                        ? "\(name): this Mac hasn't seen which build it has, and it's off or out of reach now (Woodruff doesn't answer, nor does SSH). It's looked at again every hour, and gets \(tag) if it's behind."
+                        : "\(name): \(tag) is waiting for it. It's off or out of reach now, and gets it within ten minutes of being on.")
                 }
                 continue
             }
             // Another Mac may have put it on meanwhile, or a film may have started.
             await refresh()
-            guard let fresh = tvs.first(where: { $0.id == tv.id }), fresh.playing == nil, isBehind(fresh) else { continue }
+            guard let fresh = tvs.first(where: { $0.id == tv.id }), fresh.playing == nil, behind(fresh) else { continue }
             if fresh.online {
                 // Back on meanwhile: a try, as for any TV that's on.
                 if off { countTry(tv.id) }
             } else {
                 // It was on a moment ago: left for the next look.
                 guard off else { continue }
+                // What's on the TV, read there: the version this Mac last saw may be old, or it never saw one.
+                if let has = await WebOSInstaller.installedVersion(way) {
+                    if versions[tv.id] != has { versions[tv.id] = has; Saved.save(WebOSAutoUpdate.versionsKey, versions) }
+                    if !WebOSAutoUpdate.mayBeBehind(lastKnown: has, newest: release.version) {
+                        if WebOSAutoUpdate.saidOnce.insert("has " + tv.id + tag).inserted {
+                            WebOSAutoUpdate.say("\(name): it has \(has) already (read on the TV over SSH), so \(tag) isn't put on. Woodruff there doesn't answer this Mac.")
+                        }
+                        continue
+                    }
+                }
                 // Its service may not start (a build that broke it). Unless it answers on the TV itself (then the TV is
                 // fine, only out of this Mac's reach), the build goes on, and Woodruff isn't opened.
                 if await WebOSInstaller.serviceAnswers(way) {
@@ -192,6 +239,30 @@ extension Fleet {
         if installed {
             try? await Task.sleep(nanoseconds: 8_000_000_000)
             await refresh()
+        }
+        await wakeStopped(stopped)
+    }
+
+    /// LG TVs that are up to date but don't answer: where a TV lets this Mac in over SSH, webOS is asked for
+    /// Woodruff's service there (luna's ping, which starts one that had stopped), so it listens for the doorbell again
+    /// without anyone opening Woodruff. Once an hour for each TV: one that's simply off answers no way in, and each
+    /// way is waited on. Woodruff isn't opened, and nothing is put on the TV.
+    private func wakeStopped(_ stopped: [FleetTV]) async {
+        for tv in stopped {
+            let look = "wake " + tv.id
+            guard WebOSAutoUpdate.lookDue(WebOSAutoUpdate.lookedOverSSH[look], now: Date()) else { continue }
+            WebOSAutoUpdate.lookedOverSSH[look] = Date()
+            var way: WebOSSSH?
+            for w in waysIn(to: tv) {
+                if await WebOSInstaller.test(w) == nil { way = w; break }
+            }
+            // It may have answered meanwhile.
+            guard let way, let fresh = tvs.first(where: { $0.id == tv.id }), !fresh.online else { continue }
+            let answers = await WebOSInstaller.serviceAnswers(way)
+            if WebOSAutoUpdate.saidOnce.insert("wake \(tv.id) \(answers)").inserted {
+                WebOSAutoUpdate.say("\(tv.name): Woodruff didn't answer this Mac, but the TV let it in (\(way.user)@\(way.host)). "
+                    + (answers ? "Its service answers on the TV now: webOS starts it when asked, if it had stopped." : "Its service doesn't answer on the TV either."))
+            }
         }
     }
 

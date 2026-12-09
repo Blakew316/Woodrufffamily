@@ -695,6 +695,8 @@ final class NestAlerts {
         c.body = body
         c.sound = quiet ? nil : .default
         c.threadIdentifier = "nest-\(camera)"
+        // Its Live button (`Notifier.attach`).
+        c.categoryIdentifier = Notifier.cameraCategory
         // What the iPhones need to fetch the moment (the Mac's push carries these to them).
         c.userInfo = ["camera": camera, "key": short, "event": event ?? "", "clip": clip ?? ""]
         // The doorbell itself rang: the iPhones show it as a Live Activity too (started by the Mac's push).
@@ -742,6 +744,8 @@ final class NestAlerts {
             // (it was fetched again, for up to ten seconds, only for them); what that step kept is used, if it's here.
             let fetching: Task<(file: URL, fromMac: Bool, takenAt: Date?)?, Never>?
             if shown {
+                // The Mac is sending (its push for this one came).
+                if CameraEventMedia.pushArrived(short) { PushMissing.came() }
                 fetching = nil
             } else {
                 fetching = Task {
@@ -802,11 +806,14 @@ final class NestAlerts {
             // The Mac's push may have come during the fetch: not shown twice.
             if await Self.alreadyShown(id: id, key: short) {
                 PushRelay.log.notice("alert for \(body, privacy: .public) came from the Mac meanwhile (not shown twice)")
+                if CameraEventMedia.pushArrived(short) { PushMissing.came() }
                 return true
             }
             PushRelay.log.notice("alert for \(body, privacy: .public) shown here, picture: \(c.attachments.isEmpty ? "none" : how, privacy: .public)")
             // The Mac's push for it, if it comes after all, takes its place quietly.
             CameraEventMedia.noteShownHere(short)
+            // Counted when the Mac's push for it never comes: three in a row, and Settings says so.
+            if !quiet, PushRelay.shared.registered { PushMissing.shownHere(short) }
             // Through Sleep and the other Focuses, as the Mac's pushes and Google Home's camera alerts are: Time
             // Sensitive. Not a quiet one (caught up later), and quietIfStale, next, still makes a stale one passive.
             if !quiet { c.interruptionLevel = .timeSensitive }
@@ -940,7 +947,8 @@ final class NestAlerts {
                     // And to an iPhone that asks for the picture (a picture of the moment in a kept one's place: nothing).
                     CameraShare.shared.notePictureTaken(short, at: keptAt)
                     let info = c.userInfo.reduce(into: [String: String]()) { out, kv in if let k = kv.key as? String, let v = kv.value as? String { out[k] = v } }
-                    let budget = PushRelay.thumbnailBudget(id: id, title: c.title, body: c.body, userInfo: info, sound: c.sound != nil, passive: again)
+                    let budget = PushRelay.thumbnailBudget(id: id, title: c.title, body: c.body, userInfo: info, sound: c.sound != nil, passive: again,
+                                                           category: c.categoryIdentifier.isEmpty ? nil : c.categoryIdentifier)
                     // Many small encodes to find the biggest that fits: off the main thread.
                     let image = made.image, framing = focus
                     thumb = await Task.detached(priority: .userInitiated) { CameraEventMedia.pushThumbnail(image, focus: framing, budget: budget) }.value
@@ -1546,6 +1554,49 @@ struct AlertsSection: View {
 }
 
 #if os(iOS)
+/// The alerts this iPhone had to show by itself because the Mac's push for them never came. The Mac Studio alone
+/// sends the family's pushes: with its app closed or its internet out, alerts came only while Woodruff was open on
+/// the iPhone, late, and nothing on the iPhone said why. Three in a row and Settings says so (`NeedsAttention`); one
+/// push arriving clears it.
+enum PushMissing {
+    private static let key = "alerts.pushMissing"
+    /// How long the Mac's push is given to come after all before an alert counts as one it never brought.
+    private static let patience: Double = 90
+
+    /// This iPhone showed [event]'s alert itself: looked at again once the Mac's push has had time to come.
+    static func shownHere(_ event: String) {
+        guard !event.isEmpty else { return }
+        let shown = Date()
+        Task.detached {
+            try? await Task.sleep(nanoseconds: UInt64(patience * 1_000_000_000))
+            settle(event, shown: shown)
+        }
+    }
+
+    private static func settle(_ event: String, shown: Date) {
+        // Woodruff slept past the hour a push's arrival is remembered for: nothing can be said of this one.
+        guard Date().timeIntervalSince(shown) < 3000 else { return }
+        if CameraEventMedia.pushArrived(event) { came(); return }
+        var list = UserDefaults.standard.stringArray(forKey: key) ?? []
+        guard !list.contains(event) else { return }
+        list.append(event)
+        UserDefaults.standard.set(Array(list.suffix(6)), forKey: key)
+    }
+
+    /// The Mac's push brought an alert: it's sending.
+    static func came() {
+        guard UserDefaults.standard.object(forKey: key) != nil else { return }
+        UserDefaults.standard.removeObject(forKey: key)
+    }
+
+    /// What Settings says, when the last three alerts all came without the Mac's push.
+    static var problem: String? {
+        guard CameraEventMedia.notesPushes, (UserDefaults.standard.stringArray(forKey: key) ?? []).count >= 3 else { return nil }
+        return "The last three alerts came late: the Mac Studio’s push for them never arrived. "
+            + "Check that Woodruff is open on the Mac Studio with the same alerts turned on."
+    }
+}
+
 /// Time asked of iOS to finish one camera alert (its wait for the Mac's push, its picture), so it still goes out when
 /// Woodruff is closed meanwhile; given back once it's out, or when iOS says the time is up.
 @MainActor

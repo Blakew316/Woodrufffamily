@@ -138,4 +138,49 @@ final class AlertPictureTests: XCTestCase {
         // The Mac's 1280 picture has room for one.
         XCTAssertNotNil(SubjectCrop.cardWindow(focus: nil, width: 1280, height: 720))
     }
+
+    // MARK: The fog remover's judgement (App/Shared/PictureTone.swift, linked into this folder)
+
+    /// A picture's brightness counts: each of [parts] is so many pixels spread evenly over the values from...to.
+    private func histogram(_ parts: [(from: Int, to: Int, pixels: Int)]) -> [Int] {
+        var counts = [Int](repeating: 0, count: 256)
+        for p in parts { for v in p.from...p.to { counts[v] += p.pixels / (p.to - p.from + 1) } }
+        return counts
+    }
+
+    func testAMilkyPictureWithOneDarkThingAndOneBrightThingIsMadeClear() throws {
+        // The family's own: a room under night vision, grey all over, a ceiling fan near black and lettering near
+        // white. It had "the whole range" by those two, and was sent as it came.
+        let milky = histogram([(5, 15, 2_000), (89, 215, 96_000), (245, 252, 2_000)])
+        let curve = try XCTUnwrap(PictureTone.curve(milky))
+        // The body's darkest part goes well down and its range is spread by about half as much again.
+        XCTAssertLessThan(Int(curve[89]), 45)
+        XCTAssertGreaterThan(Int(curve[215]) - Int(curve[89]), 180)
+        // Nothing is cut off: what's darker and lighter than the body is still told apart, and it never runs backwards.
+        XCTAssertLessThan(curve[5], curve[15])
+        XCTAssertLessThan(curve[245], curve[252])
+        XCTAssertLessThanOrEqual(Int(curve[252]), PictureTone.white)
+        for v in 0..<255 { XCTAssertLessThanOrEqual(curve[v], curve[v + 1]) }
+    }
+
+    func testAClearPictureIsLeftExactlyAsItIs() {
+        XCTAssertNil(PictureTone.curve(histogram([(5, 250, 100_000)])))
+        // A body that starts just under the line: not fog.
+        XCTAssertNil(PictureTone.curve(histogram([(5, 15, 2_000), (40, 240, 96_000), (245, 252, 2_000)])))
+    }
+
+    func testAMilkyPictureWithNothingDarkInItIsSpreadOverTheWholeRangeAsBefore() throws {
+        let curve = try XCTUnwrap(PictureTone.curve(histogram([(89, 215, 100_000)])))
+        XCTAssertLessThanOrEqual(Int(curve[89]), 6)
+        XCTAssertGreaterThanOrEqual(Int(curve[215]), 245)
+    }
+
+    func testARoomAtNightWithLampsHasItsMiddleLiftedAndIsNotTakenForFog() throws {
+        // Dark all over with a few lights: its body starts dark, so only the middle tones are lifted, as before.
+        let night = histogram([(2, 10, 5_000), (8, 120, 90_000), (230, 255, 5_000)])
+        let curve = try XCTUnwrap(PictureTone.curve(night))
+        XCTAssertEqual(Int(curve[15]), 26, accuracy: 2)
+        XCTAssertEqual(Int(curve[120]), 171, accuracy: 2)
+        XCTAssertEqual(Int(curve[245]), 253, accuracy: 2)
+    }
 }

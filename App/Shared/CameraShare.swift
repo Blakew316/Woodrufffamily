@@ -672,4 +672,65 @@ enum TVCameraPicture {
         }
     }
 }
+/// A Mac tells the family's TVs each camera command it sends Google. Google lets the family's sign-in send ten a
+/// minute, whichever device sends them, and each TV counts the household's before it starts a stream (the TVs'
+/// POST /api/camera-commands: {"spent": {"<device>": [how many ms ago each went out]}}; ages, since clocks differ).
+/// A TV passes what it hears on to the TVs linked to it, and forgets each command after a minute by itself.
+enum TVCameraCommands {
+    private static let lock = NSLock()
+    private static var sent: [Date] = []
+    private static var telling = false
+
+    /// This Mac's name among the devices a TV counts: its own, kept, and nothing that says whose Mac it is.
+    static let me: String = {
+        let key = "cameraCommands.device"
+        if let saved = UserDefaults.standard.string(forKey: key), !saved.isEmpty { return saved }
+        let made = "mac-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8).lowercased()
+        UserDefaults.standard.set(made, forKey: key)
+        return made
+    }()
+
+    /// The commands of the last minute as ages in ms at [now], oldest first, from when each went out ([sent]).
+    static func ages(_ sent: [Date], now: Date) -> [Int] {
+        sent.map { Int((now.timeIntervalSince($0) * 1000).rounded()) }.filter { $0 >= 0 && $0 < 60_000 }.sorted(by: >)
+    }
+
+    /// A command is going out (any thread). The TVs are told a moment later, so a few sent together are told once.
+    static func spent() {
+        guard note() else { return }
+        Task.detached(priority: .utility) {
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            await tell()
+        }
+    }
+
+    /// Counts a command now. Whether a telling has to be started (none is waiting).
+    private static func note() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        let now = Date()
+        sent = sent.filter { now.timeIntervalSince($0) < 60 } + [now]
+        if telling { return false }
+        telling = true
+        return true
+    }
+
+    /// What to tell now; the next command starts a new telling.
+    private static func take() -> [Int] {
+        lock.lock(); defer { lock.unlock() }
+        telling = false
+        return ages(sent, now: Date())
+    }
+
+    private static func tell() async {
+        let ages = take()
+        guard !ages.isEmpty, let body = try? JSONSerialization.data(withJSONObject: ["spent": [me: ages]]) else { return }
+        let hubs = await MainActor.run { Demo.isOn ? [] : Fleet.shared.hubs }
+        await withTaskGroup(of: Void.self) { group in
+            for hub in hubs {
+                // Not sent again: a TV that's off or on an older build misses this one, and the next command tells it all.
+                group.addTask { _ = try? await TVTransport(hub.connection).data("POST", "/api/camera-commands", body: body, timeout: 3) }
+            }
+        }
+    }
+}
 #endif

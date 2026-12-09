@@ -378,11 +378,13 @@ final class PushRelay {
     /// link (or event id) would leave the picture too little, the push goes without it (`send` leaves it out first,
     /// and the iPhone gets the full picture from this Mac instead).
     static func thumbnailBudget(id: String, title: String, body: String, userInfo: [String: String], sound: Bool,
-                                passive: Bool = false) -> Int {
+                                passive: Bool = false, category: String? = nil) -> Int {
         var info = userInfo
         info["thumb"] = ""
         func room() -> Int {
-            let size = encoded(payload(id: id, title: title, body: body, category: nil, userInfo: info, sound: sound,
+            // With the alert's category, as the push itself has it: measured without, a picture made to fit could
+            // leave `send` trimming the event id to get under 4 KB.
+            let size = encoded(payload(id: id, title: title, body: body, category: category, userInfo: info, sound: sound,
                                        passive: passive))?.count ?? pushLimit
             return pushLimit - 32 - size
         }

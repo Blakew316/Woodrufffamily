@@ -19,6 +19,15 @@ enum PictureTone {
     static let clearBlack = 32, clearWhite = 200
     /// The most the range is spread.
     static let mostGain = 2.3
+    /// The picture's body: all of it but its darkest and its lightest `bodyShare`. A milky picture with one dark thing
+    /// in it and one bright one (a room under night vision, grey all over, with a ceiling fan near black and the
+    /// camera's own lettering white) has the whole range already by those few parts, and was left as it came. When
+    /// the body's darkest part is lighter than `bodyBlack`, the body is spread instead, and what lies outside it is
+    /// pressed together (to `tailSlope` of its range), never cut off. (On the family's kept pictures of a week, that
+    /// was a room at night; every picture the rule leaves alone had a body starting under 60.)
+    static let bodyShare = 0.03
+    static let bodyBlack = 60
+    static let tailSlope = 0.35
     /// The middle tones are lifted when the picture's middle is still darker than this, towards `lifted`, by at most
     /// `mostLift` (black stays black: a gamma lifted it into a grey).
     static let dark = 70, lifted = 116
@@ -41,19 +50,50 @@ enum PictureTone {
             return 255
         }
         let lo = value(0.005), hi = value(0.995), mid = value(0.5)
+        let middle = min(max(Double(mid) / 255, 0), 1)
+        let floor = Double(black), ceiling = Double(white)
         // Its range spread over nearly all there is, unless it has that already.
-        var gain = 1.0, offset = 0.0, from = 0.0
+        var linear: (Double) -> Double = { min(max($0, 0), 255) }
         if lo > clearBlack || hi < clearWhite {
             let spread = Double(max(hi - lo, 1))
-            let room = Double(white - black)
-            gain = min(room / spread, mostGain)
+            let room = ceiling - floor
+            let gain = min(room / spread, mostGain)
             // With the spread held back, the range lands where the picture's own middle says: a dark one stays dark at
             // the bottom (night stays night), a bright one stays bright at the top.
             let slack = max(0, room - spread * gain)
-            offset = Double(black) + slack * min(max(Double(mid) / 255, 0), 1)
-            from = Double(lo)
+            let offset = floor + slack * middle
+            let from = Double(lo)
+            linear = { min(max(($0 - from) * gain + offset, 0), 255) }
+        } else {
+            // It has the whole range, but perhaps only by a few dark and a few bright parts: its body is looked at.
+            let bodyLo = value(bodyShare), bodyHi = value(1 - bodyShare)
+            if bodyLo > bodyBlack, bodyHi > bodyLo {
+                let l = Double(lo), h = Double(hi), bl = Double(bodyLo), bh = Double(bodyHi)
+                // Where the body's darkest and lightest parts go, leaving the parts outside it a third of their range.
+                let toe = floor + (bl - l) * tailSlope
+                let shoulder = ceiling - (h - bh) * tailSlope
+                let spread = bh - bl
+                var gain = (shoulder - toe) / spread
+                var start = toe
+                if gain > mostGain {
+                    start = toe + ((shoulder - toe) - spread * mostGain) * middle
+                    gain = mostGain
+                }
+                let end = start + spread * gain
+                let bodyGain = gain, bodyStart = start
+                linear = { v in
+                    let x: Double
+                    if v <= bl {
+                        x = floor + (v - l) * (bodyStart - floor) / max(bl - l, 1)
+                    } else if v >= bh {
+                        x = end + (v - bh) * (ceiling - end) / max(h - bh, 1)
+                    } else {
+                        x = bodyStart + (v - bl) * bodyGain
+                    }
+                    return min(max(x, 0), 255)
+                }
+            }
         }
-        func linear(_ v: Double) -> Double { min(max((v - from) * gain + offset, 0), 255) }
         // Still dark in the middle (a room at night): the middle tones lifted, the ends where they are.
         var lift = 0.0
         let m = linear(Double(mid)) / 255
