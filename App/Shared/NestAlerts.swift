@@ -695,8 +695,10 @@ final class NestAlerts {
         c.body = body
         c.sound = quiet ? nil : .default
         c.threadIdentifier = "nest-\(camera)"
-        // Its Live button (`Notifier.attach`).
+        #if !os(tvOS)
+        // Its Live button (the category `Notifier` registers; the Apple TV shows its own card and has no such alert).
         c.categoryIdentifier = Notifier.cameraCategory
+        #endif
         // What the iPhones need to fetch the moment (the Mac's push carries these to them).
         c.userInfo = ["camera": camera, "key": short, "event": event ?? "", "clip": clip ?? ""]
         // The doorbell itself rang: the iPhones show it as a Live Activity too (started by the Mac's push).
