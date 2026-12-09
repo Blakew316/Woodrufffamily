@@ -111,13 +111,28 @@ final class NestAlerts {
     private weak var fleet: Fleet?
     /// When the event being posted happened (Google's timestamp), for Settings' Last Camera Event.
     private var eventHappened: Date?
+    /// The family listens on one of Google's own topics, which Google stopped sending camera events to on 30 November
+    /// 2026 (said in Needs Attention).
+    private(set) var onGooglesTopic = false
 
     private func flag(_ k: String, _ d: Bool) -> Bool { UserDefaults.standard.object(forKey: k) as? Bool ?? d }
+
+    /// The listener's own connections to Google, not the app's shared ones: replaced whenever a listen may be going
+    /// down one that died (a network change can leave one stalled: every listen then timed out, sixty-five seconds
+    /// each, with "On" said and nothing heard, until the watchdog's look a quarter of an hour on).
+    private var session = URLSession(configuration: .ephemeral)
+
+    /// New connections for what's asked from now on; what's in flight on the old ones (an acknowledgement) finishes.
+    private func freshConnections() {
+        session.finishTasksAndInvalidate()
+        session = URLSession(configuration: .ephemeral)
+    }
 
     /// The Mac's watchdog: listening again from scratch (a new subscription look-up, a new loop).
     func restartListening() {
         loop?.cancel(); loop = nil
         own = nil
+        freshConnections()
         if let fleet { start(fleet) }
     }
 
@@ -153,6 +168,7 @@ final class NestAlerts {
     func listenNow() {
         guard loop != nil, let fleet else { return }
         loop?.cancel(); loop = nil
+        freshConnections()
         start(fleet)
     }
 
@@ -219,9 +235,14 @@ final class NestAlerts {
             #if os(macOS)
             // One down a connection that died ends the same way (a network change can leave one stalled, every listen
             // then timing out with "On" said and nothing heard). So while no listen brings an answer, Google is asked
-            // for this device's subscription every few minutes: a quick look, answered at once when Google is there
-            // (`lastAnswer`, which the watchdog checks).
-            if !answered(within: 240), let own { _ = try? await call("GET", own) }
+            // for this device's subscription when nothing has answered for a minute and a half: a quick look, answered
+            // at once when Google is there (`lastAnswer`, which the watchdog checks). No answer in six seconds: the
+            // connection is taken for dead, and the next listen goes down a new one. (It was asked after four minutes,
+            // waited thirty seconds for, and the dead connection was kept whatever came of it.)
+            if !answered(within: 90), let own, (try? await call("GET", own, within: 6)) == nil, !Task.isCancelled {
+                PushRelay.log.notice("camera listener: no answer from Google on this connection: listening down a new one")
+                freshConnections()
+            }
             if Task.isCancelled { return false }
             status = answered(within: 600) ? "On" : "No answer from Google"
             #else
@@ -232,6 +253,10 @@ final class NestAlerts {
         } catch {
             // Called off to listen again at once (`listenNow`): nothing went wrong.
             if Task.isCancelled { return false }
+            #if os(macOS)
+            // (macOS giving this app no more connections is counted here too: the app then starts itself again.)
+            NetworkExhaustion.failed(error)
+            #endif
             status = error.localizedDescription
             // The subscription went away (unused a day): make it again next time.
             if error.localizedDescription.contains("NOT_FOUND") { own = nil }
@@ -309,6 +334,7 @@ final class NestAlerts {
         #endif
         let name = "projects/\(project)/subscriptions/\(id.prefix(255 - suffix.count))\(suffix)"
         let topic = (try await call("GET", shared))["topic"] as? String ?? ""
+        onGooglesTopic = topic.hasPrefix("projects/sdm-prod/topics/")
         guard !topic.isEmpty else { throw OAuthRelay.Failure.refused("The family’s doorbell subscription has no topic.") }
         let made: [String: Any] = [
             "topic": topic, "ackDeadlineSeconds": Self.ackDeadline, "messageRetentionDuration": Self.retention,
@@ -361,15 +387,17 @@ final class NestAlerts {
         return Double(String(s.dropLast()))
     }
 
-    private func call(_ method: String, _ path: String, _ body: [String: Any]? = nil, timeout: Double = 20, retried: Bool = false) async throws -> [String: Any] {
-        var r = URLRequest(url: URL(string: Self.pubsub + path)!, timeoutInterval: timeout + 10)
+    /// [within]: the request's whole time-out, when it isn't [timeout] and ten seconds more.
+    private func call(_ method: String, _ path: String, _ body: [String: Any]? = nil, timeout: Double = 20, within: Double? = nil,
+                      retried: Bool = false) async throws -> [String: Any] {
+        var r = URLRequest(url: URL(string: Self.pubsub + path)!, timeoutInterval: within ?? timeout + 10)
         r.httpMethod = method
         r.setValue("Bearer \(try await NestCameras.shared.accessToken())", forHTTPHeaderField: "Authorization")
         if let body {
             r.setValue("application/json", forHTTPHeaderField: "Content-Type")
             r.httpBody = try JSONSerialization.data(withJSONObject: body)
         }
-        let (d, resp) = try await URLSession.shared.data(for: r)
+        let (d, resp) = try await session.data(for: r)
         // Google answered (whatever it said: the way to it works).
         lastAnswer = Date()
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -382,7 +410,7 @@ final class NestAlerts {
             // ask again, rather than failing every listen until the kept one's time is up.
             if code == 401, !retried {
                 Keychain.set(nil, for: "nest.access")
-                return try await call(method, path, body, timeout: timeout, retried: true)
+                return try await call(method, path, body, timeout: timeout, within: within, retried: true)
             }
             let e = json["error"] as? [String: Any]
             let status = e?["status"] as? String ?? "\(code)"
@@ -796,7 +824,11 @@ final class NestAlerts {
         if VehicleWatch.watchesHere { VehicleDetector.shared.prepare() }
         let race = EventPicture(camera: camera, event: event, clip: clip, key: short, happened: happened, title: title)
         if let session { racing[session] = race }
-        race.start(given: picture)
+        // Google sent this event's message a second time (this Mac couldn't get its alert out the first): the picture
+        // kept for it then, which is the moment, not a frame of the stream a minute or two on (an empty drive).
+        var given = picture
+        if given == nil, let happened, Date().timeIntervalSince(happened) > 12, let kept = CameraEventMedia.eventImage(short) { given = kept }
+        race.start(given: given)
         // A ring is answered now: the first picture in hand goes with it (somebody is standing at the door in any of
         // them), and a better one takes its place after. It waited up to two seconds for Google's or the moment's.
         let ring = macTag == "Ring"

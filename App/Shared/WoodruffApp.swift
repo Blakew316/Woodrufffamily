@@ -111,6 +111,11 @@ struct WoodruffApp: App {
         #if os(macOS)
         // An update replacing the app asks it to quit first (a notification from deploy.sh): it quits itself.
         UpdaterStatus.listenForQuit()
+        // Started with no window: the app's start runs all the same (`launch`).
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            if !WoodruffApp.launchBegun { await WoodruffApp.launch(Fleet.shared) }
+        }
         // Woodruff has one window: no window tabs (each tab was another copy of it, sharing the first one's pages).
         NSWindow.allowsAutomaticWindowTabbing = false
         #else
@@ -133,6 +138,115 @@ struct WoodruffApp: App {
         #endif
     }
 
+    /// Whether the app's start (below) has begun: from its window, or on a Mac without one.
+    @MainActor static var launchBegun = false
+
+    /// The app's start, in steps: from the window's task, and on a Mac that started with no window (opened at login
+    /// with its window closed, or again after an update), ten seconds in (`init`). It ran only from the window, so
+    /// such a Mac listened for no camera alerts, and sent the family none, until its window was opened.
+    @MainActor static func launch(_ fleet: Fleet) async {
+        launchBegun = true
+        // Launch in steps, so the TVs come first and nothing else holds up the first screen. (Every start
+        // below is safe to run again, as it is for a window opened again.)
+        // 1. What has to be there before the TVs are asked, then the TVs: the Mac's pairing backup (it may
+        //    bring pairings back), notifications (the first answers can already be news), and the settings
+        //    sync's starting point (before anything below can write a setting that travels: a sign-in
+        //    renewed as the app opens must count as new, or the family's older copy could replace it).
+        // Notes any moment the screen freezes, and where (Settings → General → Speed).
+        StallMonitor.start()
+        // Watch's saved library and TMDB's answers, read in the background meanwhile.
+        DriveLibrary.prewarm()
+        TMDB.prewarm()
+        #if os(macOS)
+        if !Demo.isOn { MacPairingBackup.attach(fleet) }
+        #endif
+        // Apple's own prompts on first launch: notifications, then location while using (for weather).
+        if !Demo.isOn { Notifier.attach(to: fleet) }
+        SettingsSync.shared.prepare(fleet)
+        await fleet.start()
+        // How long until the TVs first answered (Settings → General → Speed).
+        Task {
+            for _ in 0..<600 where fleet.refreshedAt == nil { try? await Task.sleep(nanoseconds: 50_000_000) }
+            if fleet.refreshedAt != nil { Timings.note("TVs", since: Timings.processStart) }
+        }
+        #if os(iOS) || os(tvOS)
+        // Lock Screen Now Playing follows the TVs from launch, also while the app is in the background.
+        LiveActivitySync.shared.sync(fleet)
+        // The doorbell's Live Activity: its start address for the Macs, and any left over cleared.
+        DoorbellActivitySync.shared.start()
+        #endif
+        // 2. A moment later, what Home shows besides the TVs: speakers and lights, Samsung, the fans, the
+        //    cameras and Apple Home.
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        // Opened by a tapped camera alert: the cameras first, and the rest a moment later, once the
+        // camera's picture is up and its stream has the network to itself.
+        let forCamera = CameraStreams.shared.requested != nil
+            || (CameraStreams.shared.openedFromAlertAt.map { $0.timeIntervalSinceNow > -5 } ?? false)
+        if forCamera {
+            NestCameras.shared.start()
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+        }
+        SmartHome.shared.start()
+        SmartThings.shared.start()
+        Dreo.shared.start()
+        Cync.shared.start()
+        #if os(iOS) || os(tvOS)
+        DriveDownloads.shared.start()   // the Mac's starts with Watch's pictures, below
+        #endif
+        if !forCamera { NestCameras.shared.start() }
+        #if os(iOS) || os(tvOS)
+        HomeKitLights.shared.start()
+        #else
+        // Apple Home on the Mac, through Woodruff Home Helper.
+        HomeBridgeClient.shared.start()
+        #endif
+        // 3. About a second in, what works behind the scenes: push, the weather's place, settings sync,
+        //    doorbell alerts, the Wi‑Fi, Siri's names and the pictures' disk cache.
+        try? await Task.sleep(nanoseconds: 1_000_000_000)
+        if !Demo.isOn { PushRelay.shared.start() }
+        AlertPermission.shared.refresh()
+        #if os(macOS)
+        // The Mac: Watch's pictures and Apple's reports a few seconds later still (the window and the TVs first).
+        Task {
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            DriveDownloads.shared.start()
+            WatchPrefetch.start(fleet)
+            Diagnostics.shared.start()
+        }
+        #else
+        WatchPrefetch.start(fleet)
+        // Crash and freeze reports from Apple, passed to the family's Macs.
+        Diagnostics.shared.start()
+        #endif
+        if !Demo.isOn && !fleet.hubs.isEmpty { LocationWeather.shared.start(fleet) }
+        SettingsSync.shared.start(fleet)
+        NestAlerts.shared.start(fleet)
+        GoogleGrants.start(fleet)
+        // Continue Watching kept current with the family's devices, whether or not Watch is opened.
+        DriveLibrary.shared.keepSynced()
+        #if os(iOS)
+        // A film played by the app itself, when it was opened with -phoneFilmCheck (see `PhoneFilmCheck`).
+        PhoneFilmCheck.startIfAsked()
+        #endif
+        #if os(macOS)
+        VehicleWatch.shared.start()
+        // The cameras' pictures for the family's Apple TVs (the Mac Studio only).
+        CameraShare.shared.start()
+        // A film played by the app itself, when it was opened with -filmCheck (see `FilmCheck`).
+        FilmCheck.startIfAsked()
+        // A film played in the film window by the app itself, when it was opened with -macFilmCheck (see
+        // `MacFilmCheck`).
+        MacFilmCheck.startIfAsked()
+        // Pictures of its own window, when it was opened with -macSnapshot (see `MacSnapshot`).
+        MacSnapshot.startIfAsked()
+        #endif
+        DecoWifi.shared.start()
+        // Siri learns the family's light, room, speaker and TV names (and again whenever they change).
+        SiriVocabulary.start()
+        // Keeps the pictures' disk cache from growing past its limit.
+        Task.detached(priority: .background) { await ImageStore.shared.trim() }
+    }
+
     var body: some Scene {
         // An id, so the menu bar's Open Woodruff can bring the window back after it's been closed.
         WindowGroup(id: "main") {
@@ -149,107 +263,7 @@ struct WoodruffApp: App {
                 // window beside it, sharing its pages, its remote and its sheets). Closed, a new one still opens.
                 .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
                 #endif
-                .task {
-                    // Launch in steps, so the TVs come first and nothing else holds up the first screen. (Every start
-                    // below is safe to run again, as it is for a window opened again.)
-                    // 1. What has to be there before the TVs are asked, then the TVs: the Mac's pairing backup (it may
-                    //    bring pairings back), notifications (the first answers can already be news), and the settings
-                    //    sync's starting point (before anything below can write a setting that travels: a sign-in
-                    //    renewed as the app opens must count as new, or the family's older copy could replace it).
-                    // Notes any moment the screen freezes, and where (Settings → General → Speed).
-                    StallMonitor.start()
-                    // Watch's saved library and TMDB's answers, read in the background meanwhile.
-                    DriveLibrary.prewarm()
-                    TMDB.prewarm()
-                    #if os(macOS)
-                    if !Demo.isOn { MacPairingBackup.attach(fleet) }
-                    #endif
-                    // Apple's own prompts on first launch: notifications, then location while using (for weather).
-                    if !Demo.isOn { Notifier.attach(to: fleet) }
-                    SettingsSync.shared.prepare(fleet)
-                    await fleet.start()
-                    // How long until the TVs first answered (Settings → General → Speed).
-                    Task {
-                        for _ in 0..<600 where fleet.refreshedAt == nil { try? await Task.sleep(nanoseconds: 50_000_000) }
-                        if fleet.refreshedAt != nil { Timings.note("TVs", since: Timings.processStart) }
-                    }
-                    #if os(iOS) || os(tvOS)
-                    // Lock Screen Now Playing follows the TVs from launch, also while the app is in the background.
-                    LiveActivitySync.shared.sync(fleet)
-                    // The doorbell's Live Activity: its start address for the Macs, and any left over cleared.
-                    DoorbellActivitySync.shared.start()
-                    #endif
-                    // 2. A moment later, what Home shows besides the TVs: speakers and lights, Samsung, the fans, the
-                    //    cameras and Apple Home.
-                    try? await Task.sleep(nanoseconds: 150_000_000)
-                    // Opened by a tapped camera alert: the cameras first, and the rest a moment later, once the
-                    // camera's picture is up and its stream has the network to itself.
-                    let forCamera = CameraStreams.shared.requested != nil
-                        || (CameraStreams.shared.openedFromAlertAt.map { $0.timeIntervalSinceNow > -5 } ?? false)
-                    if forCamera {
-                        NestCameras.shared.start()
-                        try? await Task.sleep(nanoseconds: 1_500_000_000)
-                    }
-                    SmartHome.shared.start()
-                    SmartThings.shared.start()
-                    Dreo.shared.start()
-                    Cync.shared.start()
-                    #if os(iOS) || os(tvOS)
-                    DriveDownloads.shared.start()   // the Mac's starts with Watch's pictures, below
-                    #endif
-                    if !forCamera { NestCameras.shared.start() }
-                    #if os(iOS) || os(tvOS)
-                    HomeKitLights.shared.start()
-                    #else
-                    // Apple Home on the Mac, through Woodruff Home Helper.
-                    HomeBridgeClient.shared.start()
-                    #endif
-                    // 3. About a second in, what works behind the scenes: push, the weather's place, settings sync,
-                    //    doorbell alerts, the Wi‑Fi, Siri's names and the pictures' disk cache.
-                    try? await Task.sleep(nanoseconds: 1_000_000_000)
-                    if !Demo.isOn { PushRelay.shared.start() }
-                    #if os(macOS)
-                    // The Mac: Watch's pictures and Apple's reports a few seconds later still (the window and the TVs first).
-                    Task {
-                        try? await Task.sleep(nanoseconds: 4_000_000_000)
-                        DriveDownloads.shared.start()
-                        WatchPrefetch.start(fleet)
-                        Diagnostics.shared.start()
-                    }
-                    #else
-                    WatchPrefetch.start(fleet)
-                    // Crash and freeze reports from Apple, passed to the family's Macs.
-                    Diagnostics.shared.start()
-                    #endif
-                    if !Demo.isOn && !fleet.hubs.isEmpty { LocationWeather.shared.start(fleet) }
-                    SettingsSync.shared.start(fleet)
-                    NestAlerts.shared.start(fleet)
-                    GoogleGrants.start(fleet)
-                    // Continue Watching kept current with the family's devices, whether or not Watch is opened.
-                    DriveLibrary.shared.keepSynced()
-                    #if os(iOS)
-                    // A film played by the app itself, when it was opened with -phoneFilmCheck (see `PhoneFilmCheck`).
-                    PhoneFilmCheck.startIfAsked()
-                    #endif
-                    #if os(macOS)
-                    VehicleWatch.shared.start()
-                    // The cameras' pictures for the family's Apple TVs (the Mac Studio only).
-                    CameraShare.shared.start()
-                    // A film played by the app itself, when it was opened with -filmCheck (see `FilmCheck`).
-                    FilmCheck.startIfAsked()
-                    // A film played in the film window by the app itself, when it was opened with -macFilmCheck (see
-                    // `MacFilmCheck`).
-                    MacFilmCheck.startIfAsked()
-                    MacTalkCheck.startIfAsked()
-                    // Pictures of its own window, when it was opened with -macSnapshot (see `MacSnapshot`).
-                    MacSnapshot.startIfAsked()
-                    #endif
-                    DecoWifi.shared.start()
-                    // Siri learns the family's light, room, speaker and TV names (and again whenever they change).
-                    SiriVocabulary.start()
-                    // Keeps the pictures' disk cache from growing past its limit.
-                    Task.detached(priority: .background) { await ImageStore.shared.trim() }
-                }
+                .task { await Self.launch(fleet) }
                 .onOpenURL { url in
                     #if os(macOS)
                     // The link came to this window (not to a new one): out of the Dock, or back from ⌘H, if it's there.
@@ -355,6 +369,7 @@ struct WoodruffApp: App {
             if phase == .inactive { AppWake.wentAway = true }
             #endif
             if phase == .active {
+                AlertPermission.shared.refresh()
                 CameraStreams.shared.foreground()
                 #if os(iOS) || os(tvOS)
                 DoorbellActivitySync.shared.tidy()
@@ -391,13 +406,20 @@ struct WoodruffApp: App {
         #if os(iOS) || os(tvOS)
         // Closed a while: iOS wakes the app now and then to check for doorbell and camera alerts.
         .backgroundTask(.appRefresh(AlertsRefresh.id)) {
+            // The next one first: a run iOS cuts short never skips it. (It was asked for last, after a listen that can
+            // take all the time iOS gives.)
+            await AlertsRefresh.schedule()
+            #if os(iOS)
+            // Each camera's last events, with their pictures and clips, while the Mac Studio can be reached: alongside
+            // the listen, not after it (they often never ran).
+            let cameras = await MainActor.run { NestCameras.shared.cameras.map(\.id) }
+            async let warmed: Void = CameraHistoryStore.warm(cameras: cameras)
+            #endif
             await NestAlerts.shared.pullOnce(timeout: 15)
             // The alerts it started go out before iOS suspends the app (each gets its picture first): twenty seconds at most.
             await NestAlerts.shared.alertsOut(within: 20)
-            await AlertsRefresh.schedule()
             #if os(iOS)
-            // And each camera's last events, with their pictures and clips, while the Mac Studio can be reached.
-            await CameraHistoryStore.warm(cameras: await MainActor.run { NestCameras.shared.cameras.map(\.id) })
+            await warmed
             #endif
         }
         // Now and then: the cameras' latest pictures and the TVs' state, for the widgets.
