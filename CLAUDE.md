@@ -85,6 +85,27 @@ Every feature request or bug fix ends with exactly one release:
 - No decorative icons in menus or rows. Keep UI text plain and short.
 - Don't ask the user to review screenshots.
 
+## Films from Google Drive
+
+Every device in the family shares one daily download allowance from Google Drive, and as far as anyone can tell
+Google counts what a request asks for, not what is taken. A player that asks for a film "from here to the end" (every
+stock one does: AVPlayer, Media3, a `<video>`, ffmpeg) uses it up within a few starts and skips, and then no device in
+the house plays anything for up to a day ("downloadQuotaExceeded"). It was fixed app by app and brought back by the
+next new one: the Google TVs and the LG on 17 November 2026; then the Mac Pro's app (`Blakew316/macproshows`), its
+converter and the Android tablet's app (`Blakew316/woodrufffamilyandroid`), all written on 28 November straight at
+Drive with stock players.
+
+- Nothing reads a film from Drive except in pieces that name their end (64 MB at most), each with the sign-in of the
+  moment. Here that is `App/Shared/Drive/DriveStream.swift`; the TVs' is `player/DriveRanges.kt`, the LG's
+  `webos/service/src/drive.js`, the Mac Pro's `Sources/DriveDoor.swift` and `relay/relay.py`, the tablet's
+  `DrivePieces.kt`. No player and no ffmpeg is ever handed Google's address.
+- The same goes for anything new anywhere in the family (an app, a tool, a script, a converter, a new repository):
+  before its first release it has a test that counts what it asks of Google, and none of its requests is open-ended.
+- Tests against a stand-in show the code does what it should. Only the device shows it's fixed. Say which of the two
+  has been seen, and never call a fix confirmed that hasn't run on the device.
+- Published isn't installed: say which build each device is on from what the device itself reports, not from what was
+  released.
+
 ## The updater on each Mac
 
 The user sets it up once per Mac, in Terminal in the repository folder:
