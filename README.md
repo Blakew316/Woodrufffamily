@@ -370,6 +370,14 @@ summary of what was installed where, and names the temporary folder its logs are
 - `App/Shared`: the SwiftUI screens, the same on iPhone (tabs), iPad (tabs along the top, or their sidebar) and Mac (sidebar). `AndroidTVRemote.swift` is Android's
   own TV remote protocol (v2, as Google's TV remote app): pairing on port 6467, keys on 6466, over TLS with one client
   certificate built into the app (so a TV paired once takes every family device), the TV's certificate pinned per address. `App/iOS`: the QR scanner. `App/macOS`: the menu bar and commands.
+  - A Google camera's live picture is drawn by Google's WebRTC library's view on the Mac and by the app's own view
+    on the iPhone and iPad (`CameraPicture.swift`). The library's iPhone view draws a frame only when its time stamp
+    differs from the last one's, and the library stamps every frame of a stream sent with no play-out delay 0: all
+    the frames came, the camera said "Live", and the picture stayed black. The app's view shows every frame, says
+    "Live" only once one is on screen, and writes how the frames were drawn and their time stamps into the iPhone's
+    "Timing" lines in `diagnostics.log` ("Google’s picture on screen, drawn … frames …").
+    `CameraPictureCheck.swift` makes such a stream inside the app in the simulator (launch arguments only, no
+    camera) and shows it in the library's view and the app's, to see which has the picture.
 - `project.yml`: the Xcode project (XcodeGen), so there's no `.xcodeproj` to merge.
 - `scripts`: `updater.py`, the updater on each Mac; `deploy.sh`, which builds, signs and installs; `signing.py`, its
   signing checks; and their tests in `scripts/tests`.

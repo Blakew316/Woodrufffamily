@@ -152,7 +152,11 @@ final class FilmPlayerTests: XCTestCase {
         let asset = AVURLAsset(url: URL(string: "test-stream://film/\(name).mp4")!)
         asset.resourceLoader.setDelegate(loader, queue: loader.queue)
         let bytes = TestBytes(data: data)
-        return Rig(player: FilmPlayer(asset: asset, bytes: bytes), bytes: bytes, loader: loader,
+        let player = FilmPlayer(asset: asset, bytes: bytes)
+        // In silence, always: these films' sound came out of the speakers of the Mac the tests ran on (the owner's
+        // Mac Studio, while he was at it). Muted, the sound still runs on its clock, so nothing here is timed otherwise.
+        player.mute(true)
+        return Rig(player: player, bytes: bytes, loader: loader,
                    layer: AVSampleBufferDisplayLayer(), data: data)
     }
 
@@ -1369,6 +1373,7 @@ extension FilmPlayerTests {
         }
 
         let player = FilmPlayer(asset: asset, bytes: TestBytes(data: data))
+        player.mute(true)
         try await player.open()
         let film = player.film
         print("FILM hidden dts sounds: \(film.sounds)")

@@ -84,6 +84,12 @@ Every feature request or bug fix ends with exactly one release:
 - A Mac-only request doesn't change the iOS app.
 - No decorative icons in menus or rows. Keep UI text plain and short.
 - Don't ask the user to review screenshots.
+- Nothing run on one of the family's Macs to check something makes a sound or touches its volume. The Mac Studio is
+  the owner's own computer and he's at it. The film player's tests (`Packages/WoodruffKit`) played their films' sound
+  out of its speakers twice (the second time on 11 December 2026, after a note about the first kept in a session's
+  memory hadn't reached the next session): they're muted now, and they're GitHub's to run (`build`), not the Mac
+  Studio's. A simulator plays through the Mac's speakers too. What's run there for a check is a compile, or something
+  known to be silent; anything else is said to the owner before it starts, not after he hears it.
 
 ## Films from Google Drive
 
