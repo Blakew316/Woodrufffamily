@@ -1,10 +1,10 @@
 import XCTest
 
 /// What an iPhone's screen does with a camera alert when the same alert comes again a moment later (the Mac Studio's
-/// update of it with a better picture). Each scenario is `BannerHost`'s: the alert (a red picture), its update a
-/// second and a half after (a blue one), and the screen read several times a second for which of the two is on it.
-/// Printed as "CHECK banner …" lines with the clock's time, so the pictures GitHub takes of the simulator's screen
-/// meanwhile (the workflow's) can be laid beside them.
+/// update of it with a better picture). Each scenario is `BannerHost`'s: the alert (a red picture) and its update a
+/// second and a half after (a blue one). The check only sets each one going and says when, by the clock ("CHECK
+/// banner …" lines): what the screen did is in the pictures GitHub takes of the simulator's screen meanwhile (the
+/// workflow's), each named for the clock's time.
 final class BannerCheck: XCTestCase {
     private let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
 
@@ -12,17 +12,15 @@ final class BannerCheck: XCTestCase {
         continueAfterFailure = true
     }
 
-    func test1_theAlertAlone() { XCTAssertGreaterThan(run("bg-alone").first, 0, "The alert was never seen: the check itself didn't work.") }
-    func test2_itsUpdateQuiet() { _ = run("bg-passive") }
-    func test3_itsUpdateWithoutASound() { _ = run("bg-silent") }
-    func test4_appOpenUpdateIntoTheList() { _ = run("fg-list") }
-    func test5_appOpenUpdateAsABanner() { _ = run("fg-banner") }
-    func test6_lockedUpdateQuiet() { _ = run("lock-passive") }
-    func test7_lockedUpdateWithoutASound() { _ = run("lock-silent") }
+    func test1_theAlertAlone() { run("bg-alone") }
+    func test2_itsUpdateQuiet() { run("bg-passive") }
+    func test3_itsUpdateWithoutASound() { run("bg-silent") }
+    func test4_appOpenUpdateIntoTheList() { run("fg-list") }
+    func test5_appOpenUpdateAsABanner() { run("fg-banner") }
+    func test6_lockedUpdateQuiet() { run("lock-passive") }
+    func test7_lockedUpdateWithoutASound() { run("lock-silent") }
 
-    /// How long each was seen on the screen, in seconds.
-    @discardableResult
-    private func run(_ scenario: String) -> (first: Double, second: Double) {
+    private func run(_ scenario: String) {
         let app = XCUIApplication()
         app.launchArguments = ["-bannerScenario", scenario, "-bannerGap", "1.5"]
         app.launch()
@@ -37,26 +35,10 @@ final class BannerCheck: XCTestCase {
         }
         let began = Date()
         say("\(scenario) began at \(String(format: "%.2f", began.timeIntervalSince1970))")
-        var last = ""
-        var looks = 0
-        var spans: [String: (from: Double, to: Double)] = [:]
-        while Date().timeIntervalSince(began) < 16 {
-            let what = onScreen()
-            let t = Date().timeIntervalSince(began)
-            looks += 1
-            if what != last {
-                say("\(scenario), \(String(format: "%.1f", t)) s: \(what)")
-                last = what
-            }
-            if what != "neither" {
-                let s = spans[what] ?? (t, t)
-                spans[what] = (s.from, t)
-            }
-        }
-        func length(_ what: String) -> Double { spans[what].map { max(0.1, $0.to - $0.from) } ?? 0 }
-        let first = length("the alert on screen"), second = length("its update on screen")
-        say("\(scenario) result: the alert on screen \(String(format: "%.1f", first)) s, its update on screen "
-            + "\(String(format: "%.1f", second)) s (\(looks) looks)")
+        // Nothing is asked of the screen meanwhile: reading it several times a second kept the simulator so busy that
+        // the alerts came ten seconds late and GitHub's pictures of the screen came one in ten seconds.
+        Thread.sleep(forTimeInterval: 14)
+        say("\(scenario) ended at \(String(format: "%.2f", Date().timeIntervalSince1970))")
         if locked {
             // Awake, then past the lock screen (no passcode).
             XCUIDevice.shared.press(.home)
@@ -65,16 +47,6 @@ final class BannerCheck: XCTestCase {
             Thread.sleep(forTimeInterval: 1)
         }
         app.terminate()
-        return (first, second)
-    }
-
-    /// Which of the two is on the screen now. (The Home screen, the lock screen or the app's own page has neither
-    /// word anywhere else.)
-    private func onScreen() -> String {
-        let all = springboard.debugDescription
-        if all.contains("ALERTTWO") { return "its update on screen" }
-        if all.contains("ALERTONE") { return "the alert on screen" }
-        return "neither"
     }
 
     private func say(_ line: String) {
