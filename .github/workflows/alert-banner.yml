@@ -59,6 +59,11 @@ jobs:
           touch shots/stop
           wait "$shooter" || true
           rm -f shots/stop
+          # What the app itself did and when (each alert handed to iOS, with its picture or why not): without it the
+          # pictures of the screen can't be read.
+          notes="$(xcrun simctl get_app_container "$device" com.woodruff.check.banner data 2> /dev/null)/Documents/banner-log.txt"
+          echo "---- what the app did ----"
+          if [ -f "$notes" ]; then cp "$notes" app.txt; sed 's/^/APP /' app.txt; else echo "APP (it left no notes)"; fi
           xcrun simctl shutdown "$device" || true
           # Smaller, to keep.
           find shots -name '*.jpg' -exec sips -Z 1300 {} \; > /dev/null 2>&1 || true
@@ -75,4 +80,5 @@ jobs:
           path: |
             Checks/AlertBanner/shots
             Checks/AlertBanner/test.txt
+            Checks/AlertBanner/app.txt
           retention-days: 7

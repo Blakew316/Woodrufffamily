@@ -12,6 +12,8 @@ final class BannerCheck: XCTestCase {
         continueAfterFailure = true
     }
 
+    /// First, and the one the others are read against: the app open, one alert, nothing after it.
+    func test0_appOpenTheAlertAlone() { run("fg-alone") }
     func test1_theAlertAlone() { run("bg-alone") }
     func test2_itsUpdateQuiet() { run("bg-passive") }
     func test3_itsUpdateWithoutASound() { run("bg-silent") }
