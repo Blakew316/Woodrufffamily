@@ -242,6 +242,9 @@ struct WoodruffApp: App {
         // What the iPhone draws of a stream like a camera's, when it was opened with -cameraPictureCheck (see
         // `CameraPictureCheck`).
         CameraPictureCheck.startIfAsked()
+        // Where a camera's picture view ends up when its big view is opened from its tile, when it was opened with
+        // -cameraStageCheck (see `CameraStageCheck`).
+        CameraStageCheck.startIfAsked()
         #endif
         #if os(macOS)
         VehicleWatch.shared.start()
