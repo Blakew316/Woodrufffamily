@@ -27,7 +27,7 @@ import WebRTC
 enum CameraPictureCheck {
     private static var run: Run?
 
-    static func say(_ words: String) {
+    nonisolated static func say(_ words: String) {
         print(words)
         fflush(stdout)
     }
