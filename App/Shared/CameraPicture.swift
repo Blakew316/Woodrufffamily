@@ -50,6 +50,7 @@ final class CameraPicture: UIView, RTCVideoRenderer {
     private var waiting = false
     private var came = 0
     private var shown = 0
+    private var shownAsPictures = 0
     private var shownAt = Date.distantPast
     private var firstStamp: Int64?
     private var stampsDiffer = false
@@ -117,8 +118,8 @@ final class CameraPicture: UIView, RTCVideoRenderer {
     struct Report {
         /// Frames the stream gave, and frames put on screen.
         var came = 0, shown = 0
-        /// Drawn as pictures (the video layer couldn't show them).
-        var asPictures = false
+        /// How many of those on screen were drawn as pictures (the rest went to the video layer).
+        var pictures = 0
         /// The frames' time stamps: nil before any; false when every one was the same (the first's is `firstStamp`).
         var stampsDiffer: Bool?
         var firstStamp: Int64 = 0
@@ -127,7 +128,10 @@ final class CameraPicture: UIView, RTCVideoRenderer {
 
         /// For the iPhone's lines in the Macs' log.
         var words: String {
-            var s = "drawn \(shown) of \(came) frames " + (asPictures ? "as pictures" : "by the video layer")
+            var s = "drawn \(shown) of \(came) frames "
+            if pictures == 0 { s += "by the video layer" }
+            else if pictures == shown { s += "as pictures" }
+            else { s += "(\(pictures) as pictures, the rest by the video layer)" }
             if let d = stampsDiffer { s += d ? ", time stamps differ" : ", every time stamp \(firstStamp)" }
             if let t = trouble { s += " (\(t))" }
             return s
@@ -136,7 +140,7 @@ final class CameraPicture: UIView, RTCVideoRenderer {
 
     var report: Report {
         lock.lock(); defer { lock.unlock() }
-        return Report(came: came, shown: shown, asPictures: asPictures || picturesOnly, stampsDiffer: came == 0 ? nil : stampsDiffer,
+        return Report(came: came, shown: shown, pictures: shownAsPictures, stampsDiffer: came == 0 ? nil : stampsDiffer,
                       firstStamp: firstStamp ?? 0, trouble: trouble)
     }
 
@@ -145,7 +149,7 @@ final class CameraPicture: UIView, RTCVideoRenderer {
     func connectionEnded() {
         lock.lock()
         newest = nil
-        came = 0; shown = 0
+        came = 0; shown = 0; shownAsPictures = 0
         shownAt = .distantPast
         firstStamp = nil; stampsDiffer = false
         // (A video layer that has given up twice isn't tried a third time: each try is two seconds without a picture.)
@@ -285,7 +289,7 @@ final class CameraPicture: UIView, RTCVideoRenderer {
                 guard let image else { return }
                 self.pictures.contents = image
                 if self.pictures.isHidden { self.pictures.isHidden = false }
-                self.lock.lock(); self.shown += 1; self.shownAt = Date(); self.lock.unlock()
+                self.lock.lock(); self.shown += 1; self.shownAsPictures += 1; self.shownAt = Date(); self.lock.unlock()
             }
         }
     }
