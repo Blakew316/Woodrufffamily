@@ -2600,16 +2600,17 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
         }
     }
 
-    /// The native connection is up: "Live" is said once a frame of it has come (looked for every 50 ms, then, after
+    /// The native connection is up: "Live" is said once a frame of it is on screen (looked for every 50 ms, then, after
     /// three seconds without one, every quarter of a second until the frame watch starts it over). While it waits it
-    /// says what it said before ("Starting…").
+    /// says what it said before ("Starting…"). (iPhone and iPad: on screen as the app's own view counts it,
+    /// `NativeRTC.lastPictureAt`. It was a frame that had come: every frame came, and none was drawn.)
     private func liveOnFirstFrame() {
         firstFrame?.cancel()
         let mine = starts, since = startedAt ?? .distantPast, began = Date()
         firstFrame = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self, self.running, self.live, self.usingNative, self.starts == mine else { return }
-                let at = self.native.lastFrameAt
+                let at = self.native.lastPictureAt
                 if at > since, Date().timeIntervalSince(at) < 1 { self.say("Live"); return }
                 let quick = Date().timeIntervalSince(began) < 3
                 try? await Task.sleep(nanoseconds: quick ? 50_000_000 : 250_000_000)
@@ -2940,6 +2941,10 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
     private var googleUpAfter: Double?
     private var lastStats: (fps: Double, freezes: Int, frozen: Double, dropped: Int)?
     private var statsAt = Date.distantPast
+    /// Said once for each time it's opened: how Google's picture is drawn, and that its frames come and none is on
+    /// screen (`noteDrawing`).
+    private var saidDrawing = false
+    private var saidUndrawn = false
 
     /// Open in the big view, or being opened from a tapped alert.
     private var isOpen: Bool { CameraStreams.shared.isOpenLarge(camera.id) }
@@ -3024,15 +3029,16 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
         if plan.google, !usesGoogle, !NestCameras.shared.signInRefused { beginGoogle() } else if !plan.google, usesGoogle { stopGoogle() }
         surface.shareShown = plan.showShare
         noteFirstPicture(plan, rtc.up, now)
+        noteDrawing(plan, rtc.up)
         publish(now)
     }
 
-    /// Whether Google's picture is on screen and still coming (the native player's frames; the web page says only
-    /// whether it's connected), and when its latest came.
+    /// Whether Google's picture is on screen and still coming (the native player's frames as its view put them on
+    /// screen; the web page says only whether it's connected), and when its latest came.
     private func rtcPicture(_ now: Date) -> (up: Bool, shot: Date?) {
         guard running else { return (false, rtcLastShot) }
         if usingNative {
-            let at = native.lastFrameAt
+            let at = native.lastPictureAt
             guard let started = startedAt, at > started else { return (false, rtcLastShot) }
             rtcLastShot = at
             if rtcFirstSeen == nil { rtcFirstSeen = now }
@@ -3082,6 +3088,8 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
             googleUpAfter = nil
             lastStats = nil
             statsAt = now
+            saidDrawing = false
+            saidUndrawn = false
             return
         }
         openEnded(now)
@@ -3101,6 +3109,20 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
         Diagnostics.shared.noteTiming("\(camera.name): opened, first picture " + String(format: "%.1f", seconds) + " s (\(from))")
     }
 
+    /// How Google's frames have been drawn, the first time its picture is the one on screen while it's open, and once
+    /// if they come and none gets there: said by the iPhone itself, so a black view isn't found out from a photo of it.
+    private func noteDrawing(_ plan: CameraPlan, _ rtcUp: Bool) {
+        guard openedAt != nil, running, usingNative else { return }
+        let d = native.drawing
+        if rtcUp, !plan.showShare, !saidDrawing {
+            saidDrawing = true
+            Diagnostics.shared.noteTiming("\(camera.name): Google’s picture on screen, \(d.words)")
+        } else if !saidUndrawn, d.came >= 45, d.shown == 0 {
+            saidUndrawn = true
+            Diagnostics.shared.noteTiming("\(camera.name): Google’s frames come and none is on screen: \(d.words)")
+        }
+    }
+
     /// Closed: how it played, for one open ten seconds or more.
     private func openEnded(_ now: Date) {
         guard let at = openedAt else { return }
@@ -3116,6 +3138,8 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
         if let st = lastStats {
             line += ", freezes \(st.freezes) (" + String(format: "%.1f", st.frozen) + " s), fps " + String(format: "%.1f", st.fps)
         }
+        // (Of the connection it ended on: one that started over counts from there.)
+        if running, usingNative { line += ", " + native.drawing.words }
         Diagnostics.shared.noteTiming(line)
     }
 

@@ -239,6 +239,9 @@ struct WoodruffApp: App {
         #if os(iOS)
         // A film played by the app itself, when it was opened with -phoneFilmCheck (see `PhoneFilmCheck`).
         PhoneFilmCheck.startIfAsked()
+        // What the iPhone draws of a stream like a camera's, when it was opened with -cameraPictureCheck (see
+        // `CameraPictureCheck`).
+        CameraPictureCheck.startIfAsked()
         #endif
         #if os(macOS)
         VehicleWatch.shared.start()

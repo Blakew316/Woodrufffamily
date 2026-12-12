@@ -32,13 +32,9 @@ final class NativeRTC: NSObject, RTCPeerConnectionDelegate, RTCVideoViewDelegate
     }()
 
     #if os(iOS)
-    let view: RTCMTLVideoView = {
-        let v = RTCMTLVideoView(frame: .zero)
-        v.videoContentMode = .scaleAspectFill
-        v.backgroundColor = .black
-        v.clipsToBounds = true
-        return v
-    }()
+    /// iPhone and iPad: the app's own view of the picture (`CameraPicture`), not the library's: that one draws nothing
+    /// of a stream whose frames all carry the same time stamp, as a camera's low-delay stream's do.
+    let view = CameraPicture(frame: .zero)
     #else
     let view = RTCMTLNSVideoView(frame: .zero)
     #endif
@@ -76,7 +72,11 @@ final class NativeRTC: NSObject, RTCPeerConnectionDelegate, RTCVideoViewDelegate
 
     override init() {
         super.init()
+        #if os(iOS)
+        view.onSize = { [weak self] size in self?.onSize?(size) }
+        #else
         view.delegate = self
+        #endif
     }
 
     func videoView(_ videoView: RTCVideoRenderer, didChangeVideoSize size: CGSize) {
@@ -146,6 +146,9 @@ final class NativeRTC: NSObject, RTCPeerConnectionDelegate, RTCVideoViewDelegate
         // held the screen up as a camera closed or started again.
         if let old { Self.closing.async { old.close() } }
         grabber.clear()
+        #if os(iOS)
+        view.connectionEnded()
+        #endif
     }
 
     /// Where connections are closed, one at a time.
@@ -160,6 +163,22 @@ final class NativeRTC: NSObject, RTCPeerConnectionDelegate, RTCVideoViewDelegate
 
     /// When the stream's latest frame came (a stream can stay connected and stop sending).
     var lastFrameAt: Date { grabber.lastFrameAt }
+
+    /// When this connection's picture was last put on screen. iPhone and iPad: by the app's own view, which counts
+    /// what it shows (a frame that came isn't yet a picture anyone can see: the camera said "Live" over a black view).
+    /// The Mac: when its latest frame came (its view draws each one).
+    var lastPictureAt: Date {
+        #if os(iOS)
+        return view.lastShownAt
+        #else
+        return grabber.lastFrameAt
+        #endif
+    }
+
+    #if os(iOS)
+    /// How this connection's frames have been drawn so far (for the iPhone's lines in the Macs' log).
+    var drawing: CameraPicture.Report { view.report }
+    #endif
 
     /// How the video is playing, from WebRTC's own statistics (its inbound-rtp video report): frames a second now,
     /// how many times the picture froze and for how long in all, and the frames it dropped. Nil without a connection
@@ -406,6 +425,13 @@ final class FrameGrabber: NSObject, RTCVideoRenderer, @unchecked Sendable {
         // second (Vehicle Alerts, the Apple TVs) stay as light as they were.
         return Self.encoded(small, quality: maxSide >= 1600 ? 0.9 : 0.75)
     }
+
+    #if os(iOS)
+    /// [frame] as a picture at most [maxSide] pixels across (`CameraPicture`, when it draws a stream as pictures).
+    static func picture(_ frame: RTCVideoFrame, maxSide: Int) -> CGImage? {
+        decoded(frame, maxSide: maxSide).flatMap { fitted($0, maxSide: maxSide) }
+    }
+    #endif
 
     /// [frame] as a picture: the hardware decoder's own when it has one (the usual case), scaled down to [maxSide]
     /// before it's turned into a picture (not a full-size copy first, then scaled); otherwise a plain I420 conversion.
