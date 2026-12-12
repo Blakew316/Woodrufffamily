@@ -371,13 +371,21 @@ summary of what was installed where, and names the temporary folder its logs are
   own TV remote protocol (v2, as Google's TV remote app): pairing on port 6467, keys on 6466, over TLS with one client
   certificate built into the app (so a TV paired once takes every family device), the TV's certificate pinned per address. `App/iOS`: the QR scanner. `App/macOS`: the menu bar and commands.
   - A Google camera's live picture is drawn by Google's WebRTC library's view on the Mac and by the app's own view
-    on the iPhone and iPad (`CameraPicture.swift`). The library's iPhone view draws a frame only when its time stamp
-    differs from the last one's, and the library stamps every frame of a stream sent with no play-out delay 0: all
-    the frames came, the camera said "Live", and the picture stayed black. The app's view shows every frame, says
-    "Live" only once one is on screen, and writes how the frames were drawn and their time stamps into the iPhone's
-    "Timing" lines in `diagnostics.log` ("Google’s picture on screen, drawn … frames …").
-    `CameraPictureCheck.swift` makes such a stream inside the app in the simulator (launch arguments only, no
-    camera) and shows it in the library's view and the app's, to see which has the picture.
+    on the iPhone and iPad (`CameraPicture.swift`), which writes how the frames were drawn, and where its view is,
+    into the iPhone's "Timing" lines in `diagnostics.log` ("Google’s picture on screen, drawn … frames …, its view in
+    the big view 374×210").
+  - On the iPhone and iPad a camera has one picture view, in one frame at a time: a tile's, the big view's card, or
+    full screen. `StageHost` (`NestCameras.swift`) alone says which has it: the big view's while one is up. Before it,
+    each frame took the picture whenever SwiftUI made it or drew it again, so a tile took it back from the big view
+    opening over it, let go of its frame a moment later, and nothing gave the picture back: the big view was black
+    with "Live" on it, every time, on every iPhone (up to build 1036). Build 1034 changed the view that draws the
+    frames instead, for a cause that was never seen on a device (the library's view does skip frames that share a
+    time stamp, but the cameras' frames don't): it changed nothing.
+    `CameraStageCheck.swift` opens the app's own tile into its own big view in a simulator, with a camera that doesn't
+    exist, and prints where the picture's view ended up; GitHub runs it for every push
+    (`.github/workflows/camera-view.yml`), never one of the family's Macs. On the code as released in build 1034 it
+    printed "the picture’s view is in no frame" each time the camera was opened; with `StageHost`, "in the big view".
+    `CameraPictureCheck.swift` shows a made-up stream in the library's view and the app's.
 - `project.yml`: the Xcode project (XcodeGen), so there's no `.xcodeproj` to merge.
 - `scripts`: `updater.py`, the updater on each Mac; `deploy.sh`, which builds, signs and installs; `signing.py`, its
   signing checks; and their tests in `scripts/tests`.

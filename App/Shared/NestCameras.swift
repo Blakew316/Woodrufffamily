@@ -2948,7 +2948,7 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
     /// Said once for each time it's opened: that its picture's view isn't in the big view (`noteDrawing`).
     private var saidAstray = false
     /// Times a tile's frame asked for the picture while the big view's had it, since it was last closed (`StageHost`:
-    /// each was a black big view before build 1035).
+    /// each was a black big view up to build 1036).
     var stageReached = 0
 
     /// Open in the big view, or being opened from a tapped alert.
@@ -3325,7 +3325,7 @@ struct LiveWebView: UIViewRepresentable {
 /// Each frame used to take the picture whenever SwiftUI made it or drew it again, and every tile is drawn again each
 /// time any camera's status changes. So a tile could take the picture back from the big view open over it, then let
 /// go of its frame a moment later (a tile has none while its camera is open), and nothing gave the picture back: the
-/// big view stayed black over a camera that was live, with "Live" written on it (up to build 1034). The Mac's frames
+/// big view stayed black over a camera that was live, with "Live" written on it (up to build 1036). The Mac's frames
 /// have had a rule of their own for the same trouble (`LiveWebView.Host`). The player looks again each time it
 /// ticks (`LivePlayer.reconsider`), so a picture that's somewhere it shouldn't be is back within a quarter of a second.
 final class StageHost: UIView {

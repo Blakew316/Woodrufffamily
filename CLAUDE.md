@@ -84,6 +84,11 @@ Every feature request or bug fix ends with exactly one release:
 - A Mac-only request doesn't change the iOS app.
 - No decorative icons in menus or rows. Keep UI text plain and short.
 - Don't ask the user to review screenshots.
+- On the iPhone a camera's one picture view is put in its frame by `StageHost` (`NestCameras.swift`) and nothing
+  else: the big view's frame has it while it's up. Any other code that moves it brings back the black big view with
+  "Live" on it (every iPhone, up to build 1036; build 1034 was a fix for a cause nobody had seen). GitHub opens the
+  app's tile into its big view in a simulator on every push and prints where the picture's view ended up
+  (`camera-view.yml`, `CameraStageCheck`): read those lines before a release that touches the cameras' views.
 - Nothing run on one of the family's Macs to check something makes a sound or touches its volume. The Mac Studio is
   the owner's own computer and he's at it. The film player's tests (`Packages/WoodruffKit`) played their films' sound
   out of its speakers twice (the second time on 11 December 2026, after a note about the first kept in a session's
