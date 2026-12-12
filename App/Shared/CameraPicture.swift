@@ -136,7 +136,7 @@ final class CameraPicture: UIView, RTCVideoRenderer {
 
     var report: Report {
         lock.lock(); defer { lock.unlock() }
-        return Report(came: came, shown: shown, asPictures: asPictures, stampsDiffer: came == 0 ? nil : stampsDiffer,
+        return Report(came: came, shown: shown, asPictures: asPictures || picturesOnly, stampsDiffer: came == 0 ? nil : stampsDiffer,
                       firstStamp: firstStamp ?? 0, trouble: trouble)
     }
 

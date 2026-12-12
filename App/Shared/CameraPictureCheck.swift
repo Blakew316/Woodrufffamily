@@ -191,8 +191,9 @@ enum CameraPictureCheck {
             library.videoContentMode = .scaleAspectFill
             ownPictures.picturesOnly = true
             let b = page.view.bounds
-            let width = b.width - 32, height = (width * 9 / 16).rounded()
-            var y: CGFloat = 70
+            // (Small, in the top half: the keyboard's first-time tip can cover the bottom of a new simulator's screen.)
+            let width = min(b.width - 32, 214), height = (width * 9 / 16).rounded()
+            var y: CGFloat = 60
             var where_: [String] = []
             let scale = scene.screen.scale
             for (name, v) in [("the library’s view", library as UIView), ("the app’s view", own), ("the app’s view, as pictures", ownPictures)] {
