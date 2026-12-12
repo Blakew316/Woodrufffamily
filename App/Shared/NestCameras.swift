@@ -1917,7 +1917,7 @@ struct CameraLiveView: View {
                 ZStack {
                     // The live picture connects underneath meanwhile (hidden by the replay), so Live is ready at once.
                     // (No touches for the pictures: a swipe down on them closes the card, as anywhere on it.)
-                    LiveWebView(player: player).id(reattach).allowsHitTesting(false)
+                    LiveWebView(player: player, big: true).id(reattach).allowsHitTesting(false)
                     // (A new view for each event: one picked from the list under the picture starts afresh, with
                     // nothing of the event before it.)
                     #if os(iOS)
@@ -1935,7 +1935,7 @@ struct CameraLiveView: View {
             } else if fullScreen {
                 Color.black
             } else {
-                LiveWebView(player: player).id(reattach).allowsHitTesting(false)
+                LiveWebView(player: player, big: true).id(reattach).allowsHitTesting(false)
             }
         }
         .aspectRatio(16 / 9, contentMode: .fit)
@@ -2945,9 +2945,44 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
     /// screen (`noteDrawing`).
     private var saidDrawing = false
     private var saidUndrawn = false
+    /// Said once for each time it's opened: that its picture's view isn't in the big view (`noteDrawing`).
+    private var saidAstray = false
+    /// Times a tile's frame asked for the picture while the big view's had it, since it was last closed (`StageHost`:
+    /// each was a black big view before build 1035).
+    var stageReached = 0
 
     /// Open in the big view, or being opened from a tapped alert.
     private var isOpen: Bool { CameraStreams.shared.isOpenLarge(camera.id) }
+
+    /// Where the picture's view is as this is asked, in words: the big view's lines say it, so the iPhone itself says
+    /// whether the picture it draws is where it can be seen.
+    private var stageWords: String {
+        let s = surface
+        var words: String
+        if s.superview == nil {
+            words = "its view in no frame"
+        } else if s.window == nil {
+            words = "its view off screen"
+        } else {
+            let r = s.convert(s.bounds, to: nil)
+            let big = (s.superview as? StageHost)?.big == true
+            words = "its view in " + (big ? "the big view" : "a tile") + " \(Int(r.width.rounded()))×\(Int(r.height.rounded()))"
+            var v: UIView? = s
+            while let x = v {
+                if x.isHidden || x.alpha < 0.01 { words += ", hidden"; break }
+                v = x.superview
+            }
+        }
+        if stageReached > 0 { words += ", kept from a tile \(stageReached)×" }
+        return words
+    }
+
+    /// The picture's view is in the big view's frame, on screen, with room to show.
+    private var stageInBigView: Bool {
+        let s = surface
+        guard s.window != nil, (s.superview as? StageHost)?.big == true else { return false }
+        return s.bounds.width > 20 && s.bounds.height > 20
+    }
 
     /// A camera was opened or closed (over this one, or this one): it looks again now.
     func reconsiderNow() { reconsider() }
@@ -3028,6 +3063,9 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
         // (Not while Google refuses the sign-in: each start would fail at once. A new sign-in lets it start again.)
         if plan.google, !usesGoogle, !NestCameras.shared.signInRefused { beginGoogle() } else if !plan.google, usesGoogle { stopGoogle() }
         surface.shareShown = plan.showShare
+        // The picture's view is where it belongs (the big view's frame while that's up), looked at each time: one that
+        // isn't is back within a quarter of a second.
+        StageHost.settle(self)
         noteFirstPicture(plan, rtc.up, now)
         noteDrawing(plan, rtc.up)
         publish(now)
@@ -3090,6 +3128,7 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
             statsAt = now
             saidDrawing = false
             saidUndrawn = false
+            saidAstray = false
             return
         }
         openEnded(now)
@@ -3112,11 +3151,18 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
     /// How Google's frames have been drawn, the first time its picture is the one on screen while it's open, and once
     /// if they come and none gets there: said by the iPhone itself, so a black view isn't found out from a photo of it.
     private func noteDrawing(_ plan: CameraPlan, _ rtcUp: Bool) {
-        guard openedAt != nil, running, usingNative else { return }
+        guard let at = openedAt else { return }
+        // Open a second and the picture's view isn't in the big view (only a tapped alert's camera, still on its way
+        // up, should ever be): whatever is drawn isn't seen.
+        if !saidAstray, CameraStreams.shared.expanded == camera.id, Date().timeIntervalSince(at) >= 1, !stageInBigView {
+            saidAstray = true
+            Diagnostics.shared.noteTiming("\(camera.name): open, and its picture’s view isn’t in the big view: \(stageWords)")
+        }
+        guard running, usingNative else { return }
         let d = native.drawing
         if rtcUp, !plan.showShare, !saidDrawing {
             saidDrawing = true
-            Diagnostics.shared.noteTiming("\(camera.name): Google’s picture on screen, \(d.words)")
+            Diagnostics.shared.noteTiming("\(camera.name): Google’s picture on screen, \(d.words), \(stageWords)")
         } else if !saidUndrawn, d.came >= 45, d.shown == 0 {
             saidUndrawn = true
             Diagnostics.shared.noteTiming("\(camera.name): Google’s frames come and none is on screen: \(d.words)")
@@ -3127,6 +3173,9 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
     private func openEnded(_ now: Date) {
         guard let at = openedAt else { return }
         openedAt = nil
+        // (Counted from here for the next time it's open: a tile can ask before the big view says it's up.)
+        let reached = stageReached
+        stageReached = 0
         let seconds = now.timeIntervalSince(at)
         if firstPicture == nil {
             Diagnostics.shared.noteTiming("\(camera.name): opened, no picture in " + String(format: "%.1f", seconds) + " s")
@@ -3140,6 +3189,7 @@ final class LivePlayer: NSObject, WKNavigationDelegate {
         }
         // (Of the connection it ended on: one that started over counts from there.)
         if running, usingNative { line += ", " + native.drawing.words }
+        if reached > 0 { line += ", its view kept from a tile \(reached)×" }
         Diagnostics.shared.noteTiming(line)
     }
 
@@ -3215,6 +3265,35 @@ final class ScriptProxy: NSObject, WKScriptMessageHandler {
 #if os(iOS) || os(tvOS)
 struct LiveWebView: UIViewRepresentable {
     var player: LivePlayer
+    /// The big view's frame (its card, or full screen), not a tile's: the picture is its while it's on screen.
+    var big = false
+
+    #if os(iOS)
+    /// The stream's one picture, held in a frame of its own. A view is in one place at a time, and every frame the
+    /// camera has (each tile, the big view's card, full screen) holds the same one: `StageHost.settle` says which
+    /// has it, the same way whichever of them asks.
+    func makeUIView(context: Context) -> UIView {
+        let host = StageHost(player: player, big: big)
+        StageHost.settle(player, askedBy: host)
+        return host
+    }
+    func updateUIView(_ v: UIView, context: Context) {
+        guard let host = v as? StageHost else { return }
+        if host.player !== player {
+            // Another camera's frame now: the one it held finds its place again.
+            let old = host.player
+            if old.surface.superview === host { old.surface.removeFromSuperview() }
+            host.player = player
+            StageHost.settle(old)
+        }
+        host.big = big
+        StageHost.settle(player, askedBy: host)
+    }
+    /// Gone (a tile scrolled away, the big view closed): the picture goes to the frame that should have it now.
+    static func dismantleUIView(_ v: UIView, coordinator: ()) {
+        (v as? StageHost)?.gone()
+    }
+    #else
     /// The stream's one web view, held in a frame of its own: it can move to full screen and come back.
     func makeUIView(context: Context) -> UIView {
         let host = UIView()
@@ -3232,7 +3311,111 @@ struct LiveWebView: UIViewRepresentable {
         web.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         host.addSubview(web)
     }
+    #endif
 }
+
+#if os(iOS)
+/// iPhone and iPad: a frame a camera's picture can sit in: a tile's, the big view's card, full screen. A camera has
+/// one picture view (`LivePlayer.surface`), in one frame at a time. Which one is worked out here, the same way
+/// whoever asks:
+/// - the big view's frame, while one is in a window (the newest: full screen over the card);
+/// - with no big view up, it stays where it is while that's in a window;
+/// - otherwise the newest frame in a window takes it, and with none in a window it stays, or goes to the newest.
+///
+/// Each frame used to take the picture whenever SwiftUI made it or drew it again, and every tile is drawn again each
+/// time any camera's status changes. So a tile could take the picture back from the big view open over it, then let
+/// go of its frame a moment later (a tile has none while its camera is open), and nothing gave the picture back: the
+/// big view stayed black over a camera that was live, with "Live" written on it (up to build 1034). The Mac's frames
+/// have had a rule of their own for the same trouble (`LiveWebView.Host`). The player looks again each time it
+/// ticks (`LivePlayer.reconsider`), so a picture that's somewhere it shouldn't be is back within a quarter of a second.
+final class StageHost: UIView {
+    var player: LivePlayer
+    var big: Bool
+    /// The order the frames were made in, and when this one was.
+    private let made: Int
+    private let madeAt = Date()
+    /// SwiftUI has let go of it.
+    private var left = false
+    private static var count = 0
+    private static let all = NSHashTable<StageHost>.weakObjects()
+
+    init(player: LivePlayer, big: Bool) {
+        self.player = player
+        self.big = big
+        Self.count += 1
+        made = Self.count
+        super.init(frame: .zero)
+        backgroundColor = .black
+        clipsToBounds = true
+        Self.all.add(self)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    /// Into a window or out of one: the frame on screen is the one that has the picture.
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        guard !left else { return }
+        Self.settle(player)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let s = player.surface
+        if s.superview === self, s.frame != bounds { s.frame = bounds }
+    }
+
+    /// SwiftUI has let go of it (its tile scrolled away or its camera opened, the big view closed).
+    func gone() {
+        guard !left else { return }
+        left = true
+        Self.all.remove(self)
+        let s = player.surface
+        if s.superview === self { s.removeFromSuperview() }
+        Self.settle(player)
+    }
+
+    /// Puts [player]'s picture in the frame that should have it now, filling it. [askedBy]: the frame SwiftUI just
+    /// made or drew again; a tile's asking while the big view has the picture is counted (`LivePlayer.stageReached`),
+    /// since that was the black big view. (While the camera is open or its big view is new, not as it closes: the
+    /// tile asks for the picture back then, and gets it once the big view has left the screen.) True when the picture
+    /// moved.
+    @discardableResult
+    static func settle(_ player: LivePlayer, askedBy: StageHost? = nil) -> Bool {
+        let stage = player.surface
+        let mine = all.allObjects.filter { $0.player === player && !$0.left }
+        let onScreen = mine.filter { $0.window != nil }
+        let now = (stage.superview as? StageHost).flatMap { $0.left ? nil : $0 }
+        let want: StageHost?
+        if let b = onScreen.filter({ $0.big }).max(by: { $0.made < $1.made }) {
+            want = b
+            if let askedBy, !askedBy.big, now === b,
+               CameraStreams.shared.expanded == player.camera.id || Date().timeIntervalSince(b.madeAt) < 1.5 {
+                player.stageReached += 1
+            }
+        } else if let now, now.window != nil {
+            want = now
+        } else if let newest = onScreen.max(by: { $0.made < $1.made }) {
+            want = newest
+        } else {
+            want = now ?? mine.max(by: { $0.made < $1.made })
+        }
+        guard let host = want else { return false }
+        var moved = false
+        if stage.superview !== host {
+            stage.removeFromSuperview()
+            stage.frame = host.bounds
+            stage.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            host.addSubview(stage)
+            moved = true
+        } else if stage.frame != host.bounds {
+            stage.frame = host.bounds
+        }
+        if stage.isHidden { stage.isHidden = false }
+        if stage.alpha != 1 { stage.alpha = 1 }
+        return moved
+    }
+}
+#endif
 
 /// A camera's live view filling the screen (turn the phone sideways for the widest picture). The arrows in the corner
 /// come back out.
@@ -3251,7 +3434,7 @@ struct CameraFullScreen: View {
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            LiveWebView(player: player)
+            LiveWebView(player: player, big: true)
                 .aspectRatio(16 / 9, contentMode: .fit)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .ignoresSafeArea()
