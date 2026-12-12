@@ -1,0 +1,51 @@
+name: Alert banner check
+
+# What an iPhone does with a camera alert's banner when the same alert comes again a moment later (the Mac Studio's
+# update of it with a better picture): `Checks/AlertBanner`, in a simulator on GitHub's machine. It prints, for each
+# way the update can arrive, how long the alert and its update were each on a banner. It holds no release. Never run
+# on one of the family's Macs: a simulator there plays through the Mac's speakers.
+on:
+  push:
+    branches: [claude/native-apps]
+    paths:
+      - 'Checks/AlertBanner/**'
+      - '.github/workflows/alert-banner.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  alert-banner:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Xcode
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_*.app | grep -v -i beta | sort -V | tail -1)"
+          xcodebuild -version
+      - name: Generate project
+        run: |
+          brew install xcodegen
+          cd Checks/AlertBanner
+          xcodegen generate
+      - name: An alert, and its update a moment later
+        run: |
+          xcrun simctl list devices available | grep -i iphone | head -5 || true
+          device="$(xcrun simctl list devices available | grep -E '^ +iPhone' | head -1 | sed -E 's/.*\(([0-9A-Fa-f-]{36})\).*/\1/')"
+          if [ -z "$device" ]; then echo "No iPhone simulator on this machine."; exit 1; fi
+          echo "Simulator: $device"
+          xcrun simctl boot "$device"
+          xcrun simctl bootstatus "$device" -b
+          cd Checks/AlertBanner
+          set +e
+          xcodebuild test -project AlertBannerCheck.xcodeproj -scheme BannerCheck \
+            -destination "platform=iOS Simulator,id=$device" -derivedDataPath build > test.txt 2>&1
+          status=$?
+          set -e
+          xcrun simctl shutdown "$device" || true
+          echo "---- what the check printed ----"
+          grep "CHECK banner" test.txt || { echo "The check printed nothing. The end of its output:"; tail -80 test.txt; exit 1; }
+          if [ "$status" != 0 ]; then echo "---- the test run ended with $status ----"; grep -E "error:|failed|Failing" test.txt | head -40; fi
+          exit "$status"
