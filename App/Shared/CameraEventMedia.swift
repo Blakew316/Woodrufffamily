@@ -543,6 +543,13 @@ enum CameraEventMedia {
         guard let t = (store?.dictionary(forKey: "alert.small") as? [String: Double])?[key] else { return nil }
         return t > 0
     }
+
+    /// When the alert for [key] last went out on this iPhone (its notification step's note above); nil when none has.
+    /// Read by the step of the same alert coming again, before it writes its own note, for its line in the family's log.
+    static func alertWentOutAt(_ key: String) -> Date? {
+        guard let t = (store?.dictionary(forKey: "alert.small") as? [String: Double])?[key] else { return nil }
+        return Date(timeIntervalSince1970: abs(t))
+    }
     #endif
 
     // MARK: The clip or snapshot

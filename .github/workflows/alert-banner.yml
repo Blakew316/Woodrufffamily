@@ -3,8 +3,11 @@ name: Alert banner check
 # What an iPhone does with a camera alert when the same alert comes again a moment later (the Mac Studio's update of
 # it with a better picture): `Checks/AlertBanner`, in a simulator on GitHub's machine. For each way the update can
 # arrive it sets the alert and its update going and says when, and keeps pictures of the simulator's screen taken a
-# few times a second meanwhile (the run's "alert-banner" files): what the screen did is read from those. It holds no
-# release. Never run on one of the family's Macs: a simulator there plays through the Mac's speakers.
+# few times a second meanwhile (the run's "alert-banner" files): what the screen did is read from those, beside the
+# app's own notes of what it sent ("APP" lines). It holds no release. Never run on one of the family's Macs: a
+# simulator there plays through the Mac's speakers.
+# Its limits are in `Checks/AlertBanner/project.yml`: this simulator draws no picture on any alert and shows an alert
+# late, so it answers nothing about an alert's picture.
 on:
   push:
     branches: [claude/native-apps]

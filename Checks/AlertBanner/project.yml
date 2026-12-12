@@ -2,6 +2,15 @@
 # of the family's Macs: a camera alert's banner, and what becomes of it when the same alert comes again a moment later
 # (the Mac Studio's update of it with a better picture). Nothing of the family's app is in it, and nothing here is
 # built into any app: it's two small targets of its own.
+#
+# What it can't show (found on 12 December 2026, after its first runs were read for more than they held):
+# - GitHub's simulator never draws an alert's picture on a banner or in the lock screen's list, even for one alert
+#   alone whose picture the app attached and iOS took. So it says nothing about a picture being lost or kept.
+# - With the app closed, an alert takes about ten seconds to reach the simulator's screen, and the screen runs two to
+#   four seconds behind the app when it's open. So it says nothing fine about timing, and a scenario watched for less
+#   than twenty seconds looks as if its banner never came.
+# What it did show, words only: with the app open, an update's words take the first alert's place on the same banner,
+# which stays up, whether the update is quiet or not.
 name: AlertBannerCheck
 options:
   bundleIdPrefix: com.woodruff.check

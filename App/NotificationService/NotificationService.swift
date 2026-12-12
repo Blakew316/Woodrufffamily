@@ -20,6 +20,12 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
     private var cut = false
     /// The alert, for that line (none for an alert already shown, which this one only replaces).
     private var entry: (camera: String, title: String, happened: Date?)?
+    /// The same alert coming again (the Mac Studio's update of it with a better picture), for its own two lines in the
+    /// family's log: one as it arrives, one saying what picture it went out with. An update used to leave no line at
+    /// all, so when alerts were seen to lose their picture as the update came (12 December 2026), nothing said whether
+    /// the update had gone out with one. These lines change nothing about how an alert is shown.
+    /// [first]: when this iPhone's first alert went out, nil when it hasn't yet.
+    private var update: (camera: String, first: Date?, arrived: Date)?
     /// The camera's line on the TVs & Cameras and doorbell widgets: they reload as the alert is shown.
     private var widget: WidgetLine?
     /// The alert's picture as a still for the widgets, once a better one than the push's has come.
@@ -120,6 +126,17 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
         let wait = repeated ? Self.again : hasPicture ? (CameraEventMedia.macMisses < 1 ? Self.patient : Self.quick) : Self.budget
         let deadline = Date().addingTimeInterval(wait)
         DispatchQueue.global().asyncAfter(deadline: .now() + wait + 1) { [weak self] in self?.finish() }
+        // An update says it has arrived (after the hard stop is set, as every write to the shared container is): when
+        // no second line follows it, this step never got to hand its alert back, and iOS showed the push as it came,
+        // which has no picture.
+        if repeated {
+            let first = CameraEventMedia.alertWentOutAt(key)
+            lock.lock(); update = (camera: request.content.body, first: first, arrived: Date()); lock.unlock()
+            let after = first.map { String(format: "%.1f s after the alert went out here", Date().timeIntervalSince($0)) }
+                ?? "before the alert itself has gone out here"
+            CameraEventMedia.noteAlertLine("\(request.content.body): the alert’s update arrived \(after)"
+                                           + (thumb == nil ? ", no picture in its push" : ""))
+        }
         // The widgets' line has the event at once, dated when it happened (they reload when the alert is shown), and the
         // push's picture when it's the whole scene: a small picture cut close on who was seen isn't the camera's picture
         // (the alert's whole one goes in when it comes). The doorbell's Live Activity, which the Mac starts a moment after
@@ -377,9 +394,18 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
         guard handler != nil, content != nil, !finishing else { lock.unlock(); return }
         finishing = true
         let c = content, note = what, line = widget, still = betterStill, stillAt = betterStillAt
-        let alert = entry, picture = source, close = cut, key = noteKey
+        let alert = entry, picture = source, close = cut, key = noteKey, again = update
         lock.unlock()
         let pictured = !(c?.attachments.isEmpty ?? true)
+        // An update's second line: what it goes out with, and how (quietly, in the first alert's place).
+        if noting, let again {
+            let took = String(format: "%.1f s", Date().timeIntervalSince(again.arrived))
+            let since = again.first.map { String(format: ", %.1f s after the alert", Date().timeIntervalSince($0)) } ?? ""
+            let level = c?.interruptionLevel == .passive ? "quietly" : "as an alert"
+            CameraEventMedia.noteAlertLine("\(again.camera): the alert’s update went out \(level) after \(took)\(since); picture: "
+                                           + "\(pictured ? picture : "NONE"), \(close ? "close on its subject" : "whole"), "
+                                           + "\(c?.attachments.count ?? 0) attached")
+        }
         if noting, let key { CameraEventMedia.noteAlertPicture(key, small: !pictured || picture.hasSuffix("small picture")) }
         if let line { Self.updateWidgets(line, still: still, takenAt: stillAt) }
         if noting { CameraEventMedia.noteLastPush(note) }
