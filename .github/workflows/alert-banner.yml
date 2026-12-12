@@ -1,9 +1,10 @@
 name: Alert banner check
 
-# What an iPhone does with a camera alert's banner when the same alert comes again a moment later (the Mac Studio's
-# update of it with a better picture): `Checks/AlertBanner`, in a simulator on GitHub's machine. It prints, for each
-# way the update can arrive, how long the alert and its update were each on a banner. It holds no release. Never run
-# on one of the family's Macs: a simulator there plays through the Mac's speakers.
+# What an iPhone does with a camera alert when the same alert comes again a moment later (the Mac Studio's update of
+# it with a better picture): `Checks/AlertBanner`, in a simulator on GitHub's machine. For each way the update can
+# arrive it prints how long the alert and its update were each on the screen, and keeps pictures of the simulator's
+# screen taken a few times a second meanwhile (the run's "alert-banner" files). It holds no release. Never run on one
+# of the family's Macs: a simulator there plays through the Mac's speakers.
 on:
   push:
     branches: [claude/native-apps]
@@ -39,13 +40,39 @@ jobs:
           xcrun simctl boot "$device"
           xcrun simctl bootstatus "$device" -b
           cd Checks/AlertBanner
+          xcodebuild build-for-testing -project AlertBannerCheck.xcodeproj -scheme BannerCheck \
+            -destination "platform=iOS Simulator,id=$device" -derivedDataPath build > build.txt 2>&1 \
+            || { echo "It didn't build. The end of its output:"; tail -60 build.txt; exit 1; }
+          # The simulator's screen, pictured as fast as it can be while the check runs: each file is named for the
+          # clock's time, as the check's own lines are.
+          mkdir -p shots
+          ( while [ ! -f shots/stop ]; do
+              t="$(perl -MTime::HiRes=time -e 'printf "%.2f", time')"
+              xcrun simctl io "$device" screenshot --type=jpeg "shots/$t.jpg" > /dev/null 2>&1 || sleep 0.2
+            done ) &
+          shooter=$!
           set +e
-          xcodebuild test -project AlertBannerCheck.xcodeproj -scheme BannerCheck \
+          xcodebuild test-without-building -project AlertBannerCheck.xcodeproj -scheme BannerCheck \
             -destination "platform=iOS Simulator,id=$device" -derivedDataPath build > test.txt 2>&1
           status=$?
           set -e
+          touch shots/stop
+          wait "$shooter" || true
+          rm -f shots/stop
           xcrun simctl shutdown "$device" || true
+          # Smaller, to keep.
+          find shots -name '*.jpg' -exec sips -Z 1300 {} \; > /dev/null 2>&1 || true
+          echo "Pictures of the screen: $(ls shots | wc -l)"
           echo "---- what the check printed ----"
           grep "CHECK banner" test.txt || { echo "The check printed nothing. The end of its output:"; tail -80 test.txt; exit 1; }
           if [ "$status" != 0 ]; then echo "---- the test run ended with $status ----"; grep -E "error:|failed|Failing" test.txt | head -40; fi
           exit "$status"
+      - name: Keep the pictures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: alert-banner
+          path: |
+            Checks/AlertBanner/shots
+            Checks/AlertBanner/test.txt
+          retention-days: 7
