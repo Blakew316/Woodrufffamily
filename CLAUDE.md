@@ -56,9 +56,11 @@ Every feature request or bug fix ends with exactly one release:
   the TVs' pairings. The Apple TV app's is `com.blakew316.woodruff.tv`.
 - A new iPhone or iPad: the owner gives its Identifier (UDID), it goes in as a line of `scripts/apple-devices.txt`,
   and the release does the rest: the Mac Studio adds it to Apple's device list before it builds
-  (`scripts/register_devices.py`) and the build's log says whether it's signed for it. The owner isn't sent to
-  developer.apple.com, and nobody adds a device to Apple's list by hand with the Mac Studio's key. README, "Adding an
-  iPhone or iPad", has what's left for the device itself (the install link, Developer Mode, the family code).
+  (`scripts/register_devices.py`), sets aside the profiles Xcode saved without it so Xcode fetches new ones, and the
+  build's log says whether it's signed for it ("Signed for …": until that line is there it isn't, whatever was
+  added). The owner isn't sent to developer.apple.com, and nobody adds a device to Apple's list by hand with the Mac
+  Studio's key. README, "Adding an iPhone or iPad", has what's left for the device itself (the install link,
+  Developer Mode, the family code).
 - The Apple TV app keeps `playing.crumb` in its settings while a film is open (`PlayCrumb`), renewed every ten
   seconds. The Mac Studio's updater reads it off each Apple TV to leave a film alone: keep it written that way.
   It keeps `open.crumb` the same way while Woodruff is the app on screen (`OpenCrumb`): the updater opens Woodruff

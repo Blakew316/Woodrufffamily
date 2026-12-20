@@ -210,6 +210,27 @@ APP_GROUP = "com.apple.security.application-groups"
 TIME_SENSITIVE = "com.apple.developer.usernotifications.time-sensitive"
 UDID = "00008110-001A2B3C4D5E801E"
 NEW_UDID = "00008140-00112233445566AA"   # an iPhone in scripts/apple-devices.txt that isn't paired with this Mac
+# App Store Connect, stood in for where a test wants this Mac to have a key: testflight_notes.py's two calls. Apple's
+# device list is the identifiers in $FAKE/apple-devices, all enabled, and nothing can be added to it.
+APPLE = '''import os
+
+ASC_DIR = "/nowhere"
+
+
+def find_key():
+    return ("/nowhere/AuthKey_TEST.p8", "TEST", "issuer")
+
+
+def call(key, method, path, body=None):
+    with open(os.path.join(os.environ["FAKE"], "apple-calls"), "a") as handle:
+        handle.write("%s %s\\n" % (method, path.split("?")[0]))
+    if method != "GET":
+        raise RuntimeError("%s %s: HTTP 403" % (method, path))
+    with open(os.path.join(os.environ["FAKE"], "apple-devices")) as handle:
+        udids = handle.read().split()
+    return {"data": [{"attributes": {"udid": udid, "name": "New iPhone", "status": "ENABLED", "platform": "IOS"}}
+                     for udid in udids], "links": {}}
+'''
 TS_REFUSED = "Apple refused Time Sensitive Notifications for com.blakew316.woodruff (camera alerts through Sleep and Focus)"
 
 # Builds and archives like xcodebuild, signing with the entitlements files it's given (else project.yml's; the
@@ -471,6 +492,91 @@ class SigningRetries(DeployHarness):
         out = self.iphone()
         self.assertNotIn("Apple's device list", out)
         self.assertNotIn("igned for", out)
+
+    def apple_lists(self, *udids):
+        """This Mac has an App Store Connect key, and Apple's device list has these."""
+        with open(os.path.join(self.repo, "scripts", "testflight_notes.py"), "w") as handle:
+            handle.write(APPLE)
+        with open(os.path.join(self.fake, "apple-devices"), "w") as handle:
+            handle.write("\n".join(udids) + "\n")
+
+    def saved_profile(self, *udids):
+        """The profile Xcode saved on this Mac for the iPhone app, listing udids: its path."""
+        folder = os.path.join(self.tmp, "home", "Library", "Developer", "Xcode", "UserData", "Provisioning Profiles")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, "5e0f1c2d-0000-4000-8000-000000000000.mobileprovision")
+        with open(path, "w") as handle:
+            handle.write('<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>'
+                         '<key>Name</key><string>iOS Team Provisioning Profile: com.blakew316.woodruff</string>'
+                         '<key>UUID</key><string>5e0f1c2d-0000-4000-8000-000000000000</string>'
+                         '<key>TeamIdentifier</key><array><string>D8D94SXAG6</string></array>'
+                         '<key>Platform</key><array><string>iOS</string></array><key>IsXcodeManaged</key><true/>'
+                         '<key>ExpirationDate</key><date>2027-11-04T05:00:00Z</date>'
+                         '<key>Entitlements</key><dict><key>application-identifier</key>'
+                         '<string>D8D94SXAG6.com.blakew316.woodruff</string><key>get-task-allow</key><true/></dict>'
+                         '<key>ProvisionedDevices</key><array>%s</array></dict></plist>\n'
+                         % "".join("<string>%s</string>" % udid for udid in udids))
+        return path
+
+    def set_aside(self):
+        """What's in the folder Xcode's saved profiles are set aside in."""
+        hold = os.path.join(self.tmp, "home", "Library", "Application Support", "Woodruff Family", "Profiles set aside")
+        return sorted(os.listdir(hold)) if os.path.isdir(hold) else []
+
+    def test_iphone_saved_profile_that_lacks_a_listed_device_is_set_aside_for_the_build(self):
+        # Build 1043 put a new iPhone on Apple's list, and Xcode signed with the profile it had saved on 1 December,
+        # which didn't list it. The saved one is out of Xcode's way before the build, so Xcode fetches it afresh.
+        self.listed_devices([UDID, NEW_UDID])   # what Xcode signs with once it has fetched
+        self.apple_lists(UDID, NEW_UDID)
+        saved = self.saved_profile(UDID)
+        out = self.iphone()
+        aside, built = out.index("    Set aside Xcode's saved profile "), out.index("==> iPhone: building")
+        self.assertLess(aside, built)
+        self.assertFalse(os.path.exists(saved))
+        self.assertEqual(self.set_aside(), ["5e0f1c2d-0000-4000-8000-000000000000-0.mobileprovision"])   # kept
+        self.assertIn("    Signed for New iPhone (%s)." % NEW_UDID, out)
+        self.assertNotIn("Put back", out)
+        self.assertEqual(self.xcodebuilds(), [("build", None, None, None)])
+        with open(os.path.join(self.fake, "apple-calls")) as handle:   # one read of Apple's list, and nothing else
+            self.assertEqual(handle.read(), "GET /devices\n")
+
+    def test_iphone_build_that_fails_with_profiles_set_aside_gets_them_back_first(self):
+        # Whatever is tried after a build that failed is tried with the profiles this Mac had, as it always was.
+        self.listed_devices([UDID])
+        self.apple_lists(UDID, NEW_UDID)
+        saved = self.saved_profile(UDID)
+        with open(saved) as handle:
+            before = handle.read()
+        self.flaky(1)
+        out = self.iphone()
+        back, again = out.index("    Put back 1 saved profile of Xcode's: "), out.index("building it the same way again")
+        self.assertLess(out.index("    Set aside Xcode's saved profile "), back)
+        self.assertLess(back, again)
+        with open(saved) as handle:
+            self.assertEqual(handle.read(), before)
+        self.assertEqual(self.set_aside(), ["%s.tries" % NEW_UDID.upper()])   # one build tried for it, so far
+        self.assertIn("    Not signed for New iPhone (%s): " % NEW_UDID, out)
+        self.assertEqual(len(self.xcodebuilds()), 2)
+
+    def test_iphone_saved_profile_that_lists_every_device_stays(self):
+        self.listed_devices([UDID, NEW_UDID])
+        self.apple_lists(UDID, NEW_UDID)
+        saved = self.saved_profile(UDID, NEW_UDID)
+        out = self.iphone()
+        self.assertTrue(os.path.exists(saved))
+        self.assertNotIn("Set aside", out)
+        self.assertEqual(self.set_aside(), [])
+        self.assertIn("    Signed for New iPhone (%s)." % NEW_UDID, out)
+
+    def test_iphone_device_apples_list_doesnt_have_sets_nothing_aside(self):
+        # It couldn't be added (said), so no profile Apple hands out would list it: Xcode's saved one stays.
+        self.listed_devices([UDID])
+        self.apple_lists(UDID)
+        saved = self.saved_profile(UDID)
+        out = self.iphone()
+        self.assertIn("    Couldn't add New iPhone (%s) to Apple's device list: " % NEW_UDID, out)
+        self.assertTrue(os.path.exists(saved))
+        self.assertEqual(self.set_aside(), [])
 
     def test_iphone_without_the_widgets_push(self):
         self.refuse("widgets-push")

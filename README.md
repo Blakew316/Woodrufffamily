@@ -162,8 +162,14 @@ The app runs on iPhone and iPad (iOS and iPadOS 26). To add one:
    build's log says whether Xcode signed the build for each of them ("Signed for …", or "Not signed for …"). Only a
    Mac Studio without that key says it couldn't; then it's registered by hand at developer.apple.com → Certificates,
    IDs & Profiles → Devices → + (platform iOS, its Identifier).
-2. The next release's iPhone build is signed for it. Check for Updates Now alone doesn't do it: the build it reuses
-   was signed before the device was on Apple's list.
+2. The next release's iPhone build is the one that can be signed for it; Check for Updates Now alone doesn't do it
+   (the build it reuses was signed before the device was on Apple's list). Xcode goes on signing with the profile it
+   saved on the Mac Studio, which doesn't list a device added this way (build 1043 added an iPhone and was signed with
+   a profile of 1 December). So before that build the Mac Studio also moves Xcode's saved profiles for the iPhone app
+   that lack the device into `~/Library/Application Support/Woodruff Family/Profiles set aside`, and Xcode fetches
+   them afresh. A build that fails gets them back before it's tried again, and after three builds in a row that
+   weren't signed for a device it's left alone and the log says so. "Signed for …" in that build's log is the only
+   thing that says it worked.
 3. On the device, the install link below puts that release's app on it, with nothing plugged in. The app opens once
    Settings → Privacy & Security → Developer Mode is on (the device restarts); iOS shows that switch once such an app
    is on the device or the device has been plugged into a Mac with Xcode.

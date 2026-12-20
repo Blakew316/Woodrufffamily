@@ -282,22 +282,38 @@ asc_key_args() {  # adds the API key to "sign" when there is one (see ASC_DIR)
   return 0
 }
 
-# The iPhones and iPads in scripts/apple-devices.txt (the Mac Studio, with Xcode's signing). With no argument, before
+# The iPhones and iPads in scripts/apple-devices.txt (ones that aren't paired with this Mac, too). "list", just before
 # the iPhone build: the ones Apple's device list doesn't have are added to it (scripts/register_devices.py, with the
-# App Store Connect key), so the profile Xcode signs that build with includes them. With --signed-for and the built
-# app's profile: whether it does. Its lines are shown, and what it added, couldn't do or left unsigned is noted. Only
-# ever said: a build never waits on Apple's list or fails for it.
+# App Store Connect key), and a profile Xcode saved for the iPhone app that doesn't list one of them is set aside, so
+# Xcode fetches it afresh for that build (left alone, it signs with the one it saved: build 1043 added an iPhone and
+# was signed with a profile of 1 December). "back", when that build fails: they go back where they were, so whatever is
+# tried next is tried as it always was. "signed", with the built app's profile: whether it lists them. Its lines are
+# shown, and what it added, couldn't do, put back or left unsigned is noted. Only ever said: a build never waits on
+# Apple's list or fails for it.
 apple_devices() {
-  local list="$ROOT/scripts/apple-devices.txt" tool="$ROOT/scripts/register_devices.py" line
-  local log="$LOGDIR/apple-devices${1:+-signed}.log"
+  local what=$1 list="$ROOT/scripts/apple-devices.txt" tool="$ROOT/scripts/register_devices.py" line log
   [ -f "$tool" ] && [ -f "$list" ] || return 0
-  python3 -I "$tool" --list "$list" ${1+"$@"} </dev/null >"$log" 2>&1 || true
+  case "$what" in
+    list)
+      log="$LOGDIR/apple-devices.log"
+      python3 -I "$tool" --list "$list" --team "$TEAM" --app-id "$IPHONE_BUNDLE_ID" </dev/null >"$log" 2>&1 || true
+      ;;
+    back)
+      log="$LOGDIR/apple-devices-back.log"
+      python3 -I "$tool" --list "$list" --put-back </dev/null >"$log" 2>&1 || true
+      ;;
+    signed)
+      log="$LOGDIR/apple-devices-signed.log"
+      python3 -I "$tool" --list "$list" --signed-for "$2" </dev/null >"$log" 2>&1 || true
+      ;;
+    *) return 0 ;;
+  esac
   [ -s "$log" ] || return 0
-  if [ $# -eq 0 ]; then step "iPhone: Apple's device list"; fi
+  if [ "$what" = list ]; then step "iPhone: Apple's device list"; fi
   indent <"$log"
   while IFS= read -r line; do
     case "$line" in
-      "Added "* | "Couldn't "* | "Not signed for "*) note "iPhone: $line" ;;
+      "Added "* | "Couldn't "* | "Not signed for "* | "Put back "*) note "iPhone: $line" ;;
     esac
   done <"$log"
   return 0
@@ -1367,7 +1383,7 @@ deploy_iphone() {
   fi
 
   if [ "$XCODE_SIGNING" -eq 1 ]; then
-    apple_devices
+    apple_devices list
     step "iPhone: building (Release, signed by Xcode's account, team $TEAM)"
     sign=(CODE_SIGN_STYLE=Automatic -allowProvisioningUpdates)
     asc_key_args
@@ -1383,6 +1399,9 @@ deploy_iphone() {
     ${VERSION_SETTINGS[@]+"${VERSION_SETTINGS[@]}"} build </dev/null >"$log" 2>&1
   status=$?
   show_build "$log"
+  # It failed with Xcode's saved profiles set aside for it (a device new on Apple's list): they go back before anything
+  # is tried again, so every build below is the one it was before there was a list of devices.
+  if [ "$XCODE_SIGNING" -eq 1 ] && ! build_succeeded "$status" "$log" "$product"; then apple_devices back; fi
   # It failed, and Apple refused nothing (out of reach for a moment, say): the same build once more, half a minute on,
   # before anything is left out of it, and before it's signed with this Mac's own profiles (that copy goes without the
   # camera add-on, the alerts' pictures). When that fails too, it goes on as below.
@@ -1493,7 +1512,7 @@ deploy_iphone() {
       return 1
     fi
     copy=$product
-    apple_devices --signed-for "$product/embedded.mobileprovision"
+    apple_devices signed "$product/embedded.mobileprovision"
   else
     step "iPhone: signing a copy"
     WORK=$(mktemp -d "$TMPROOT/woodruff-iphone.XXXXXX") || WORK=""
