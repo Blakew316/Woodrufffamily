@@ -155,13 +155,22 @@ registered, the Mac Studio's next build includes it.
 
 The app runs on iPhone and iPad (iOS and iPadOS 26). To add one:
 
-1. Plug it into the Mac Studio, unlock it and tap Trust. In Xcode, Window → Devices and Simulators, select it, tick
-   "Connect via network" and copy its Identifier.
-2. On the device, turn on Settings → Privacy & Security → Developer Mode (it restarts).
-3. Register it at developer.apple.com → Certificates, IDs & Profiles → Devices → + (platform iOS, its Identifier).
-4. The next release's iPhone build includes it, and the Mac Studio installs the app on it from then on. Check for
-   Updates Now alone doesn't: the build it reuses was signed before the device was registered.
-5. In the app: Settings → General → Sync Across Devices → Enter Family Code.
+1. Its Identifier (UDID) and a name go in as a line of `scripts/apple-devices.txt`. Finder shows the Identifier under
+   the device's name when that line is clicked, on any Mac it's plugged into; so does Xcode's Devices and Simulators
+   window. Nobody goes to developer.apple.com: before each iPhone build the Mac Studio adds the devices in that file
+   that Apple's device list doesn't have (`scripts/register_devices.py`, with its App Store Connect key), and the
+   build's log says whether Xcode signed the build for each of them ("Signed for …", or "Not signed for …"). Only a
+   Mac Studio without that key says it couldn't; then it's registered by hand at developer.apple.com → Certificates,
+   IDs & Profiles → Devices → + (platform iOS, its Identifier).
+2. The next release's iPhone build is signed for it. Check for Updates Now alone doesn't do it: the build it reuses
+   was signed before the device was on Apple's list.
+3. On the device, the install link below puts that release's app on it, with nothing plugged in. The app opens once
+   Settings → Privacy & Security → Developer Mode is on (the device restarts); iOS shows that switch once such an app
+   is on the device or the device has been plugged into a Mac with Xcode.
+4. For the Mac Studio to install every release on it from then on: plug it into the Mac Studio once, unlock it and
+   tap Trust (in Xcode, Window → Devices and Simulators shows it; tick "Connect via network"). The release after that
+   includes it.
+5. In the app: the family code, on its first screen.
 
 ### Updates away from home (TestFlight)
 

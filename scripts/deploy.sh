@@ -282,6 +282,27 @@ asc_key_args() {  # adds the API key to "sign" when there is one (see ASC_DIR)
   return 0
 }
 
+# The iPhones and iPads in scripts/apple-devices.txt (the Mac Studio, with Xcode's signing). With no argument, before
+# the iPhone build: the ones Apple's device list doesn't have are added to it (scripts/register_devices.py, with the
+# App Store Connect key), so the profile Xcode signs that build with includes them. With --signed-for and the built
+# app's profile: whether it does. Its lines are shown, and what it added, couldn't do or left unsigned is noted. Only
+# ever said: a build never waits on Apple's list or fails for it.
+apple_devices() {
+  local list="$ROOT/scripts/apple-devices.txt" tool="$ROOT/scripts/register_devices.py" line
+  local log="$LOGDIR/apple-devices${1:+-signed}.log"
+  [ -f "$tool" ] && [ -f "$list" ] || return 0
+  python3 -I "$tool" --list "$list" ${1+"$@"} </dev/null >"$log" 2>&1 || true
+  [ -s "$log" ] || return 0
+  if [ $# -eq 0 ]; then step "iPhone: Apple's device list"; fi
+  indent <"$log"
+  while IFS= read -r line; do
+    case "$line" in
+      "Added "* | "Couldn't "* | "Not signed for "*) note "iPhone: $line" ;;
+    esac
+  done <"$log"
+  return 0
+}
+
 testflight_notes_later() {  # TestFlight's "What to Test" for the build just uploaded, set in the background
   # (scripts/testflight_notes.py waits for Apple to list the build, then sets it; only ever logged, never waited on).
   [ -n "$BUILD_NUMBER" ] && [ -f "$ROOT/scripts/testflight_notes.py" ] || return 0
@@ -1346,6 +1367,7 @@ deploy_iphone() {
   fi
 
   if [ "$XCODE_SIGNING" -eq 1 ]; then
+    apple_devices
     step "iPhone: building (Release, signed by Xcode's account, team $TEAM)"
     sign=(CODE_SIGN_STYLE=Automatic -allowProvisioningUpdates)
     asc_key_args
@@ -1471,6 +1493,7 @@ deploy_iphone() {
       return 1
     fi
     copy=$product
+    apple_devices --signed-for "$product/embedded.mobileprovision"
   else
     step "iPhone: signing a copy"
     WORK=$(mktemp -d "$TMPROOT/woodruff-iphone.XXXXXX") || WORK=""

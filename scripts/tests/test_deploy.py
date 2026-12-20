@@ -209,6 +209,7 @@ NOTIFY = "App/NotificationService/WoodruffNotifications.entitlements"
 APP_GROUP = "com.apple.security.application-groups"
 TIME_SENSITIVE = "com.apple.developer.usernotifications.time-sensitive"
 UDID = "00008110-001A2B3C4D5E801E"
+NEW_UDID = "00008140-00112233445566AA"   # an iPhone in scripts/apple-devices.txt that isn't paired with this Mac
 TS_REFUSED = "Apple refused Time Sensitive Notifications for com.blakew316.woodruff (camera alerts through Sleep and Focus)"
 
 # Builds and archives like xcodebuild, signing with the entitlements files it's given (else project.yml's; the
@@ -291,6 +292,20 @@ if [ "$action" = archive ]; then mkdir -p "$archive"; else
   if [ -f "$FAKE/iphone-bundle-id" ]; then id=$(cat "$FAKE/iphone-bundle-id"); fi
   printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<plist version="1.0"><dict>' \
     "<key>CFBundleIdentifier</key><string>$id</string>" '</dict></plist>' >"$app/Info.plist"
+  if [ -f "$FAKE/iphone-profile" ]; then   # the devices Xcode's profile for this build lists, one a line
+    {
+      echo '<?xml version="1.0" encoding="UTF-8"?>'
+      echo '<plist version="1.0"><dict>'
+      echo '<key>Name</key><string>iOS Team Provisioning Profile: com.blakew316.woodruff</string>'
+      echo '<key>UUID</key><string>5e0f1c2d-0000-4000-8000-000000000001</string>'
+      echo '<key>ExpirationDate</key><date>2027-11-04T05:00:00Z</date>'
+      echo '<key>ProvisionedDevices</key><array>'
+      while read -r udid; do
+        if [ -n "$udid" ]; then echo "<string>$udid</string>"; fi
+      done <"$FAKE/iphone-profile"
+      echo '</array></dict></plist>'
+    } >"$app/embedded.mobileprovision"
+  fi
 fi
 echo "** $word SUCCEEDED **"
 '''
@@ -425,6 +440,37 @@ class SigningRetries(DeployHarness):
         self.assertEqual([r[:3] for r in rows], [["iphone-build", "ok", HEAD], ["iphone", "installed", UDID]])
         self.assertIn(", but couldn't be kept in " + kept, rows[0][3])
         self.assertEqual(len(self.iphone_installs()), 1)
+
+    def listed_devices(self, profile):
+        """The checkout lists a new iPhone in scripts/apple-devices.txt, as the Mac Studio's does, and Xcode's profile
+        for the build lists the devices in profile."""
+        for name in ("register_devices.py", "testflight_notes.py"):
+            shutil.copy2(os.path.join(SCRIPTS, name), os.path.join(self.repo, "scripts", name))
+        with open(os.path.join(self.repo, "scripts", "apple-devices.txt"), "w") as handle:
+            handle.write("# the family's\n%s  New iPhone\n" % NEW_UDID)
+        with open(os.path.join(self.fake, "iphone-profile"), "w") as handle:
+            handle.write("\n".join(profile) + "\n")
+
+    def test_iphone_listed_devices_are_looked_up_before_the_build(self):
+        # A Mac with no App Store Connect key (this one) can't add the new iPhone: said, and the build goes on as ever.
+        self.listed_devices([UDID])
+        out = self.iphone()
+        looked, built = out.index("==> iPhone: Apple's device list"), out.index("==> iPhone: building")
+        self.assertLess(looked, built)
+        self.assertIn("    Couldn't check Apple's device list: this Mac has no App Store Connect key", out)
+        self.assertIn("    Not signed for New iPhone (%s): " % NEW_UDID, out)
+        self.assertEqual(len(self.iphone_installs()), 1)
+
+    def test_iphone_build_says_its_signed_for_a_listed_device(self):
+        self.listed_devices([UDID, NEW_UDID])
+        out = self.iphone()
+        self.assertIn("    Signed for New iPhone (%s)." % NEW_UDID, out)
+        self.assertNotIn("Not signed for", out)
+
+    def test_iphone_with_no_list_of_devices_asks_nothing(self):
+        out = self.iphone()
+        self.assertNotIn("Apple's device list", out)
+        self.assertNotIn("igned for", out)
 
     def test_iphone_without_the_widgets_push(self):
         self.refuse("widgets-push")

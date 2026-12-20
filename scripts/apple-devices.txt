@@ -1,0 +1,11 @@
+# The family's iPhones and iPads the Mac Studio keeps on Apple's device list (developer.apple.com, Devices).
+#
+# One per line: the device's Identifier (its UDID: Finder shows it under the device's name when that line is clicked,
+# and so does Xcode's Devices and Simulators window), then the name Apple's list gets for it. Before each iPhone build
+# the Mac Studio adds the ones Apple's list doesn't have (scripts/register_devices.py), so the build is signed for
+# them. One that's there already is left as it is, and nothing is ever taken off: Apple keeps a device on the list
+# until the membership's year ends, so a line goes in here only for a device the family owns.
+#
+# The devices added before this file existed aren't here and don't need to be.
+
+00008140-0014645101FB401C  New iPhone (December 2026)
