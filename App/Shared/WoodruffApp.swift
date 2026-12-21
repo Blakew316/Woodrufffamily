@@ -856,6 +856,23 @@ struct MacPageChrome<Header: View, Bottom: View>: ViewModifier {
     }
 }
 
+/// What a page opened over another has round it (`MacRoot.openedChrome`): what's playing at its foot, the system's
+/// own toolbar over it, and nothing at its top. It had `MacPageChrome`'s bar there with nothing in it, and on macOS
+/// 26.7 an empty bar round an opened page takes all of the page's height: every page opened over another (a list from
+/// Watch, a TV's page, Wi‑Fi…) came up empty, with its search field and what it holds at the window's foot or under
+/// it (the owner's Mac, 21 December 2026). GitHub's Mac opens these pages on every push and says where each starts
+/// (`mac-pages.yml`, `MacSnapshot.pages`): a bar put back here shows there first.
+struct MacOpenedChrome<Bottom: View>: ViewModifier {
+    var bottom: Bottom
+
+    func body(content: Content) -> some View {
+        content
+            .safeAreaInset(edge: .bottom) { bottom }
+            .toolbarBackgroundVisibility(.automatic, for: .windowToolbar)
+            .environment(\.macPageStack, true)
+    }
+}
+
 /// Watch's search field in the window's toolbar, for the page it's on (Watch's first page, or its search results).
 private struct MacWatchSearch: ViewModifier {
     /// Watch is the section showing.
@@ -1014,19 +1031,11 @@ struct MacRoot: View {
                 .navigationSubtitle(rootSubtitle)
                 .modifier(rootChrome)
                 .navigationDestination(for: PageRoute.self) { page in
-                    // (The pages check only: the page's surroundings a piece at a time.)
-                    if let probe = MacSnapshot.chromeVariant {
-                        page.view
-                            .navigationBarBackButtonHidden(true)
-                            .navigationTitle(page.title)
-                            .modifier(MacPageChromeProbe(variant: probe, bottom: nowPlaying))
-                    } else {
                     page.view
                         // Back is the toolbar's own button (below), on every page alike.
                         .navigationBarBackButtonHidden(true)
                         .navigationTitle(page.title)
                         .modifier(openedChrome)
-                    }
                 }
             }
             .environment(\.macPageStack, true)
@@ -1328,9 +1337,9 @@ struct MacRoot: View {
     /// The same for a page opened on it, which starts right under the toolbar and scrolls under it (the toolbar is
     /// the system's own there). Each page needs its own: an opened page is drawn over anything put on the stack
     /// around it (what's playing vanished on opened pages), and a page opened from an opened page only goes on the
-    /// window's stack when it says so (`macPageStack`).
-    private var openedChrome: MacPageChrome<EmptyView, some View> {
-        MacPageChrome(header: EmptyView(), headerSpacing: 0, toolbarBackground: .automatic, bottom: nowPlaying)
+    /// window's stack when it says so (`macPageStack`). No bar at its top (`MacOpenedChrome`).
+    private var openedChrome: MacOpenedChrome<some View> {
+        MacOpenedChrome(bottom: nowPlaying)
     }
 
     /// What's playing, at the bottom of a page (not on Home, a TV's or a device's page, or with the remote open).
