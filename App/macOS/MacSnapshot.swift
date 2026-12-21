@@ -27,6 +27,12 @@ enum MacSnapshot {
             try? await Task.sleep(nanoseconds: 6_000_000_000)
             let folder = URL(fileURLWithPath: dir, isDirectory: true)
             try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            // -macPages YES: the pages opened on the window's stack instead (`pages`), and nothing else.
+            if (UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)["macPages"] as? String) == "YES" {
+                let lines = await pages(into: folder)
+                try? (lines.joined(separator: "\n") + "\n").write(to: folder.appendingPathComponent("done.txt"), atomically: true, encoding: .utf8)
+                return
+            }
             var lines: [String] = []
             for section in AppSection.mac {
                 UserDefaults.standard.set(section.rawValue, forKey: "section")
@@ -53,6 +59,102 @@ enum MacSnapshot {
             }
             try? (lines.joined(separator: "\n") + "\n").write(to: folder.appendingPathComponent("done.txt"), atomically: true, encoding: .utf8)
         }
+    }
+
+    // MARK: Pages opened on the window's stack
+
+    /// The pages check (-macSnapshot <folder> -macPages YES, GitHub's `mac-pages.yml`): Watch, then pages opened on
+    /// it the way a click opens them, in a window the size the owner's was on 21 December 2026, when Watch's Recently
+    /// Added came up as an empty page with its search field and its posters at the window's foot. For each page, a
+    /// picture and where its parts ended up (`places`); the last line says whether every page started at the top.
+    private static func pages(into folder: URL) async -> [String] {
+        var lines: [String] = []
+        let system = ProcessInfo.processInfo.operatingSystemVersionString
+        if let window = MainWindow.current, let screen = window.screen ?? NSScreen.main {
+            let room = screen.visibleFrame
+            let size = CGSize(width: min(1706, room.width), height: min(968, room.height))
+            window.setFrame(CGRect(x: room.minX, y: room.maxY - size.height, width: size.width, height: size.height), display: true)
+            lines.append("PAGES macOS \(system); screen \(Int(room.width))×\(Int(room.height)); window \(Int(window.frame.width))×\(Int(window.frame.height))")
+        } else {
+            lines.append("PAGES macOS \(system); no window")
+        }
+        UserDefaults.standard.set(AppSection.watch.rawValue, forKey: "section")
+        try? await Task.sleep(nanoseconds: 7_000_000_000)
+        lines += shoot("pages-watch", into: folder)
+        lines += places("watch").lines
+
+        var low: [String] = []
+        /// Opens [page] over Watch, writes its picture and where its parts are, and notes it when it starts low.
+        func openPage(_ name: String, scrolledFirst: Bool = false, _ page: @escaping () -> Void) async {
+            still { MacNav.shared.reset() }
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            if scrolledFirst, let window = MainWindow.current,
+               let scroll = scrollViews(in: window.contentView).max(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }) {
+                // As a page scrolled down to one of its rows before the row's name is clicked.
+                scroll.contentView.scroll(to: NSPoint(x: 0, y: 900))
+                scroll.reflectScrolledClipView(scroll.contentView)
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+            }
+            still(page)
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            lines += shoot("pages-\(name)", into: folder)
+            let found = places(name)
+            lines += found.lines
+            if let top = found.top, top > 200 { low.append("\(name) (\(top))") }
+        }
+
+        // Watch's Recently Added, as its row's name opens it (`ShelfRow`, through `PageLink`).
+        await openPage("list") { MacNav.shared.push("Recently Added", backTo: "Watch", LibraryGrid(place: "movies", sort: "recent")) }
+        await openPage("list-scrolled", scrolledFirst: true) { MacNav.shared.push("Recently Added", backTo: "Watch", LibraryGrid(place: "movies", sort: "recent")) }
+        // The same list without the page's own wrapper (`MacPage`): which of the two puts it where it is.
+        await openPage("list-bare") {
+            MacNav.shared.path.append(PageRoute(title: "Movies", backTo: "Watch", view: AnyView(LibraryGrid(place: "movies", sort: "recent"))))
+        }
+        // A plain scrolling page, and one with a search field of its own (`pageSearch`).
+        await openPage("plain") { MacNav.shared.push("Plain", backTo: "Watch", PagesSample(search: false)) }
+        await openPage("plain-search") { MacNav.shared.push("Plain Search", backTo: "Watch", PagesSample(search: true)) }
+        // A page opened this way from Settings.
+        await openPage("tvs") { MacNav.shared.push("TVs", backTo: "Watch", TVsView()) }
+        still { MacNav.shared.reset() }
+        lines.append(low.isEmpty ? "PAGES result: ok" : "PAGES result: low: \(low.joined(separator: ", "))")
+        return lines
+    }
+
+    /// Where the page showing has its parts, in points from the window's top: each scrolling part and each field that
+    /// can be typed in. `top` is the highest of them: about the toolbar's height on a page that starts where it should.
+    private static func places(_ name: String) -> (lines: [String], top: Int?) {
+        guard let window = MainWindow.current, let content = window.contentView else { return (["PAGES \(name): no window"], nil) }
+        func fromTop(_ view: NSView) -> (x: Int, y: Int, width: Int, height: Int) {
+            let r = view.convert(view.bounds, to: nil)
+            return (Int(r.minX), Int(window.frame.height - r.maxY), Int(r.width), Int(r.height))
+        }
+        var lines: [String] = []
+        var top: Int?
+        for scroll in scrollViews(in: content) where scroll.frame.width > 300 && scroll.frame.height > 30 && !scroll.isHiddenOrHasHiddenAncestor {
+            let p = fromTop(scroll), insets = scroll.contentInsets
+            let starts = p.y + Int(insets.top)
+            top = min(top ?? starts, starts)
+            lines.append("PAGES \(name) scrolling part: \(p.width)×\(p.height) from \(p.y) down, its top inset \(Int(insets.top)) and bottom \(Int(insets.bottom)), scrolled to \(Int(scroll.contentView.bounds.minY)), holds \(Int(scroll.documentView?.frame.width ?? 0))×\(Int(scroll.documentView?.frame.height ?? 0))")
+        }
+        var fieldTop: Int?
+        for field in textFields(in: content) where field.isEditable && !field.isHiddenOrHasHiddenAncestor {
+            let p = fromTop(field)
+            fieldTop = min(fieldTop ?? p.y, p.y)
+            lines.append("PAGES \(name) field “\(field.placeholderString ?? "")”: \(p.width)×\(p.height) at \(p.x), \(p.y) down")
+        }
+        // A page with a field of its own is placed by its field (the page under it may still be counted among the
+        // scrolling parts).
+        if let fieldTop { top = fieldTop }
+        lines.append("PAGES \(name) starts: \(top.map { "\($0) points from the window's top" } ?? "nothing found"); window “\(window.title)” \(Int(window.frame.width))×\(Int(window.frame.height)); pages open \(MacNav.shared.path.count)")
+        return (lines, top)
+    }
+
+    private static func textFields(in view: NSView?) -> [NSTextField] {
+        guard let view else { return [] }
+        var found: [NSTextField] = []
+        if let field = view as? NSTextField { found.append(field) }
+        for sub in view.subviews { found += textFields(in: sub) }
+        return found
     }
 
     /// A change made without animation: with the screen locked nothing animates, and what slides in (a page, the
@@ -237,5 +339,20 @@ enum MacSnapshot {
             }
         }
         return (0..<3).allSatisfy { Int(high[$0]) - Int(low[$0]) < 6 }
+    }
+}
+
+/// The pages check's own page: forty rows that scroll, with a search field of the page's own or without one.
+private struct PagesSample: View {
+    var search: Bool
+    @State private var text = ""
+
+    var body: some View {
+        let rows = ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(0..<40, id: \.self) { Text("Row \($0 + 1)").frame(maxWidth: .infinity, alignment: .leading).padding(10) }
+            }
+        }
+        if search { rows.pageSearch(text: $text, prompt: "Plain Search") } else { rows }
     }
 }

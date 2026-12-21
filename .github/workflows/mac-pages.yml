@@ -1,0 +1,62 @@
+name: Mac pages check
+
+# The Mac app's pages that open over another (a list from Watch, and others), opened on GitHub's Mac with the sample
+# family in a window the size of the owner's (`MacSnapshot.pages`): it prints where each page's parts ended up, and
+# fails when one starts far down the window. On 21 December 2026 Watch's Recently Added came up as an empty page with
+# its search field and posters at the window's foot. It holds no release (the Mac Studio's build is the gate): it's
+# looked at before one is made. Never run on one of the family's Macs.
+on:
+  push:
+    branches: [claude/native-apps]
+    paths:
+      - 'App/**'
+      - 'Packages/**'
+      - 'project.yml'
+      - '.github/workflows/mac-pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mac-pages:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Xcode
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_*.app | grep -v -i beta | sort -V | tail -1)"
+          xcodebuild -version
+          sw_vers
+      - name: Generate project
+        run: |
+          brew install xcodegen
+          scripts/fetch_webrtc.sh
+          xcodegen generate
+      - name: Build macOS app
+        run: |
+          set -o pipefail
+          xcodebuild -project WoodruffFamily.xcodeproj -scheme WoodruffFamilyMac \
+            -destination 'platform=macOS' -configuration Debug \
+            -derivedDataPath build-mac CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO build | xcbeautify
+      - name: Open the pages
+        run: |
+          app="build-mac/Build/Products/Debug/Woodruff Family.app"
+          mkdir -p shots
+          "$app/Contents/MacOS/Woodruff Family" -demo YES -macSnapshot "$PWD/shots" -macPages YES > app.txt 2>&1 &
+          pid=$!
+          # Up to four minutes for the check's last line.
+          for i in $(seq 1 120); do
+            if [ -f shots/done.txt ]; then break; fi
+            sleep 2
+          done
+          kill "$pid" || true
+          echo "---- what the check wrote ----"
+          cat shots/done.txt || { echo "The check wrote nothing. The app's output:"; tail -60 app.txt; exit 1; }
+          grep -q "PAGES result: ok" shots/done.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mac-pages
+          path: shots
