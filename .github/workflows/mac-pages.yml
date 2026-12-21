@@ -46,8 +46,8 @@ jobs:
           mkdir -p shots
           "$app/Contents/MacOS/Woodruff Family" -demo YES -macSnapshot "$PWD/shots" -macPages YES > app.txt 2>&1 &
           pid=$!
-          # Up to four minutes for the check's last line.
-          for i in $(seq 1 120); do
+          # Up to six minutes for the check's last line.
+          for i in $(seq 1 180); do
             if [ -f shots/done.txt ]; then break; fi
             sleep 2
           done

@@ -1014,11 +1014,19 @@ struct MacRoot: View {
                 .navigationSubtitle(rootSubtitle)
                 .modifier(rootChrome)
                 .navigationDestination(for: PageRoute.self) { page in
+                    // (The pages check only: the page's surroundings a piece at a time.)
+                    if let probe = MacSnapshot.chromeVariant {
+                        page.view
+                            .navigationBarBackButtonHidden(true)
+                            .navigationTitle(page.title)
+                            .modifier(MacPageChromeProbe(variant: probe, bottom: nowPlaying))
+                    } else {
                     page.view
                         // Back is the toolbar's own button (below), on every page alike.
                         .navigationBarBackButtonHidden(true)
                         .navigationTitle(page.title)
                         .modifier(openedChrome)
+                    }
                 }
             }
             .environment(\.macPageStack, true)

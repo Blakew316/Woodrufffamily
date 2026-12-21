@@ -63,6 +63,10 @@ enum MacSnapshot {
 
     // MARK: Pages opened on the window's stack
 
+    /// Set only by the pages check: which pieces an opened page has round it (`MacPageChromeProbe`). Nil in the app
+    /// as anyone uses it.
+    static var chromeVariant: String?
+
     /// The pages check (-macSnapshot <folder> -macPages YES, GitHub's `mac-pages.yml`): Watch, then pages opened on
     /// it the way a click opens them, in a window the size the owner's was on 21 December 2026, when Watch's Recently
     /// Added came up as an empty page with its search field and its posters at the window's foot. For each page, a
@@ -115,6 +119,31 @@ enum MacSnapshot {
         await openPage("plain-search") { MacNav.shared.push("Plain Search", backTo: "Watch", PagesSample(search: true)) }
         // A page opened this way from Settings.
         await openPage("tvs") { MacNav.shared.push("TVs", backTo: "Watch", TVsView()) }
+        // What an opened page has round it, a piece at a time (`MacPageChromeProbe`), over Watch: the plain page with
+        // no wrapper of its own, so only that piece differs.
+        for variant in ["full", "notop", "topinset", "nobottom", "notoolbarbg", "none"] {
+            chromeVariant = variant
+            await openPage("bare-\(variant)") {
+                MacNav.shared.path.append(PageRoute(title: "Plain", backTo: "Watch", view: AnyView(PagesSample(search: false))))
+            }
+        }
+        // Nothing round it but the page's own wrapper (`MacPage`).
+        chromeVariant = "none"
+        await openPage("wrapped-none") { MacNav.shared.push("Plain", backTo: "Watch", PagesSample(search: false)) }
+        chromeVariant = nil
+        // The same plain page opened over Settings' and Home's first pages, and where those pages themselves start.
+        for section in [AppSection.settings, AppSection.home] {
+            still { MacNav.shared.reset() }
+            UserDefaults.standard.set(section.rawValue, forKey: "section")
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            lines += places("\(section.rawValue)-first").lines
+            still { MacNav.shared.push("Plain", backTo: section.title, PagesSample(search: false)) }
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            lines += shoot("pages-over-\(section.rawValue)", into: folder)
+            let found = places("over-\(section.rawValue)")
+            lines += found.lines
+            if let top = found.top, top > 200 { low.append("over-\(section.rawValue) (\(top))") }
+        }
         still { MacNav.shared.reset() }
         lines.append(low.isEmpty ? "PAGES result: ok" : "PAGES result: low: \(low.joined(separator: ", "))")
         return lines
@@ -354,5 +383,47 @@ private struct PagesSample: View {
             }
         }
         if search { rows.pageSearch(text: $text, prompt: "Plain Search") } else { rows }
+    }
+}
+
+/// The pages check's stand-in for what an opened page has round it (`MacRoot.openedChrome`), a piece at a time, to
+/// find which piece puts a page where it shouldn't be. Never used unless `MacSnapshot.chromeVariant` is set.
+struct MacPageChromeProbe<Bottom: View>: ViewModifier {
+    var variant: String
+    var bottom: Bottom
+
+    func body(content: Content) -> some View {
+        switch variant {
+        case "notop":
+            content
+                .safeAreaInset(edge: .bottom) { bottom }
+                .toolbarBackgroundVisibility(.automatic, for: .windowToolbar)
+                .environment(\.macPageStack, true)
+        case "topinset":
+            content
+                .safeAreaInset(edge: .top, spacing: 0) { EmptyView() }
+                .safeAreaInset(edge: .bottom) { bottom }
+                .toolbarBackgroundVisibility(.automatic, for: .windowToolbar)
+                .environment(\.macPageStack, true)
+        case "nobottom":
+            content
+                .safeAreaBar(edge: .top, spacing: 0) { EmptyView() }
+                .toolbarBackgroundVisibility(.automatic, for: .windowToolbar)
+                .environment(\.macPageStack, true)
+        case "notoolbarbg":
+            content
+                .safeAreaBar(edge: .top, spacing: 0) { EmptyView() }
+                .safeAreaInset(edge: .bottom) { bottom }
+                .environment(\.macPageStack, true)
+        case "none":
+            content
+                .environment(\.macPageStack, true)
+        default:
+            content
+                .safeAreaBar(edge: .top, spacing: 0) { EmptyView() }
+                .safeAreaInset(edge: .bottom) { bottom }
+                .toolbarBackgroundVisibility(.automatic, for: .windowToolbar)
+                .environment(\.macPageStack, true)
+        }
     }
 }
