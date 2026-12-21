@@ -18,6 +18,13 @@ struct RemoteView: View {
     /// The remote's TV needs linking or pairing again: its Link Again alert, or its Pair Again page in a sheet.
     @State private var relinking = false
     @State private var pairingAgain: FleetTV?
+    #if os(macOS)
+    /// The TV whose Pair Again sheet is open answers again: it's paired, and the sheet closes (`body`).
+    private var pairedAgain: Bool {
+        guard let id = pairingAgain?.id else { return false }
+        return fleet.tv(id)?.online == true
+    }
+    #endif
 
     private var tv: FleetTV? { fleet.selected }
     private var all: Bool { fleet.remoteAll }
@@ -222,6 +229,15 @@ struct RemoteView: View {
             .sheetBanner()
             .macResizable(width: 480, height: 460)
         }
+        #if os(macOS)
+        // Paired: the sheet closes. It shows the TV as it was when it opened, so it went on saying its key had
+        // changed, with Pair ready to press again. Once the TV answers, not once it's no longer turned down: one
+        // that misses a look isn't turned down either, and the sheet would shut while its key is typed. ("Paired"
+        // is handed to the window as it goes: `SheetBanner`. The iPhone says it in an alert over the sheet, which
+        // would go with it, so its sheet is left for whoever is there to close.) Asked here, not inside the sheet:
+        // here it's asked again each time the TVs change, in the window's own remote and in the one at its side.
+        .onChange(of: pairedAgain) { _, on in if on { pairingAgain = nil } }
+        #endif
         // Handoff: the Mac offers to open the remote on the same TV.
         .userActivity("com.woodruff.family.remote") { a in
             a.title = "Woodruff Remote"
@@ -268,7 +284,8 @@ struct RemoteView: View {
 
     @ViewBuilder private var status: some View {
         if all {
-            Text("Every key goes to the \(fleet.tvs.filter(\.online).count) TVs that are on.")
+            // (Not one only heard on the Wi‑Fi and not paired yet: it's listed as on, and can't take a key.)
+            Text("Every key goes to the \(fleet.tvs.filter { $0.online && !$0.isUnpaired }.count) TVs that are on.")
                 .font(.footnote).foregroundStyle(.secondary)
         } else if let tv, !tv.online || tv.link == "refused" {
             HStack(spacing: 6) {
@@ -414,7 +431,7 @@ struct RemoteView: View {
         case "ok", "menu": okTicks += 1
         default: presses += 1
         }
-        let targets = all ? fleet.tvs.filter(\.online) : (tv.map { [$0] } ?? [])
+        let targets = all ? fleet.tvs.filter { $0.online && !$0.isUnpaired } : (tv.map { [$0] } ?? [])
         for t in targets {
             Task {
                 do {

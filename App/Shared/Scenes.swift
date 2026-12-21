@@ -255,7 +255,9 @@ struct ScenesStrip: View {
     @State private var editing: HomeScene?
 
     var body: some View {
-        let shown = store.scenes.filter(\.showsOnHome)
+        // (And the one whose editor is open: its sheet hangs on this strip, and with Add to Home switched off in it for
+        // the last scene here, the strip went, and the editor shut under the switch.)
+        let shown = store.scenes.filter { $0.showsOnHome || $0.id == editing?.id }
         if !shown.isEmpty {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
@@ -422,9 +424,9 @@ struct SceneEditor: View {
                 }
             }
             Section("Lights") {
-                Picker("Every Light", selection: level("")) { levelOptions }
+                Picker("Every Light", selection: level("")) { levelOptions(scene.lights[""]) }
                 ForEach(rooms, id: \.self) { room in
-                    Picker(room, selection: level(room)) { levelOptions }
+                    Picker(room, selection: level(room)) { levelOptions(scene.lights[room]) }
                 }
             }
             Section("Thermostat") {
@@ -483,8 +485,18 @@ struct SceneEditor: View {
         return s
     }
 
-    @ViewBuilder private var levelOptions: some View {
-        ForEach(Self.levels) { Text($0.name).tag($0.value) }
+    /// [now]: the level the picker is on. One that's none of the levels to choose from (Movie Night as it's first made
+    /// sets Living Room to 15%) is listed with them, in its place: with no choice of its own, its row showed no value.
+    @ViewBuilder private func levelOptions(_ now: Int?) -> some View {
+        ForEach(Self.choices(with: now)) { Text($0.name).tag($0.value) }
+    }
+
+    private static func choices(with now: Int?) -> [Level] {
+        guard let now, !levels.contains(where: { $0.value == now }) else { return levels }
+        var all = levels
+        let at = all.firstIndex(where: { ($0.value ?? -1) > now }) ?? all.count
+        all.insert(Level(name: "\(now)%", value: now), at: at)
+        return all
     }
 
     /// The rooms that have lights, by name.

@@ -796,6 +796,8 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         finish(handedOn: next != nil && next?.key == current?.key)
         // From below, so that anything up over the player goes with it (see the iPhone's, below).
         if let old, let under = old.presentingViewController { under.dismiss(animated: false) }
+        // One in picture in picture: its small window goes too, as when the next film opens here (`present`).
+        if let old, old.presentingViewController == nil { old.player = nil }
         inPictureInPicture = false
     }
     #endif
@@ -809,7 +811,17 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         finish(handedOn: next != nil && next?.key == current?.key)
         // From below, so that anything up over the player (an alert, a menu) goes with it: a player asked to dismiss
         // while it presents something lets go of only that, and stayed behind the film, black, with nothing in it.
-        if let old, let under = old.presentingViewController { under.dismiss(animated: false) }
+        if let old, let under = old.presentingViewController {
+            // Still on its way up (a film handed over as it failed to open): once it has landed. A screen can't be
+            // taken down while it's being put up, and stayed under the app's own player's, emptied.
+            if old.isBeingPresented, let coming = old.transitionCoordinator {
+                coming.animate(alongsideTransition: nil) { [weak old] _ in
+                    old?.presentingViewController?.dismiss(animated: false)
+                }
+            } else {
+                under.dismiss(animated: false)
+            }
+        }
         // One in picture in picture: its small window goes too.
         old?.player = nil
         inPictureInPicture = false
