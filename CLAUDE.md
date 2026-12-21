@@ -23,6 +23,14 @@ Every feature request or bug fix ends with exactly one release:
   asking whether to ship, and don't offer the fix as an option: the answer is always yes.
 - Never deploy through remote sessions, and never ask the user to run `scripts/deploy.sh` on each device. The
   release is the deploy, for the Apple TVs too: no install commands to paste.
+- GitHub keeps the code, the releases and the files. It isn't the family's test bench, and the owner isn't made to
+  wait on it (his words, 21 December 2026, twice: "we're not waiting on that GitHub", "no testing there"). Run what
+  `check` runs yourself before a `[release]` push (the script tests anywhere; `swift test` in `Packages/AlertRules`
+  where there's a Swift: Foundation only, silent, and a cloud session has none), and when GitHub is slow or refusing
+  jobs move `release` yourself (`git push origin <sha>:release`, a fast-forward): the Mac Studio builds at once. Its
+  jobs still run on every push. Hold nothing for them and bring them up only when one is red, with one exception he
+  hasn't been asked to drop: the cameras' simulator check (Rules, below) is still read before a release that touches
+  the cameras' views, since nothing else catches the black big view.
 - Never put `[release]` on a work-in-progress commit. Any commit whose message contains it (in any case, anywhere
   in the message) ships to the whole family once it builds, so don't mention it in other commit messages either.
   Commits without it are built but not shipped.
@@ -88,6 +96,16 @@ Every feature request or bug fix ends with exactly one release:
   installs a newer `webos-N` by itself (`WebOSAutoUpdate`, half a minute after the app opens, every ten minutes, and
   as an LG that was off comes on; what it did and why it couldn't is in
   `~/Library/Logs/Woodruff Family/lg-updates.log`). No SSH key or token goes into a repository.
+  Since 21 December 2026 GitHub refuses to run the port's jobs (its notice: the account's payments or spending limit;
+  the port is the family's only private repository), so a push to its `main` publishes nothing. `webos-64` was built
+  on the Mac Studio instead: a fresh clone of `main` in a temporary folder, `npm ci`, the version set in
+  `app/appinfo.json` as the workflow sets it, `npm run package` (a build, silent), then that Mac's own `gh`
+  (`gh release create webos-N --target <sha> --title "Woodruff Family for webOS 2.0.N" --notes "" --latest` with the
+  five files the workflow uploads). A cloud session can't create a release itself. Number it above every `webos-N`
+  out and not above GitHub's latest run number for the port, so GitHub's own numbers are still ahead when it runs the
+  jobs again (a run numbered below the newest one out publishes nothing). The same steps in a cloud session rebuilt
+  `webos-63` byte for byte as GitHub built it, so a second build there is a fair check of the Mac's: only `control`
+  differs between the two.
 - A Mac-only request doesn't change the iOS app.
 - No decorative icons in menus or rows. Keep UI text plain and short.
 - Don't ask the user to review screenshots.
