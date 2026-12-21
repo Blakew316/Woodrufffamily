@@ -18,9 +18,12 @@ final class HomeLayout {
     @ObservationIgnored private var quietUntil = Date.distantPast
     /// A tap on a tile does its action (not while arranging, nor as the end of the hold that started arranging).
     var tapsAllowed: Bool { !arranging && Date() > quietUntil }
+    /// The Home tab showing has tiles to arrange (Home says, as its tab changes). All Devices has none, nor the
+    /// sections by kind without Favorites: arranging there only hid the scenes and stopped the tiles answering.
+    @ObservationIgnored var canArrange = true
 
     func startArranging() {
-        guard !arranging else { return }
+        guard !arranging, canArrange else { return }
         quietUntil = Date().addingTimeInterval(0.8)
         withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) { arranging = true }
     }
@@ -91,6 +94,16 @@ final class HomeLayout {
     /// Just the favourites from [items], in the favourites' order.
     func favoritesOnly<T: Identifiable>(_ items: [T]) -> [T] where T.ID == String {
         items.filter { favorites.contains($0.id) }.sorted { (favorites.firstIndex(of: $0.id) ?? 0) < (favorites.firstIndex(of: $1.id) ?? 0) }
+    }
+    /// The favourites in Home's usual order: cameras first, then TVs, then the rest, each as they were starred
+    /// (`boardOrder` then puts them as the Favorites tab was arranged). Home and Rooms & Sections both ask here, so
+    /// the two can't list them differently.
+    func favoritesByKind(isCamera: (String) -> Bool, isTV: (String) -> Bool) -> [String] {
+        var cameras: [String] = [], tvs: [String] = [], rest: [String] = []
+        for id in favorites {
+            if isCamera(id) { cameras.append(id) } else if isTV(id) { tvs.append(id) } else { rest.append(id) }
+        }
+        return cameras + tvs + rest
     }
 
     private struct Stored: Codable, Equatable {
@@ -371,6 +384,10 @@ struct EditHomeView: View {
         // Worked out once for the sheet (three parts of it list the rooms).
         let rooms = homeRooms(fleet)
         let grouped = layout.groupByRoom
+        // The favourites in the order Home's Favorites tab shows them (not the order they were starred in).
+        let cameraIDs = Set(NestCameras.shared.cameras.map(\.id))
+        let tvIDs = Set(fleet.tvs.map(\.id))
+        let starred = layout.boardOrder(favoritesKey, layout.favoritesByKind(isCamera: { cameraIDs.contains($0) }, isTV: { tvIDs.contains($0) }))
         let moveSection: ((IndexSet, Int) -> Void)? = grouped ? nil : { from, to in
             HomeLayout.shared.sections.move(fromOffsets: from, toOffset: to)
         }
@@ -391,13 +408,14 @@ struct EditHomeView: View {
                     if layout.favorites.isEmpty {
                         Text(Self.howToFavorite).foregroundStyle(.secondary)
                     }
-                    ForEach(layout.favorites, id: \.self) { id in Text(favoriteName(id)) }
-                        .onMove {
-                            layout.favorites.move(fromOffsets: $0, toOffset: $1)
-                            // Home's Favorites tab follows this order.
-                            layout.boards[favoritesKey] = layout.favorites
+                    ForEach(starred, id: \.self) { id in Text(favoriteName(id)) }
+                        .onMove { from, to in
+                            var moved = starred
+                            moved.move(fromOffsets: from, toOffset: to)
+                            // Home's Favorites tab follows this order (the ones not dragged stay where Home has them).
+                            layout.setBoard(favoritesKey, moved)
                         }
-                        .onDelete { offsets in for i in offsets.sorted(by: >) { layout.toggleFavorite(layout.favorites[i]) } }
+                        .onDelete { offsets in for i in offsets where starred.indices.contains(i) { layout.toggleFavorite(starred[i]) } }
                 } header: { Text("Favorites") } footer: {
                     #if os(macOS)
                     // (A Mac with a mouse has no swipe: the tile's own menu takes it out.)

@@ -136,7 +136,17 @@ struct PairPanel: View {
                     .textInputAutocapitalization(.never).keyboardType(.URL)
                     #endif
                     .onSubmit { pair(link) }
-                Button("Pair") { pair(link) }.disabled(link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy)
+                Button("Pair") {
+                    guard !busy else { return }
+                    pair(link)
+                }
+                    // (Apple TV, here and on the TVs below: a press while one is pairing is ignored instead, as a
+                    // button that's turned off loses the focus, which jumped away from it.)
+                    #if os(tvOS)
+                    .disabled(link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    #else
+                    .disabled(link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy)
+                    #endif
             }
             #if os(iOS)
             PasteButton(payloadType: String.self) { s in if let first = s.first { link = first; pair(first) } }
@@ -160,6 +170,7 @@ struct PairPanel: View {
                 let paired = fleet.hub(tv.id) != nil
                 let linked = !paired && fleet.tvs.contains { $0.id == tv.id && !$0.isUnpaired }
                 Button {
+                    guard !busy else { return }
                     picked = tv
                 } label: {
                     HStack {
@@ -177,7 +188,11 @@ struct PairPanel: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                #if os(tvOS)
+                .disabled(paired)
+                #else
                 .disabled(paired || busy)
+                #endif
             }
             if busy { ProgressView("Pairing…") }
         }

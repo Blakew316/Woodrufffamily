@@ -320,10 +320,18 @@ struct WoodruffApp: App {
                     }
                     if url.scheme == "woodruff" && url.host == "remote" {
                         // woodruff://remote?tv=… (the TVs & Cameras widget): the remote on that TV.
-                        if let id = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "tv" })?.value,
-                           fleet.tv(id) != nil {
-                            fleet.remoteAll = false
-                            fleet.selectedID = id
+                        if let id = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "tv" })?.value {
+                            if fleet.tv(id) != nil {
+                                fleet.remoteAll = false
+                                fleet.selectedID = id
+                            } else if fleet.refreshedAt == nil {
+                                // The link opened the app and no TV has answered yet: a TV linked through another
+                                // isn't in the list until that one answers. The remote goes to it the moment it is.
+                                Task { @MainActor in
+                                    for _ in 0..<100 where fleet.tv(id) == nil { try? await Task.sleep(nanoseconds: 50_000_000) }
+                                    if fleet.tv(id) != nil { fleet.remoteAll = false; fleet.selectedID = id }
+                                }
+                            }
                         }
                         #if os(macOS)
                         fleet.remotePanel = true
@@ -337,7 +345,16 @@ struct WoodruffApp: App {
                     }
                 }
                 .onContinueUserActivity("com.woodruff.family.remote") { a in
-                    if let id = a.userInfo?["tv"] as? String, fleet.tv(id) != nil { fleet.remoteAll = false; fleet.selectedID = id }
+                    if let id = a.userInfo?["tv"] as? String {
+                        if fleet.tv(id) != nil { fleet.remoteAll = false; fleet.selectedID = id }
+                        // (As for the link above: not listed yet when this opened the app.)
+                        else if fleet.refreshedAt == nil {
+                            Task { @MainActor in
+                                for _ in 0..<100 where fleet.tv(id) == nil { try? await Task.sleep(nanoseconds: 50_000_000) }
+                                if fleet.tv(id) != nil { fleet.remoteAll = false; fleet.selectedID = id }
+                            }
+                        }
+                    }
                     #if os(macOS)
                     MainWindowOpener.front()
                     fleet.remotePanel = true
@@ -1088,6 +1105,11 @@ struct MacRoot: View {
             searching = true
             searchFocused = true
         }
+        // A kept section chosen in View (⌘1–3) while its own first page is already the one showing: it starts over,
+        // as it does picked again in the toolbar (`go`).
+        .onChange(of: bar.startsOver) { _, _ in
+            if Self.keptSections.contains(section), showing(section) { fresh[section, default: 0] += 1 }
+        }
         // (Control Center and the widgets follow the TVs from the menu bar's icon, `MenuBarIcon`: from here they
         // stopped with the window, and the app runs on in the menu bar once it's closed.)
         .onAppear { SmartHome.shared.onChange = { WidgetSync.update(fleet) } }
@@ -1313,7 +1335,11 @@ struct MacRoot: View {
             Button("Done") { layout.stopArranging() }
                 .buttonStyle(.glassProminent)
         } else {
-            Button("Edit Home") { layout.startArranging() }
+            // On a tab with nothing to arrange (All Devices, or the sections by kind): Rooms & Sections, which is
+            // what its tiles' own menus offer there. (It went into arranging, with nothing to arrange.)
+            Button("Edit Home") {
+                if layout.canArrange { layout.startArranging() } else { layout.editing = true }
+            }
         }
     }
 
@@ -1619,6 +1645,8 @@ enum MacSettingsPage: String, CaseIterable, Identifiable {
 struct MacSettingsView: View {
     @Environment(Fleet.self) private var fleet
     @AppStorage("mac.settingsPage") private var picked = "TVs"
+    /// The TV whose alert was just clicked (`NotificationHandler`): TVs is the page picked, and this is emptied.
+    @AppStorage("settingsTV") private var alertTV = ""
     /// The pages links inside the right side showed (not ones in the list), each over the one it was opened from:
     /// until Back, or something in the list, is clicked.
     @State private var opened: [Opened] = []
@@ -1645,7 +1673,8 @@ struct MacSettingsView: View {
     /// A page a link inside the right side showed.
     struct Opened: Identifiable {
         let id = UUID()
-        let title: String
+        /// The heading over it: changed when what the page is about is renamed on it.
+        var title: String
         let view: AnyView
     }
 
@@ -1663,6 +1692,12 @@ struct MacSettingsView: View {
     /// meanwhile).
     private func close(_ id: UUID) {
         if let i = opened.firstIndex(where: { $0.id == id }) { opened.removeSubrange(i...) }
+    }
+
+    /// What a page is about has a new name (a light renamed on its own page): the heading over it says that one. It
+    /// kept the name the page was opened with until Back.
+    private func retitle(_ id: UUID, _ title: String) {
+        if let i = opened.firstIndex(where: { $0.id == id }), opened[i].title != title { opened[i].title = title }
     }
 
 
@@ -1735,14 +1770,17 @@ struct MacSettingsView: View {
         let groups = self.groups
         let all = groups.flatMap { $0 }
         let current = all.first { $0.id == picked } ?? all.first { $0.id == "TVs" }
+        // A page opening over the one it's on.
+        let openOver: (String, AnyView) -> Void = { title, view in
+            // A page that stays under it (Send) lets go of a field being typed in: nothing typed goes on into a
+            // field that's out of sight. (Only a text field: the remote's panel keeps the keyboard.)
+            if let w = MainWindow.current, w.firstResponder is NSText { _ = w.makeFirstResponder(nil) }
+            opened.append(Opened(title: title, view: view))
+        }
         // A link inside a page: to a page in the list, that one is picked there; any other opens over the page it's on.
+        // (A row with a name someone gave it, a scene's or a light's, always opens its own page: `openOver`.)
         let push: (String, AnyView) -> Void = { title, view in
-            if all.contains(where: { $0.id == title }) { opened = []; picked = title } else {
-                // A page that stays under it (Send) lets go of a field being typed in: nothing typed goes on into a
-                // field that's out of sight. (Only a text field: the remote's panel keeps the keyboard.)
-                if let w = MainWindow.current, w.firstResponder is NSText { _ = w.makeFirstResponder(nil) }
-                opened.append(Opened(title: title, view: view))
-            }
+            if all.contains(where: { $0.id == title }) { opened = []; picked = title } else { openOver(title, view) }
         }
         HStack(alignment: .top, spacing: 18) {
             // The list, as the Mac's own sidebar: one row is always picked (a click on the empty space under the
@@ -1794,7 +1832,7 @@ struct MacSettingsView: View {
                     // The pages opened from it, each over the one before: the one on top shows. Each can close itself.
                     ForEach(opened) { page in
                         page.view
-                            .environment(\.macPanePush, MacPanePush(push: push, pop: { close(page.id) }))
+                            .environment(\.macPanePush, MacPanePush(push: push, open: openOver, pop: { close(page.id) }, retitle: { retitle(page.id, $0) }))
                             .modifier(PaneLayer(onTop: page.id == opened.last?.id))
                     }
                 }
@@ -1811,7 +1849,7 @@ struct MacSettingsView: View {
             .modifier(SettingsPanel())
             .padding(.trailing, 18).padding(.vertical, 6)
             // (The page picked in the list has no page under it to go back to.)
-            .environment(\.macPanePush, MacPanePush(push: push, pop: {}))
+            .environment(\.macPanePush, MacPanePush(push: push, open: openOver, pop: {}))
             .environment(\.macPageTitle, current?.id ?? "Settings")
             // The page picked fades in over the last one (the list lights its own row).
             .animation(.smooth(duration: 0.2), value: picked)
@@ -1823,6 +1861,14 @@ struct MacSettingsView: View {
                 attention = now
                 if !now && picked == "Needs Attention" { picked = "TVs" }
             }
+        }
+        // A clicked TV alert (or its View TV) shows TVs, where that TV and how it is are: Settings opened on whichever
+        // page was picked last. (As Settings first shows too: the click may have opened the window.)
+        .onChange(of: alertTV, initial: true) { _, id in
+            guard !id.isEmpty else { return }
+            alertTV = ""
+            if !opened.isEmpty { opened = [] }
+            if picked != "TVs" { picked = "TVs" }
         }
         // The toolbar's Back and View > Back (⌘[) go back a page here while one is open over the page picked. Said
         // again each time a page opens or closes, not only as Settings appears: Settings clicked again while it shows

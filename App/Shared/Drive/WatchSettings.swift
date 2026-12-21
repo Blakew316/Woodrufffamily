@@ -311,12 +311,15 @@ struct WatchSettingsView: View {
     private func signIn() async {
         busy = true; message = nil
         defer { busy = false }
+        // Sign In Again renews a sign-in already kept here: the Library choice stays as it was. Only a first sign-in
+        // turns it to Google Drive (a renewal turned a family on TV over to Drive too: the choice travels).
+        let renewing = signedIn
         do {
             let attempt = try GoogleDrive.begin()
             let callback = try await webAuth.authenticate(using: attempt.url, callbackURLScheme: "woodruff")
             try await GoogleDrive.finish(attempt, callback: callback)
             refreshState()
-            source = "drive"
+            if !renewing { source = "drive" }
             await library.refresh(force: true)
         } catch let e as ASWebAuthenticationSessionError where e.code == .canceledLogin {
             // Closed without signing in.

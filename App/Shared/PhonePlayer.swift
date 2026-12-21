@@ -2316,8 +2316,8 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
     /// The film has closed (by someone, or in its small window): its sound is switched off, and the app whose sound
     /// it stopped (a podcast, music) is told it may play again. Left on, that sound stayed stopped until it was
     /// started by hand. Not while another film has opened meanwhile (its note, `PlayCrumb`, is there) or a camera's
-    /// sound plays.
-    private static func letSoundGo() {
+    /// sound plays. (The app's own player's close on the iPhone does the same: `PhoneOwnPlayer.present`.)
+    static func letSoundGo() {
         soundQueue.async {
             guard UserDefaults.standard.object(forKey: "playing.crumb") == nil else { return }
             #if os(iOS)

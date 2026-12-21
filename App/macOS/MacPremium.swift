@@ -153,9 +153,21 @@ final class NowPlayingBridge {
         c.pauseCommand.isEnabled = false
         c.skipBackwardCommand.preferredIntervals = [10]
         c.skipForwardCommand.preferredIntervals = [30]
-        c.skipBackwardCommand.addTarget { _ in self.media("back10"); return .success }
-        c.skipForwardCommand.addTarget { _ in self.media("fwd30"); return .success }
-        c.nextTrackCommand.addTarget { _ in self.media("next"); return .success }
+        // With a film open on this Mac these are that film's, as play and pause are, and the TV is left alone: they
+        // skipped the TV while the Mac's film stayed where it was. The film steps as far as Control Center's buttons
+        // say. (Apple's player has no step to ask for, and Next means nothing to a film here: nothing is done.)
+        c.skipBackwardCommand.addTarget { _ in
+            if MacOwnPlayer.shared.isOpen || MacPlayer.shared.isOpen { return MacOwnPlayer.shared.step(-10) ? .success : .commandFailed }
+            self.media("back10"); return .success
+        }
+        c.skipForwardCommand.addTarget { _ in
+            if MacOwnPlayer.shared.isOpen || MacPlayer.shared.isOpen { return MacOwnPlayer.shared.step(30) ? .success : .commandFailed }
+            self.media("fwd30"); return .success
+        }
+        c.nextTrackCommand.addTarget { _ in
+            if MacOwnPlayer.shared.isOpen || MacPlayer.shared.isOpen { return .commandFailed }
+            self.media("next"); return .success
+        }
     }
 
     func update(_ fleet: Fleet) {
@@ -228,6 +240,13 @@ final class NowPlayingBridge {
                 MPNowPlayingInfoCenter.default().nowPlayingInfo = cur
             }
         }
+    }
+
+    /// Something else had Control Center's Now Playing and has emptied it (a film closing in the app's own player):
+    /// the TV's is given again as it stands. `update` alone wouldn't: to it, nothing has changed since its last write.
+    func giveAgain() {
+        shown = nil
+        update(Fleet.shared)
     }
 
     private func media(_ a: String) {

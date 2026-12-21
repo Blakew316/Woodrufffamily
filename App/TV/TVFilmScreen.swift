@@ -181,6 +181,10 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
     private enum Panel { case info, chapters }
     private var panel: UIView?
     private var panelKind: Panel?
+    /// Info's From Beginning, and the unseen strip under it that carries the focus between it and the pills
+    /// (`infoPanel`).
+    private weak var infoFrom: UIButton?
+    private weak var infoGuide: UIFocusGuide?
 
     private var shownControls = false
     /// The controls (or a panel) are up: what Apple's renderer counts meanwhile isn't the picture alone.
@@ -682,7 +686,9 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
     private func layoutWords() {
         let w = view.bounds.width, h = view.bounds.height
         let size = words.sizeThatFits(CGSize(width: w - 400, height: 400))
-        let bottom = shownControls || panel != nil ? h - 360 : h - 80
+        var bottom = shownControls || panel != nil ? h - 360 : h - 80
+        // Clear of an open panel's top as well: Info stands taller than the controls, and the words lay behind it.
+        if let panel { bottom = min(bottom, panel.frame.minY - 16) }
         words.frame = CGRect(x: (w - size.width) / 2, y: bottom - size.height, width: size.width, height: size.height)
     }
 
@@ -773,6 +779,11 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
     override func didUpdateFocus(in context: UIFocusUpdateContext, with coordinator: UIFocusAnimationCoordinator) {
         super.didUpdateFocus(in: context, with: coordinator)
         if shownControls { restartHiding() }
+        // Info's unseen strip leads down to the Info pill from From Beginning, and back up to it from the pills.
+        if let guide = infoGuide, let from = infoFrom {
+            let onward: UIView = context.nextFocusedView === from ? info! : from
+            guide.preferredFocusEnvironments = [onward]
+        }
     }
 
     // MARK: The remote
@@ -790,12 +801,12 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
                     mine = true
                 }
             case .leftArrow:
-                if barFocused {
+                if barFocused || barFromNext() {
                     skip(-10)
                     mine = true
                 }
             case .rightArrow:
-                if barFocused {
+                if barFocused || barFromNext() {
                     skip(10)
                     mine = true
                 }
@@ -804,12 +815,26 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
                 if barFocused, !shownControls {
                     showControls()
                     mine = true
+                } else if barFromNext() {
+                    mine = true
                 }
             default:
                 break
             }
         }
         if !mine { super.pressesBegan(presses, with: event) }
+    }
+
+    /// Next Episode has the focus with the controls out of sight, where nothing is beside it or under it (left, right
+    /// and down did nothing): an arrow brings the controls with the focus on the bar, and then does what it does on
+    /// the bar. The focus goes back to Next Episode as the controls go away (`hideControls`), so one click still
+    /// starts it.
+    private func barFromNext() -> Bool {
+        guard nextEpisode.isFocused, !shownControls else { return false }
+        // (The controls first: the bar may lie behind the picture while they're out of sight.)
+        showControls()
+        focus(bar)
+        return true
     }
 
     private func playPause() {
@@ -939,7 +964,7 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
 
     private func fromBeginning() {
         guard let player else { return }
-        closePanel()
+        closePanel(toBar: true)
         go(0)
         // (Held for the TV's picture mode: it plays from the beginning once that's over, not on the dark screen.)
         if holding { pausedInHold = false } else { player.play() }
@@ -1145,12 +1170,18 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
         if let first = made.viewWithTag(1) { focus(first) }
     }
 
-    private func closePanel() {
+    /// Info or Chapters goes away. The focus goes back to the pill that opened it; to the bar ([toBar]) after a
+    /// choice made in it (a chapter, From Beginning), so the next click plays or stops the film rather than open it
+    /// again.
+    private func closePanel(toBar: Bool = false) {
         guard let old = panel else { return }
-        let back: UIView = panelKind == .chapters ? chapters! : info!
+        var back: UIView = panelKind == .chapters ? chapters! : info!
+        if toBar { back = bar }
         panel = nil
         panelKind = nil
         bar.isHidden = false
+        // (Info's unseen strip stops now, not once Info has faded: the bar is what's above the pills again.)
+        infoGuide?.isEnabled = false
         focus(back)
         UIView.animate(withDuration: 0.2, animations: {
             old.alpha = 0
@@ -1218,6 +1249,20 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
         let fromWidth = ceil(from.intrinsicContentSize.width)
         from.frame = CGRect(x: x, y: 340 - 40 - 60, width: fromWidth, height: 60)
         inside.addSubview(from)
+        // Nothing lies straight under From Beginning (the pills are far to its left, and the bar is hidden): an
+        // unseen strip along the panel's bottom edge takes Down from it to the Info pill, and Up from the pills back
+        // to it (`didUpdateFocus` turns it round as the focus moves).
+        let guide = UIFocusGuide()
+        inside.addLayoutGuide(guide)
+        NSLayoutConstraint.activate([
+            guide.leadingAnchor.constraint(equalTo: inside.leadingAnchor),
+            guide.trailingAnchor.constraint(equalTo: inside.trailingAnchor),
+            guide.bottomAnchor.constraint(equalTo: inside.bottomAnchor),
+            guide.heightAnchor.constraint(equalToConstant: 40),
+        ])
+        guide.preferredFocusEnvironments = [from]
+        infoFrom = from
+        infoGuide = guide
         if let text = card.story, !text.isEmpty {
             let story = UILabel()
             story.text = text
@@ -1258,7 +1303,7 @@ final class FilmScreen: UIViewController, UIGestureRecognizerDelegate {
             tile.contentHorizontalAlignment = .leading
             tile.tag = i == playing ? 1 : 0
             tile.addAction(UIAction { [weak self] _ in
-                self?.closePanel()
+                self?.closePanel(toBar: true)
                 self?.go(chapter.start)
                 self?.showControls()
             }, for: .primaryActionTriggered)

@@ -121,6 +121,11 @@ struct HomeView: View {
                          roomDevices: itemsByRoom(devices) { roomOf[$0.id] })
         #endif
         let room = c.room
+        #if !os(tvOS)
+        // Whether this tab has tiles to arrange: Favorites, a room, or the rooms one under the other. All Devices has
+        // none, nor the sections by kind without Favorites over them (`HomeLayout.canArrange`).
+        let canArrange = room != allDevicesKey && (!room.isEmpty || layout.groupByRoom || !layout.favorites.isEmpty)
+        #endif
         @Bindable var scroller = scroller
         ScrollView {
             VStack(alignment: .leading, spacing: 30) {
@@ -235,12 +240,13 @@ struct HomeView: View {
             // Fills the window: tiles reflow as it's resized (no fixed width on the Mac).
             .frame(maxWidth: .infinity, alignment: .leading)
             .frame(maxWidth: .infinity)
-            // Like the Home Screen: press and hold an empty spot to arrange the tiles; tap one to finish.
+            // Like the Home Screen: press and hold an empty spot to arrange the tiles; tap one to finish. (While
+            // arranging only the press and hold rests: `.none` on it would rest the tap inside it too.)
             .background {
                 Color.clear
                     .contentShape(Rectangle())
                     .gesture(TapGesture().onEnded { layout.stopArranging() }, including: arranging ? .all : .none)
-                    .gesture(LongPressGesture(minimumDuration: 0.5).onEnded { _ in startArranging() }, including: arranging ? .none : .all)
+                    .gesture(LongPressGesture(minimumDuration: 0.5).onEnded { _ in startArranging() }, including: arranging ? .subviews : .all)
             }
         }
         #if os(tvOS)
@@ -345,6 +351,11 @@ struct HomeView: View {
             layout.takeTVHome(cameras: NestCameras.shared.cameras.map(\.id))
             #endif
         }
+        #if !os(tvOS)
+        // Edit Home and the press and hold on an empty spot go by it: on a tab with nothing to arrange they only hid
+        // the scenes and stopped the tiles answering until Done was pressed.
+        .onChange(of: canArrange, initial: true) { _, can in layout.canArrange = can }
+        #endif
         // Leaving Home (another tab, another page) finishes arranging.
         .onDisappear { layout.stopArranging() }
     }
@@ -424,15 +435,16 @@ struct HomeView: View {
         }
         let cams = byID(NestCameras.shared.cameras), tvs = byID(fleet.tvs)
         let speakers = byID(h.speakers), lights = byID(h.lights), devices = byID(c.devices)
-        var cameraTiles: [HomeTile] = [], tvTiles: [HomeTile] = [], small: [HomeTile] = []
-        for id in layout.favorites {
-            if let cam = cams[id] { cameraTiles.append(.camera(cam)) }
-            else if let t = tvs[id] { tvTiles.append(.tv(t)) }
-            else if let r = speakers[id] { small.append(.speaker(r)) }
-            else if let l = lights[id] { small.append(.light(l)) }
-            else if let d = devices[id] { small.append(.device(d)) }
+        var out: [HomeTile] = []
+        // The order is the layout's own, the one Rooms & Sections lists them in too.
+        for id in layout.favoritesByKind(isCamera: { cams[$0] != nil }, isTV: { tvs[$0] != nil }) {
+            if let cam = cams[id] { out.append(.camera(cam)) }
+            else if let t = tvs[id] { out.append(.tv(t)) }
+            else if let r = speakers[id] { out.append(.speaker(r)) }
+            else if let l = lights[id] { out.append(.light(l)) }
+            else if let d = devices[id] { out.append(.device(d)) }
         }
-        return cameraTiles + tvTiles + small
+        return out
     }
 
     /// Everything in room [r] Home shows: its cameras, TVs, speakers, lights and devices (not ones hidden, nor kinds
@@ -594,7 +606,8 @@ struct HomeView: View {
     #endif
 
     private func startArranging() {
-        guard !layout.arranging else { return }
+        // (Nor on a tab with nothing to arrange: no buzz for a hold that starts nothing.)
+        guard !layout.arranging, layout.canArrange else { return }
         layout.startArranging()
         #if os(iOS) || os(tvOS)
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()

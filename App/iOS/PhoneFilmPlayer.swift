@@ -244,6 +244,9 @@ final class PhoneOwnPlayer {
         screen.onGone = { [weak self, weak screen] in
             guard let self, let screen, self.screen === screen else { return }
             self.finish()
+            // Closed by someone, at its end, or from what was said over it (not handed on: `closeForAnother`): the
+            // app whose sound it stopped (a podcast, music) may play again, as after Apple's player's close.
+            NativePlayer.letSoundGo()
         }
         screen.onPictureClosed = { [weak self, weak screen] in
             guard let self, let screen, self.screen === screen else { return }
@@ -487,8 +490,12 @@ final class PhoneOwnPlayer {
             if !away { player.renewPicture() }
         }
         if away, state == .playing || state == .waiting { player.pause() }
-        // The screen stays on while the film plays (this player's picture doesn't hold it on by itself).
-        UIApplication.shared.isIdleTimerDisabled = state == .playing || state == .waiting
+        // The screen stays on while the film plays (this player's picture doesn't hold it on by itself). (Not said of
+        // an ended film waiting under something up over it, below: a camera there holds the screen on itself, and
+        // this let it go again every second.)
+        if state != .ended || screen.presentedViewController == nil {
+            UIApplication.shared.isIdleTimerDisabled = state == .playing || state == .waiting
+        }
         if state != lastState {
             if lastState == .paused, state == .playing || state == .waiting { PhoneOwnPlayer.wakeSound() }
             lastState = state
@@ -502,7 +509,12 @@ final class PhoneOwnPlayer {
         if state == .ended {
             // Played to its end: closed, where it got to kept (a film that got to its end is marked watched by that).
             report()
-            if screen.presentingViewController != nil, !screen.isBeingDismissed { screen.dismiss(animated: true) }
+            // (Not from under something up over it, a camera opened from an alert: a screen asked to close while it
+            // presents something lets go of that first, and the camera being watched went. It closes at the look
+            // after that has gone.)
+            if screen.presentingViewController != nil, !screen.isBeingDismissed, screen.presentedViewController == nil {
+                screen.dismiss(animated: true)
+            }
             return
         }
         // The film Google sends must be the one the kept index was read from: a file saved over in Drive under the
@@ -804,8 +816,22 @@ final class PhoneOwnPlayer {
             }
         }
         on(center.changePlaybackPositionCommand) { player, event in
-            if let to = (event as? MPChangePlaybackPositionCommandEvent)?.positionTime { player.seek(to: to) }
+            guard let to = (event as? MPChangePlaybackPositionCommandEvent)?.positionTime else { return }
+            // (Not into the film's last seconds, as with the screen's own bar: `PhoneFilmScreen.scrubEnded`. Dragged
+            // to its end on the Lock Screen, the film ended at once, closed, and was marked watched.)
+            let length = player.length
+            player.seek(to: length > 20 ? min(to, length - 10) : to)
         }
+        // A keyboard's next and previous keys, an AirPod pressed twice or three times, and the Lock Screen's two
+        // buttons beside Play (they come as the next and the previous track): ten seconds on or back, as the screen's
+        // own two buttons go (`PhoneFilmScreen.step`). Nothing heard them, and the keys did nothing.
+        func skip(_ player: FilmPlayer, _ seconds: Double) {
+            let length = player.length
+            let to = max(0, player.time + seconds)
+            player.seek(to: length > 0 ? min(to, max(0, length - 1)) : to)
+        }
+        on(center.nextTrackCommand) { player, _ in skip(player, 10) }
+        on(center.previousTrackCommand) { player, _ in skip(player, -10) }
     }
 
     private func commandsOff() {
@@ -830,11 +856,19 @@ final class PhoneOwnPlayer {
         guard current != nil else { return }
         report()
         if begun { notePlayback() }
+        // Closed with the app away (it played to its end in its small window over another app).
+        let away = UIApplication.shared.applicationState != .active
         // Queued, not waited for: the page the film closes back to froze while the whole library was written.
-        DriveLibrary.shared.flush(wait: false)
+        if !away { DriveLibrary.shared.flush(wait: false) }
         // Watch shows where it was left off at once.
         DriveLibrary.shared.playStopped(handedOn: handedOn)
-        Task { await DriveLibrary.shared.sync() }
+        if away {
+            // Shared with the system holding the app open until that's done, as Apple's player's close does
+            // (`NativePlayer.finish`): left to a plain sync, the app could be suspended part-way through it.
+            PhonePlayback.shareAsPutAway()
+        } else {
+            Task { await DriveLibrary.shared.sync() }
+        }
         ticker?.invalidate()
         ticker = nil
         opening?.cancel()
@@ -1238,6 +1272,10 @@ final class PhoneFilmScreen: UIViewController {
             // Stopped without anyone touching the screen (the iPad locked, headphones pulled out, a call): its controls
             // show, and stay while it's stopped. A still picture with nothing over it looked like a film that had frozen.
             if !playing, shown, controls.alpha == 0, state == .paused { showControls(true) }
+            // Playing again without anyone touching the screen (Siri or a call over, Play on headphones or in its
+            // small window): the controls go by themselves again. Their one timer had run out while it was stopped,
+            // and they stayed over the picture until a tap.
+            if playing, controls.alpha > 0 { hideSoon() }
         }
         let length = player.length
         guard !scrubbing else { return }
@@ -1320,8 +1358,14 @@ final class PhoneFilmScreen: UIViewController {
         hider?.invalidate()
         hider = Timer.scheduledTimer(withTimeInterval: 4, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, let player = self.player, player.state == .playing, !self.scrubbing,
-                      self.tracksButton.isHeld == false else { return }
+                guard let self, let player = self.player else { return }
+                // Still waiting (after a skip, or on the way back to the app): looked at again four seconds on.
+                // Left at that, nothing hid them once it played.
+                if player.state == .waiting {
+                    self.hideSoon()
+                    return
+                }
+                guard player.state == .playing, !self.scrubbing, self.tracksButton.isHeld == false else { return }
                 self.showControls(false)
             }
         }

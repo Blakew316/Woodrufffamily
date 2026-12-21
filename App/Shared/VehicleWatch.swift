@@ -462,11 +462,21 @@ struct VehicleAlertsSection: View {
                 Toggle(cam.name, isOn: Binding(
                     get: { watched.contains(cam.id) },
                     set: { on in
-                        if on { watched.insert(cam.id) } else { watched.remove(cam.id) }
-                        watch.watched = watched
+                        // From what's kept now, not this page's copy: a camera chosen on another Mac stays chosen.
+                        var now = watch.watched
+                        if on { now.insert(cam.id) } else { now.remove(cam.id) }
+                        watch.watched = now
+                        watched = now
                     }))
             }
             Toggle("Test Mode", isOn: $testMode).onChange(of: testMode) { _, v in watch.testMode = v }
+                // Both travel between the Macs: a switch changed on another one shows here while this is open.
+                // (Listened for on this row, which is always there: on the section, the form could take it all for
+                // one row.)
+                .onReceive(NotificationCenter.default.publisher(for: .woodruffSettingsSynced)) { _ in
+                    watched = watch.watched
+                    if testMode != watch.testMode { testMode = watch.testMode }
+                }
             if VehicleWatch.watchesHere, !watched.isEmpty {
                 switch detector.state {
                 case .getting: Text("Getting Apple's vehicle detector (62 MB, once).").foregroundStyle(.secondary)

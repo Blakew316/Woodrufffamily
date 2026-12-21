@@ -195,11 +195,18 @@ struct ArtBackdrop: View {
     /// Apple TV: the page is one of Settings' (`TVSettingsPage`), at the right of the screen over Settings' own
     /// backdrop. This one would only cover that side, as a dark slab beside the page's name.
     @Environment(\.tvSettingsPage) private var inSettings
+    #elseif os(macOS)
+    /// Mac: the page is in Settings' right-hand side, beside its list and under the page's name. The art is drawn
+    /// larger than the page, and nothing there cut it off: it lay over the list and the name.
+    @Environment(\.macPanePush) private var pane
     #endif
 
     var body: some View {
         #if os(tvOS)
         if !inSettings { art }
+        #elseif os(macOS)
+        // In Settings, cut at the page's own edge; anywhere else, as it was.
+        if pane != nil { art.clipped() } else { art }
         #else
         art
         #endif
@@ -533,6 +540,9 @@ struct GroupCard: View {
 
 struct NameRoomCard: View {
     @Environment(Fleet.self) private var fleet
+    #if os(macOS)
+    @Environment(\.macPanePush) private var panePush
+    #endif
     var id: String
     var current: String
     var original: String?
@@ -574,9 +584,17 @@ struct NameRoomCard: View {
             }
         }
         .onAppear { name = current }
+        #if os(macOS)
+        // In Mac Settings the heading over this page is the name it was opened with: it follows a new one.
+        .onChange(of: current) { _, now in panePush?.retitle(now) }
+        #endif
         .alert("New Room", isPresented: $addingRoom) {
             TextField("Room Name", text: $newRoom)
-            Button("Add") { home.setRoom(id, newRoom); newRoom = "" }
+            Button("Add") {
+                // With no name typed nothing changes: an empty one took it out of the room it was in.
+                if !newRoom.trimmingCharacters(in: .whitespaces).isEmpty { home.setRoom(id, newRoom) }
+                newRoom = ""
+            }
             Button("Cancel", role: .cancel) { newRoom = "" }
         }
     }

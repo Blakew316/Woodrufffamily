@@ -587,7 +587,9 @@ struct WifiView: View {
 
     var body: some View {
         Form {
-            if deco.connected {
+            // While a sign-in is being tried its password is already kept: the form and its spinner stay until the
+            // Deco has answered, not the connected page with nothing in it.
+            if deco.connected && !deco.busy {
                 Section {
                     LabeledContent("Internet", value: deco.internetUp == false ? "Down" : deco.internetUp == true ? "Online" : "—")
                     if let u = deco.updated { LabeledContent("Updated") { Text(u, style: .relative) } }

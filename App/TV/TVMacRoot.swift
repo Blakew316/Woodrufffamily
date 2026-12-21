@@ -119,7 +119,16 @@ struct TVMacRoot: View {
         // A photo chosen on the Top Shelf (woodruff://home): the app opens on Home, whichever page it was left on.
         // (Nothing took the link, so it opened wherever that was.)
         .onOpenURL { url in
-            if url.scheme == "woodruff" && url.host == "home" { tab = "home" }
+            guard url.scheme == "woodruff" && url.host == "home" else { return }
+            // A film is open: it's shown over the topmost page, so closing a title's page under it would take the
+            // film down too. Only the page under them changes, as it did.
+            if NativePlayer.shared.isOpen { tab = "home"; return }
+            // A title's page is over the pages, not one of them: it stayed up over Home (and was kept for the next
+            // launch). Search's closes here; Movies', TV Shows' and a See All's are closed by the page that opened
+            // each (`TVHomeAsked`). Home a turn after, so that page hears while it's still the one chosen.
+            searchTitle = nil
+            TVHomeAsked.shared.ask()
+            Task { @MainActor in tab = "home" }
         }
         .onAppear {
             // The screenshot run (-tvTab movies) opens a given page ("watch" is the library last opened).
@@ -142,6 +151,17 @@ struct TVMacRoot: View {
         }
         .background { HomeBackdrop() }
     }
+}
+
+/// Home asked for from outside the app (a photo on the Top Shelf, `TVMacRoot`): each page that has a title's page
+/// open over it hears, and closes it. (The page's own state is what holds it open, which nothing else can reach.)
+@Observable @MainActor
+final class TVHomeAsked {
+    static let shared = TVHomeAsked()
+    /// One more each time it's asked.
+    private(set) var count = 0
+
+    func ask() { count += 1 }
 }
 
 /// Home's banner on Apple TV, across the whole top of the screen as the TV app's own: the greeting floating in the

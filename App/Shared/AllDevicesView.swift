@@ -25,6 +25,11 @@ struct AllDevicesView: View {
     /// The Mac: the page this is on (Back from a TV's page opened here says its name).
     @Environment(\.macPageTitle) private var pageTitle
     #endif
+    #if os(iOS)
+    /// The tab the app is on (`RootView` keeps it under the same name): a TV's page open here closes as Remote is
+    /// chosen.
+    @AppStorage("section") private var shownTab = AppSection.home.rawValue
+    #endif
 
     /// The family's rooms first, in this order and spelled like this; any other room after them, by name.
     static let order = ["Master Bedroom", "Living Room", "Haley's Sewing Room", "Elliott's Room", "Kyler's Room", "Kitchen", "Laundry Room"]
@@ -170,6 +175,11 @@ struct AllDevicesView: View {
                 // open, so the key seemed to do nothing).
                 .sheetBanner()
         }
+        #endif
+        #if os(iOS)
+        // "Open the Remote" on a TV's page chooses the Remote tab: the page, a sheet over this one, closes with it.
+        // (It stayed up over the tab that had changed under it, so the button seemed to do nothing.)
+        .onChange(of: shownTab) { _, now in if now == AppSection.remote.rawValue { openTV = nil } }
         #endif
         .confirmationDialog("Unlock \(confirmUnlock?.name ?? "")?", isPresented: Binding(get: { confirmUnlock != nil }, set: { if !$0 { confirmUnlock = nil } }), titleVisibility: .visible) {
             Button("Unlock") { if let d = confirmUnlock { store.send(d, .lock(false)) }; confirmUnlock = nil }

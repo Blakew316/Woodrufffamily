@@ -277,6 +277,8 @@ struct SendView: View {
         let pin = to.pin
         sending = true
         Task {
+            // "Everyone" means the family's phones too: they're read now when the TV didn't answer as the page opened.
+            if to.allTVs { await loadPhones() }
             do {
                 let r = try await c.announce(title: title, body: body, tv: anyTV, tvs: tvList, phones: Array(to.phones), allPhones: false, from: fleet.phone.name, pin: pin)
                 message = ""
@@ -325,7 +327,8 @@ struct SendToView: View {
             Section {
                 Toggle(isOn: $to.allTVs) { IconRow(symbol: "tv.fill", color: .blue, title: "All TVs") }
                 if !to.allTVs {
-                    ForEach(fleet.tvs) { tv in
+                    // Only the TVs a message can reach: one just found on the Wi‑Fi isn't known to the TV sending it.
+                    ForEach(fleet.tvs.filter { !$0.isUnpaired }) { tv in
                         Toggle(isOn: Binding(get: { to.tvs.contains(tv.id) }, set: { if $0 { to.tvs.insert(tv.id) } else { to.tvs.remove(tv.id) } })) {
                             IconRow(symbol: "tv.fill", color: tv.online ? .blue : .gray, title: tv.name, subtitle: tv.online ? nil : "Off")
                         }
@@ -921,6 +924,9 @@ struct FilesView: View {
                 // A view option changed meanwhile: sorted again as it is now.
                 if options != (sort, show, showHidden) { all = arranged(l) }
                 path = p
+                // Another folder: what was typed in Search was for the one left (as Files and Finder do). The same
+                // folder read again keeps it.
+                if let was = listing?.path, was != l.path { filter = "" }
                 let list = searched(all)
                 withAnimation(.snappy) {
                     listing = l

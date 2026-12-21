@@ -100,7 +100,15 @@ enum SceneRunner {
     /// Runs the scene with [id] (Control Center's buttons). What didn't work; empty when everything did.
     @discardableResult
     static func run(id: String) async -> [String] {
-        guard let s = SceneStore.shared.scene(id) else { return ["That scene isn’t here any more."] }
+        let store = SceneStore.shared
+        var found = store.scene(id)
+        // Control Center's two buttons and the widget's carry the built-in ids. One of those scenes deleted and made
+        // again has an id of its own: the scene of the button's name is the one run.
+        let builtIn: [String: String] = [HomeScene.movieNight: "Movie Night", HomeScene.bedtime: "Bedtime"]
+        if found == nil, let name = builtIn[id] {
+            found = store.scenes.first(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame })
+        }
+        guard let s = found else { return ["That scene isn’t here any more."] }
         return await run(s)
     }
 
@@ -336,7 +344,7 @@ struct ScenesSettingsView: View {
         Form {
             Section {
                 ForEach(store.scenes) { s in
-                    PageLink(s.name) { SceneEditor(scene: s, isNew: false) } label: {
+                    PageLink(s.name, named: true) { SceneEditor(scene: s, isNew: false) } label: {
                         IconRow(symbol: "", color: .clear, title: s.name, value: SceneSummary.text(s))
                     }
                 }
@@ -461,6 +469,11 @@ struct SceneEditor: View {
         }
         .onChange(of: scene) { _, now in
             if !isNew, !now.name.trimmingCharacters(in: .whitespaces).isEmpty { store.save(trimmed) }
+            #if os(macOS)
+            // In Mac Settings the heading over this page is the scene's name as it was when opened: it follows the
+            // name as it's typed, as the title does on iPhone.
+            if !isNew { panePush?.retitle(now.name.isEmpty ? "Scene" : now.name) }
+            #endif
         }
     }
 

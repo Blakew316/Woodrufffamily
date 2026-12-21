@@ -20,6 +20,9 @@ final class LiveActivitySync {
     /// The title whose picture was last asked for, and when (asked again after a while: the library may only then
     /// have found it).
     private var askedPicture: (title: String, at: Date)?
+    /// A paused title, on its TV, whose card had a button pressed once the pause had gone on too long to count as
+    /// playing: the card is kept for it while it's still live (see `sync`).
+    private var held: (tvID: String, title: String)?
 
     /// The Live Activity this app started and hasn't ended itself, with its TV and title. One that's gone though it
     /// wasn't ended here was swiped off the Lock Screen (or ended by the system). Both kept on this device (they don't
@@ -63,9 +66,9 @@ final class LiveActivitySync {
 
     /// `sync`, then waits until the Live Activity has the update (a Lock Screen button runs while the app is in the
     /// background, and the app may sleep again as soon as it returns). The TVs have just been asked, so nothing to show
-    /// ends it at once.
+    /// ends it at once. (A title left paused whose card is still up with its buttons isn't nothing to show: `sync`.)
     func syncAndWait(_ fleet: Fleet) async {
-        sync(fleet, endAtOnce: true)
+        sync(fleet, endAtOnce: true, pressed: true)
         await pending?.value
         // A button the family pressed: the widgets show what it changed at once, even with Woodruff in the background.
         await PhoneWidgetSync.write(fleet, now: true)
@@ -74,7 +77,8 @@ final class LiveActivitySync {
     /// [endAtOnce]: when the remote's TV has nothing to show, end now instead of in a moment. Otherwise a TV that only
     /// seems to have stopped (the app just woke, and drops what its old answers said until the TVs answer again a
     /// moment later) never ends the Live Activity only to start a new one.
-    func sync(_ fleet: Fleet, endAtOnce: Bool = false) {
+    /// [pressed]: one of the card's buttons was just pressed (`syncAndWait`).
+    func sync(_ fleet: Fleet, endAtOnce: Bool = false, pressed: Bool = false) {
         watch(fleet)
         guard enabled, ActivityAuthorizationInfo().areActivitiesEnabled, !fleet.remoteAll, let tv = fleet.selected else {
             end()
@@ -83,7 +87,25 @@ final class LiveActivitySync {
         // One the system ended or the family swiped away can't be updated: a new one is started instead (not for the
         // title that was swiped away, below).
         let current = Activity<NowPlayingAttributes>.activities.first { $0.activityState == .active || $0.activityState == .stale }
-        guard let p = tv.nowPlaying else {
+        // A title left paused stops counting as playing after a minute, but its card keeps its buttons until it goes
+        // stale, minutes later. A button pressed in between (Back 10 Seconds) ended the whole card, and Play went with
+        // it. From that press the card stays for that title, paused where the TV now is, until it goes stale; another
+        // title, a stop or the TV off end it as ever.
+        // (A press counts from when it starts, for a quarter of a minute: every TV is asked before anything is sent
+        // to one, the first answer comes here as nothing to show, and with one TV slow to answer the card was ended
+        // in a moment, before the press's own update got here.)
+        let justPressed = pressed || (TVIntentActions.pressedAt.map { Date().timeIntervalSince($0) < 15 } ?? false)
+        var playing = tv.nowPlaying
+        if playing == nil, tv.online, !tv.isUnpaired, let paused = tv.playing, !paused.isPlaying, !paused.isInput,
+           let current, current.attributes.tvID == tv.id, current.activityState == .active,
+           let s = shown, s.tvID == tv.id, s.title == paused.title,
+           justPressed || (held?.tvID == tv.id && held?.title == paused.title) {
+            held = (tv.id, paused.title)
+            playing = paused
+        } else {
+            held = nil
+        }
+        guard let p = playing else {
             // Nothing to show: it ends in a moment (at once when told to, or when the activity is another TV's).
             if endAtOnce || current?.attributes.tvID != tv.id { end() } else { endSoon(fleet) }
             return
@@ -142,6 +164,7 @@ final class LiveActivitySync {
         ending = nil
         last = nil
         askedPicture = nil
+        held = nil
         // Ended here: its going isn't a swipe.
         shown = nil
         let all = Activity<NowPlayingAttributes>.activities

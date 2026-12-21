@@ -1547,9 +1547,12 @@ struct AlertsSection: View {
     /// Offers to connect the cameras again when they can't alert yet (it signs them out first, so only where the
     /// cameras are connected); elsewhere it says where that's done.
     var showsReconnect = true
-    @State private var person = NestAlerts.shared.person
-    @State private var motion = NestAlerts.shared.motion
-    @State private var doorbell = NestAlerts.shared.doorbell
+    // Read through UserDefaults (the keys `NestAlerts` keeps them under, and what each starts as), so a switch synced
+    // from another device shows here at once: read once as the page was made, it kept its old place while this
+    // device already alerted by the new choice.
+    @AppStorage("nest.alert.person") private var person = true
+    @AppStorage("nest.alert.motion") private var motion = false
+    @AppStorage("nest.alert.doorbell") private var doorbell = true
     @State private var status = NestAlerts.shared.status
 
     var body: some View {

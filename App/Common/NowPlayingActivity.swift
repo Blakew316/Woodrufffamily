@@ -72,6 +72,8 @@ enum TVIntentActions {
             }
             return
         }
+        // (Noted before the TVs are asked: `pressedAt`.)
+        if key == "playpause" { pressedAt = Date() }
         guard let found = await target() else { return }
         let fleet = found.0
         let tv = found.1
@@ -103,6 +105,8 @@ enum TVIntentActions {
     }
 
     @MainActor static func media(_ action: String) async {
+        // (Noted before the TVs are asked: `pressedAt`.)
+        pressedAt = Date()
         guard let found = await target() else { return }
         let fleet = found.0
         let tv = found.1
@@ -127,6 +131,11 @@ enum TVIntentActions {
     /// Brings the Live Activity up to date with the fleet and waits until it has it. Set by the app
     /// (`LiveActivitySync`); the widgets extension compiles this file too and never touches the Live Activity.
     @MainActor static var updateActivity: ((Fleet) async -> Void)?
+
+    /// When Play/Pause or a skip was last pressed, noted as the press starts: every TV is asked before anything is
+    /// sent to one, and what they answer reaches the Live Activity well before the press's own update does
+    /// (`LiveActivitySync.sync` goes by it).
+    @MainActor static var pressedAt: Date?
 }
 
 struct PlayPauseTVIntent: LiveActivityIntent {

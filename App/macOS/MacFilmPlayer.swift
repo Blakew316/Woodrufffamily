@@ -596,6 +596,15 @@ final class MacOwnPlayer: NSObject, NSWindowDelegate {
         commands = []
     }
 
+    /// The keyboard's and Control Center's skip buttons (`NowPlayingBridge.wire`): the film moves [seconds] along
+    /// (back when negative), as from its own buttons. False when no film is playing here to move.
+    func step(_ seconds: Double) -> Bool {
+        guard let view, player != nil else { return false }
+        // On the main thread, whichever one macOS asks on: the step brings the film's controls up.
+        Task { @MainActor in view.step(seconds) }
+        return true
+    }
+
     // MARK: Ending
 
     func windowWillClose(_ notification: Notification) {
@@ -633,6 +642,9 @@ final class MacOwnPlayer: NSObject, NSWindowDelegate {
         commandsOff()
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().playbackState = .stopped
+        // The remote's TV has Now Playing back, if it's playing something: its bridge writes only what has changed
+        // since its own last write, and would have left Control Center empty until the TV's title next changed.
+        NowPlayingBridge.shared.giveAgain()
         stayAwake(false)
         view?.detach()
         player?.close()
@@ -839,6 +851,8 @@ final class MacFilmView: NSView {
     /// The film's picture goes to this view, and its state and subtitles are followed.
     func attach(_ player: FilmPlayer) {
         self.player = player
+        // A speed picked from the menu while the film was still opening had no player to go to: it gets it now.
+        if speed != 1 { player.speed(speed) }
         player.show(on: picture.display.sampleBufferRenderer)
         player.onChange = { [weak self] in self?.refresh() }
         player.onWords = { [weak self] line in self?.wordsLabel.stringValue = line ?? "" }
@@ -920,7 +934,7 @@ final class MacFilmView: NSView {
     @objc private func back() { step(-10) }
     @objc private func forward() { step(10) }
 
-    private func step(_ seconds: Double) {
+    func step(_ seconds: Double) {
         guard let player else { return }
         let length = player.length
         let to = max(0, player.time + seconds)
@@ -1036,6 +1050,8 @@ final class MacFilmView: NSView {
     override func keyDown(with event: NSEvent) {
         let plain = event.modifierFlags.intersection([.command, .option, .control]).isEmpty
         guard plain else { super.keyDown(with: event); return }
+        // Held down: one press, not play-pause-play, nor in and out of full screen. (The arrows go on stepping.)
+        if event.isARepeat, [49, 3, 53].contains(event.keyCode) { return }
         switch event.keyCode {
         case 49: playPause()                         // Space
         case 123: step(-10)                          // Left

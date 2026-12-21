@@ -111,7 +111,18 @@ struct NotesView: View {
     private func delete(_ n: TVNote) async {
         guard let c = fleet.hubClient() else { error = "No TV is reachable right now."; return }
         withAnimation(.smooth(duration: 0.25)) { notes.removeAll { $0.id == n.id } }
-        do { try await c.deleteNote(n.id) } catch { self.error = "Couldn’t delete the note: \(error.localizedDescription)"; await load() }
+        do { try await c.deleteNote(n.id) } catch {
+            let why = "Couldn’t delete the note: \(error.localizedDescription)"
+            self.error = why
+            await load()
+            // The reload wipes what's said here, or says its own instead: it's said again once the list is settled.
+            let back = notes.contains { $0.id == n.id }
+            // A fresh list without the note: the TV deleted it after all, and there's nothing to say.
+            if self.error == nil && !back { return }
+            // No list came back: the note is still on the TV as far as anyone knows, so it's shown again.
+            if !back { withAnimation(.smooth(duration: 0.25)) { notes = Self.sorted(notes + [n]) } }
+            self.error = why
+        }
     }
 
     /// Newest first.

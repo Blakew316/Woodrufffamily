@@ -91,6 +91,9 @@ final class MacBar {
     var palette = false
     /// Goes up each time Find is chosen: the window puts the cursor in its search field.
     var finds = 0
+    /// Goes up when a section is chosen in View (⌘1–3) while its own first page is already the one showing: the window
+    /// starts that page over, as a click on the section in the toolbar does.
+    var startsOver = 0
     /// The section the window shows (none on a TV's own page). View ticks it.
     var section: AppSection?
     /// The toolbar has its search field now (Watch's first page, or its search results).
@@ -135,15 +138,28 @@ struct WoodruffCommands: Commands {
             Button("Refresh All") { Task { await fleet.refresh(); await fleet.loadAllHealth() } }
                 .keyboardShortcut("r", modifiers: .command)
             Button("Update Every Android TV") { MacActions.updateAll(fleet) }
-            // The remote from the keyboard (its button is in the toolbar).
-            Button("Remote") { withAnimation(.smooth) { fleet.remotePanel.toggle() } }
-                .keyboardShortcut("r", modifiers: [.command, .option])
+            // The remote from the keyboard (its button is in the toolbar). With Woodruff's window closed or in the Dock
+            // it showed nowhere (only its switch flipped): the window comes back with the remote out.
+            Button("Remote") {
+                if let window = MainWindow.current, !window.isMiniaturized {
+                    withAnimation(.smooth) { fleet.remotePanel.toggle() }
+                } else {
+                    fleet.remotePanel = true
+                    MainWindowOpener.show()
+                }
+            }
+            .keyboardShortcut("r", modifiers: [.command, .option])
             Divider()
             // The TV the remote, Watch and Send act on: ⌥⌘1–4, with the remote's other keys (⌘1–3 are the sections).
+            // One with no TV to pick isn't there to choose (it did nothing when chosen).
             Button(tvName(0)) { pick(0) }.keyboardShortcut("1", modifiers: [.command, .option])
+                .disabled(fleet.pairedNames.count < 1)
             Button(tvName(1)) { pick(1) }.keyboardShortcut("2", modifiers: [.command, .option])
+                .disabled(fleet.pairedNames.count < 2)
             Button(tvName(2)) { pick(2) }.keyboardShortcut("3", modifiers: [.command, .option])
+                .disabled(fleet.pairedNames.count < 3)
             Button(tvName(3)) { pick(3) }.keyboardShortcut("4", modifiers: [.command, .option])
+                .disabled(fleet.pairedNames.count < 4)
             Divider()
             Button("Play / Pause") { send("playpause") }.keyboardShortcut("p", modifiers: [.command, .option])
             // ⇧⌘H: ⌥⌘H is the Mac's own Hide Others, which always took it first.
@@ -297,11 +313,19 @@ enum MacActions {
     /// it was closed: a camera filling it is put away, a page opened on top is closed and Watch's search is cleared,
     /// as a click on the section in the toolbar does.
     static func open(_ section: AppSection) {
+        // Chosen while its own first page is already the one showing (nothing on top, no search): it starts over.
+        // (Only in a window that's open: one opened again is new, and what the bar says was showing is from the last.)
+        let again = MainWindow.current != nil && MacBar.shared.section == section && MacNav.shared.path.isEmpty
+            && MacBar.shared.query.isEmpty
         if CameraStreams.shared.full != nil { CameraStreams.shared.full = nil }
         MacNav.shared.reset()
         if !MacBar.shared.query.isEmpty { MacBar.shared.query = "" }
         UserDefaults.standard.set(section.rawValue, forKey: "section")
         MainWindowOpener.show()
+        // As the toolbar does as well: Edit Home ends, and Home's open TV or a page opened inside Settings closes
+        // (they stayed as they were, and the menu changed nothing).
+        HomeLayout.shared.stopArranging()
+        if again { MacBar.shared.startsOver += 1 }
     }
 
     /// Whether there's somewhere to go back to: a page opened on the window's stack, a page opened inside Settings,
@@ -312,8 +336,13 @@ enum MacActions {
     private static var inSettingsPage: Bool { MacBar.shared.section == .settings && MacBar.shared.settingsDepth > 0 }
 
     /// Back (the toolbar's button): the page on top closes; with none, a page opened inside Settings goes back one;
-    /// with none of those, Watch's search results give way to Watch.
+    /// with none of those, Watch's search results give way to Watch. A camera filling the window is what's on top
+    /// while it's up: Back puts it away and the page under it stays (that page was closed unseen, and the camera stayed).
     static func back() {
+        if CameraStreams.shared.full != nil {
+            withAnimation(.smooth(duration: 0.25)) { CameraStreams.shared.full = nil }
+            return
+        }
         if !MacNav.shared.path.isEmpty {
             MacNav.shared.pop()
         } else if inSettingsPage {
@@ -444,7 +473,8 @@ struct MacKeyTile: ViewModifier {
     func body(content: Content) -> some View {
         content
             .contentShape(.focusEffect, RoundedRectangle(cornerRadius: radius, style: .continuous))
-            .focusable(!pageHidden, interactions: .activate)
+            // Not under a camera filling the window either: Tab went to a tile nobody could see, and Space pressed it.
+            .focusable(!pageHidden && CameraStreams.shared.full == nil, interactions: .activate)
             .focused($focused)
             .onKeyPress(.space) { press(); return .handled }
             .onKeyPress(.return) { press(); return .handled }

@@ -131,6 +131,9 @@ struct OpenWoodruffRemoteIntent: AppIntent {
         if let tv { Fleet.shared.remoteAll = false; Fleet.shared.selectedID = tv.id }
         #if os(macOS)
         Fleet.shared.remotePanel = true
+        // The remote slides out beside Woodruff's window: opened again if it was closed, or brought out of the Dock
+        // (as an alert's Remote button does).
+        MainWindowOpener.show()
         #else
         UserDefaults.standard.set("remote", forKey: "section")
         #endif

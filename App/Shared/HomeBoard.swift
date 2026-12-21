@@ -479,9 +479,10 @@ struct HomeBoard: View, Equatable {
             .offset(x: at.x, y: at.y)
             .zIndex(dragged ? 10 : (up ? 5 : 0))
             #if os(macOS)
-            // Press and hold a tile to start arranging (right-click has its menu).
+            // Press and hold a tile to start arranging (right-click has its menu). While arranging only the press and
+            // hold rests: `.none` would rest the layer's drags and its minus with it.
             .simultaneousGesture(LongPressGesture(minimumDuration: 0.45).onEnded { _ in beginArranging() },
-                                 including: arranging ? .none : .all)
+                                 including: arranging ? .subviews : .all)
             #endif
             .transition(.scale(scale: 0.6).combined(with: .opacity))
     }
@@ -551,12 +552,13 @@ struct HomeBoard: View, Equatable {
         return true
     }
 
-    /// The board's empty space: press and hold to start arranging; a tap there while arranging stops.
+    /// The board's empty space: press and hold to start arranging; a tap there while arranging stops. (While arranging
+    /// only the press and hold rests: `.none` on it would rest the tap inside it too.)
     private func backdrop(_ arranging: Bool) -> some View {
         Color.clear
             .contentShape(Rectangle())
             .gesture(TapGesture().onEnded { layout.stopArranging() }, including: arranging ? .all : .none)
-            .gesture(LongPressGesture(minimumDuration: 0.5).onEnded { _ in beginArranging() }, including: arranging ? .none : .all)
+            .gesture(LongPressGesture(minimumDuration: 0.5).onEnded { _ in beginArranging() }, including: arranging ? .subviews : .all)
     }
 
     // MARK: Order and size

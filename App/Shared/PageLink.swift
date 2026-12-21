@@ -40,9 +40,15 @@ private struct MacPageStackKey: EnvironmentKey { static let defaultValue = false
 /// Mac Settings' right-hand side: a page opened from it opens right there (not over the whole window).
 struct MacPanePush {
     let push: (String, AnyView) -> Void
+    /// Opens a page over the one it's on, whatever it's called: for a row with a name someone gave it (a scene, a
+    /// light, a show). `push` goes to the page of that name in Settings' list when there is one, which is where a
+    /// scene named "Watch" went.
+    let open: (String, AnyView) -> Void
     /// Closes the page that calls it, back to the one it was opened from. A page there is the window's own root (not
     /// on a stack, not in a sheet), where `dismiss` closes the whole window: it leaves with this instead.
     let pop: () -> Void
+    /// The page that calls it has a new name (a light renamed on its own page): the heading over it says that one.
+    var retitle: (String) -> Void = { _ in }
 }
 private struct MacPanePushKey: EnvironmentKey { static let defaultValue: MacPanePush? = nil }
 extension EnvironmentValues {
@@ -71,6 +77,9 @@ extension EnvironmentValues {
 /// Settings' pages is laid out as they are (`TVSettingsPage`).
 struct PageLink<Label: View, Destination: View>: View {
     var title: String
+    /// The title is a name someone gave (a scene, a light, a show), not a page of Settings: in Mac Settings it opens
+    /// its own page also when one in the list has the same name.
+    var named = false
     var destination: () -> Destination
     var label: () -> Label
     @Environment(\.macPageStack) private var onStack
@@ -83,8 +92,9 @@ struct PageLink<Label: View, Destination: View>: View {
     @Environment(\.tvSettingsPage) private var inSettings
     #endif
 
-    init(_ title: String, @ViewBuilder destination: @escaping () -> Destination, @ViewBuilder label: @escaping () -> Label) {
+    init(_ title: String, named: Bool = false, @ViewBuilder destination: @escaping () -> Destination, @ViewBuilder label: @escaping () -> Label) {
         self.title = title
+        self.named = named
         self.destination = destination
         self.label = label
     }
@@ -93,7 +103,10 @@ struct PageLink<Label: View, Destination: View>: View {
         #if os(macOS)
         // In Mac Settings' right-hand side: opened right there.
         if let panePush {
-            Button { panePush.push(title, AnyView(destination().environment(\.macPageTitle, title))) } label: {
+            Button {
+                let view = AnyView(destination().environment(\.macPageTitle, title))
+                if named { panePush.open(title, view) } else { panePush.push(title, view) }
+            } label: {
                 HStack(spacing: 8) {
                     label().frame(maxWidth: .infinity, alignment: .leading)
                     Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
@@ -139,8 +152,8 @@ struct PageLink<Label: View, Destination: View>: View {
 
 extension PageLink where Label == Text {
     /// A link that's just its title.
-    init(_ title: String, @ViewBuilder destination: @escaping () -> Destination) {
-        self.init(title, destination: destination) { Text(title) }
+    init(_ title: String, named: Bool = false, @ViewBuilder destination: @escaping () -> Destination) {
+        self.init(title, named: named, destination: destination) { Text(title) }
     }
 }
 

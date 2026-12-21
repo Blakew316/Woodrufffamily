@@ -226,10 +226,9 @@ final class NotificationHandler: NSObject, UNUserNotificationCenterDelegate, @un
                 #endif
             default:
                 if tvID != nil {
-                    #if os(iOS)
-                    // iPhone and iPad: Settings opens that TV's page (`SettingsView`).
+                    // iPhone and iPad: Settings opens that TV's page (`SettingsView`). The Mac: Settings shows TVs,
+                    // whichever of its pages was picked last (`MacSettingsView`).
                     UserDefaults.standard.set(tvID, forKey: "settingsTV")
-                    #endif
                     UserDefaults.standard.set("settings", forKey: "section")
                 }
                 #if os(macOS)

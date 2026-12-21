@@ -203,6 +203,9 @@ struct WatchView: View {
                 openTitle = kept
             }
         }
+        // Home asked for from the Top Shelf (`TVHomeAsked`): the title's page over this one closes. It's over every
+        // page, so it stayed up over Home.
+        .onChange(of: TVHomeAsked.shared.count) { _, _ in openTitle = nil }
         #endif
         .environment(\.zoomNamespace, zoom)
         // Marked watched or taken off Continue Watching on a page outside Watch (the Search tab, the Mac's See All):
@@ -1279,13 +1282,15 @@ struct Billboard: View {
             guard now != nil, let scroller else { return }
             withAnimation(.smooth(duration: 0.3)) { scroller.scrollTo(WatchScrollReader.top, anchor: .top) }
         }
-        // Play/Pause on the remote plays it from either button, as the TV app's banner does.
+        // Play/Pause on the remote plays it from either button, as the TV app's banner does (one with nothing to play
+        // yet, a show not started, opens its page, as the key does on its poster in a row: it did nothing).
         .onPlayPauseCommand {
             #if os(tvOS)
             // A camera alert's card is up: the button opens its camera (the card says so).
             if TVAlerts.shared.takePlayPause() { return }
             #endif
-            if let p = t.play { PlayRouter.start(p, fleet: fleet) }
+            guard let p = t.play else { open(t); return }
+            PlayRouter.start(p, fleet: fleet)
         }
     }
     #else
@@ -3080,6 +3085,18 @@ struct LibraryGrid: View {
             watchChanged(removed: key)
             Task { await reloadShown() }
         })
+        // A film played from here stopped (in its own window on the Mac, with this list still on screen), or the
+        // family's other devices' places came in: the same, as Watch's rows follow. The list kept what it read before
+        // the film: no checkmark, and still under Unwatched, until the page was left and opened again.
+        .background {
+            StoppedWatcher(stopped: { Task { await reloadShown() } }, synced: {
+                // (The TV's library keeps its own.)
+                guard client?.sourceID == "drive" else { return }
+                Task { await reloadShown() }
+            })
+        }
+        // And one played on a TV: what it plays started, paused or stopped (the TV saves where it got to).
+        .background { PlayingWatcher { await reloadShown() } }
         .titleSheet(Binding(get: { openTitle.map { TitleRef(id: $0) } }, set: { openTitle = $0?.id })) { TitleSheet(id: $0.id) }
         #if os(tvOS)
         .onChange(of: openTitle) { _, now in UserDefaults.standard.set(now, forKey: Self.keptTitleKey(place)) }
@@ -3088,6 +3105,8 @@ struct LibraryGrid: View {
                 openTitle = kept
             }
         }
+        // Home asked for from the Top Shelf: the title's page over this list closes, as the one over Watch does.
+        .onChange(of: TVHomeAsked.shared.count) { _, _ in openTitle = nil }
         #endif
         #if os(iOS) || os(tvOS)
         .toolbar { filterMenu }

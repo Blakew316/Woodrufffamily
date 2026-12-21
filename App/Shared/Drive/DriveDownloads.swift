@@ -281,7 +281,15 @@ final class DriveDownloads: NSObject {
             // What it went on from is the task's now.
             Self.dropResume(file)
         } catch {
-            update(file) { $0.state = "failed"; $0.error = error.localizedDescription }
+            let why = error.localizedDescription
+            // Started a second time while it waited (as below can) and failed this same way again: nothing new to keep.
+            // (As it is now, not as it was when this start began: Try Again pressed meanwhile set it waiting, and
+            // passed over here it would wait for good.)
+            let same = item(file).map { $0.state == "failed" && $0.error == why } ?? false
+            if !same { update(file) { $0.state = "failed"; $0.error = why } }
+            // Its turn is over: the ones waiting behind it take theirs (they stayed waiting until the app opened again).
+            startWaiting()
+            if same { return }
         }
         save()
     }
@@ -859,7 +867,7 @@ private struct DownloadPicker: View {
             if !foundShows.isEmpty {
                 Section("TV Shows") {
                     ForEach(foundShows) { t in
-                        PageLink(t.title) { ShowDownloads(show: t) }
+                        PageLink(t.title, named: true) { ShowDownloads(show: t) }
                     }
                 }
             }
@@ -877,23 +885,45 @@ private struct DownloadPicker: View {
         }
         #endif
         .task {
-            movies = (try? await library.library(place: "movies", sort: "title", unwatched: false, genre: nil, q: nil, offset: 0, limit: 120).items) ?? []
-            tvOnly = DriveDownloads.unplayable(among: Self.files(movies))
-            var all: [Title] = []
-            var offset = 0
-            while let page = try? await library.library(place: "shows", sort: "title", unwatched: false, genre: nil, q: nil, offset: offset, limit: 120), !page.items.isEmpty {
-                all += page.items; offset += page.items.count
-                if offset >= page.count { break }
-            }
-            shows = all
-            offset = movies.count
-            while let page = try? await library.library(place: "movies", sort: "title", unwatched: false, genre: nil, q: nil, offset: offset, limit: 120), !page.items.isEmpty {
-                movies += page.items; offset += page.items.count
-                if offset >= page.count { break }
-            }
-            tvOnly = DriveDownloads.unplayable(among: Self.files(movies))
+            // Nothing kept here yet: Drive is read now, with the spinner meanwhile. (Watch reads it only while Drive is
+            // its library: with the TV's chosen, this page stayed empty whatever was opened.)
+            let nothing = library.titleCount == 0
+            if nothing { await library.refresh() }
+            await fill()
             loaded = true
+            // What's kept shows at once. Drive is read again behind it (at most every ten minutes), and the lists
+            // filled again from what it found: a film added since is here to download.
+            guard !nothing else { return }
+            let before = library.updated
+            await library.refresh()
+            if library.updated != before, !Task.isCancelled { await fill(shown: true) }
         }
+    }
+
+    /// The kept library's films and shows, into the lists: the first films, then the shows, then the rest of the
+    /// films. [shown]: the lists are on the page already, so each is replaced whole once it's read (not cut back to
+    /// its first films meanwhile).
+    private func fill(shown: Bool = false) async {
+        var films: [Title] = (try? await library.library(place: "movies", sort: "title", unwatched: false, genre: nil, q: nil, offset: 0, limit: 120).items) ?? []
+        if !shown {
+            movies = films
+            tvOnly = DriveDownloads.unplayable(among: Self.files(films))
+        }
+        var all: [Title] = []
+        var offset = 0
+        while let page = try? await library.library(place: "shows", sort: "title", unwatched: false, genre: nil, q: nil, offset: offset, limit: 120), !page.items.isEmpty {
+            all += page.items; offset += page.items.count
+            if offset >= page.count { break }
+        }
+        shows = all
+        offset = films.count
+        while let page = try? await library.library(place: "movies", sort: "title", unwatched: false, genre: nil, q: nil, offset: offset, limit: 120), !page.items.isEmpty {
+            films += page.items; offset += page.items.count
+            if !shown { movies = films }
+            if offset >= page.count { break }
+        }
+        movies = films
+        tvOnly = DriveDownloads.unplayable(among: Self.files(films))
     }
 
     /// The films' files.
@@ -933,6 +963,9 @@ private struct ShowDownloads: View {
                 if !keepable.isEmpty {
                     Section {
                         Button("Download All \(keepable.count)") {
+                            // Another season just picked, its episodes not here yet: these rows are still the season
+                            // shown before, and aren't what was asked for.
+                            guard !loading else { return }
                             for e in keepable { add(e) }
                         }
                         .disabled(keepable.allSatisfy { downloads.item(Self.file($0)) != nil })

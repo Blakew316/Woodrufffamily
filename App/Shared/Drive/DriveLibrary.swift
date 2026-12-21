@@ -998,7 +998,20 @@ final class DriveLibrary: WatchSource {
         await nameAll(place == "shows" ? saved.shows : saved.movies)
         var list = place == "shows" ? saved.shows : saved.movies
         if unwatched {
-            let started = Set(saved.spots.values.compactMap(\.titleId))
+            var started = Set(saved.spots.values.compactMap(\.titleId))
+            // A show with a ✓ on an episode is started too, as the TVs count it (its place leaves Continue Watching as
+            // an episode ends or is marked watched): from its folder and its seasons', as last listed here.
+            if place == "shows", !saved.watched.isEmpty {
+                let folders = saved.folders, marks = saved.watched
+                for s in saved.shows where !started.contains(s.id) {
+                    for f in folders[s.id] ?? [] {
+                        let ticked = f.isFolder
+                            ? (folders[f.id] ?? []).contains(where: { marks["drive:\($0.id)"] != nil && $0.isVideo })
+                            : marks["drive:\(f.id)"] != nil && f.isVideo
+                        if ticked { started.insert(s.id); break }
+                    }
+                }
+            }
             list = list.filter { e in
                 if e.kind == "show" { return !started.contains(e.id) }
                 guard let f = e.file else { return true }
@@ -1010,8 +1023,9 @@ final class DriveLibrary: WatchSource {
         let key = sortKeys(list)
         func az(_ a: Entry, _ b: Entry) -> Bool { key[a.id, default: ""] < key[b.id, default: ""] }
         switch sort {
-        case "recent", "newest": list.sort { $0.added != $1.added ? $0.added > $1.added : az($0, $1) }
-        case "year": list.sort { ($0.year ?? 0) != ($1.year ?? 0) ? ($0.year ?? 0) > ($1.year ?? 0) : az($0, $1) }
+        case "recent": list.sort { $0.added != $1.added ? $0.added > $1.added : az($0, $1) }
+        // Newest is by the year it came out, as the TVs sort it ("recent" is when it was added).
+        case "year", "newest": list.sort { ($0.year ?? 0) != ($1.year ?? 0) ? ($0.year ?? 0) > ($1.year ?? 0) : az($0, $1) }
         case "rated": list.sort { ($0.rating ?? -1) != ($1.rating ?? -1) ? ($0.rating ?? -1) > ($1.rating ?? -1) : az($0, $1) }
         default: list.sort(by: az)
         }

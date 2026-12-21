@@ -131,6 +131,8 @@ struct SettingsView: View {
     #endif
     // Read through UserDefaults, so a switch turned on Notifications (or synced from another device) shows at once.
     @AppStorage("notifyFleet") private var notifyFleet = true
+    // The same for the library chosen on Watch: back from that page, the row says the new one.
+    @AppStorage("watch.source") private var watchSource = "tv"
 
     var body: some View {
         Form {
@@ -143,7 +145,7 @@ struct SettingsView: View {
                 PageLink("Smart Home") { SmartHomeSettingsView(hub: hub) } label: { SmartHomeSummaryRow() }
                 // Where Watch's films and shows come from (the TV, or Google Drive, which works anywhere).
                 PageLink("Watch") { WatchSettingsView() } label: {
-                    IconRow(symbol: "", color: .clear, title: "Watch", value: WatchSources.usesDrive ? "Google Drive" : "TV")
+                    IconRow(symbol: "", color: .clear, title: "Watch", value: watchSource == "drive" && WatchSources.usesDrive ? "Google Drive" : "TV")
                 }
             }
 
@@ -1300,6 +1302,7 @@ struct EveryTVSection: View {
 
     private func row(_ title: String, _ detail: String, _ run: @escaping () async -> Void) -> some View {
         Button {
+            guard busy == nil else { return }
             busy = title
             Task { await run(); busy = nil }
         } label: {
@@ -1314,7 +1317,11 @@ struct EveryTVSection: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        // Not on Apple TV: a row the remote is on that's switched off loses the focus, which jumped to the row
+        // beside it while this worked (a press meanwhile does nothing).
+        #if !os(tvOS)
         .disabled(busy != nil)
+        #endif
     }
 
     /// [key] on every TV that's on (only those playing, for Pause All), as the remote sends it: LG direct control

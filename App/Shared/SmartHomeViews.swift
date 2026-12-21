@@ -629,7 +629,7 @@ struct SpeakersListView: View {
                     Text("Looking for Sonos speakers on your Wi‑Fi…").foregroundStyle(.secondary)
                 }
                 ForEach(home.speakers) { r in
-                    PageLink(r.name) { SpeakerDetailView(speakerID: r.id) } label: {
+                    PageLink(r.name, named: true) { SpeakerDetailView(speakerID: r.id) } label: {
                         IconRow(symbol: "", color: .clear, title: r.name,
                                 subtitle: status(r),
                                 value: roomOf[r.id])
@@ -672,7 +672,7 @@ struct LightsListView: View {
                     Text("No lights found yet.").foregroundStyle(.secondary)
                 }
                 ForEach(home.lights) { l in
-                    PageLink(l.name) { LightDetailView(lightID: l.id) } label: {
+                    PageLink(l.name, named: true) { LightDetailView(lightID: l.id) } label: {
                         HStack(spacing: 12) {
                             Circle().fill(l.isLit ? l.shade : Color.secondary.opacity(0.3)).frame(width: 12, height: 12)
                             IconRow(symbol: "", color: .clear, title: l.name,
@@ -761,6 +761,9 @@ struct LightsListView: View {
 /// Name and room, shared by the speaker and light pages.
 struct NameAndRoom: View {
     @Environment(Fleet.self) private var fleet
+    #if os(macOS)
+    @Environment(\.macPanePush) private var panePush
+    #endif
     var id: String
     var current: String
     var original: String?
@@ -774,6 +777,10 @@ struct NameAndRoom: View {
             TextField("Name", text: $name)
                 .onSubmit { home.rename(id, name) }
                 .onAppear { name = current }
+                #if os(macOS)
+                // In Mac Settings the heading over this page is the name it was opened with: it follows a new one.
+                .onChange(of: current) { _, now in panePush?.retitle(now) }
+                #endif
             if name.trimmingCharacters(in: .whitespaces) != current {
                 Button("Save Name") { home.rename(id, name) }
             }
@@ -787,6 +794,9 @@ struct NameAndRoom: View {
             })) {
                 Text("No Room").tag("")
                 ForEach(allRooms(fleet), id: \.self) { Text($0).tag($0) }
+                // A room only the light's own app has (Apple Home, Cync) is a choice too: it's the one picked, and
+                // without it the picker showed nothing.
+                if let r = home.room(of: id), !r.isEmpty, !allRooms(fleet).contains(r) { Text(r).tag(r) }
                 Text("New Room…").tag("+")
             }
         } footer: {

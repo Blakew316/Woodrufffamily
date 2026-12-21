@@ -1661,8 +1661,14 @@ struct CameraLiveView: View {
         }
         #if os(iOS) || os(tvOS)
         // A new alert for this camera while it's open (its replay replaced): the alert's moment shows, not live.
-        // (Unless it was opened with the alert's Live button: then live does, from the start.)
-        .onChange(of: replay?.key, initial: true) { _, key in if key != nil { showLive = replay?.live == true } }
+        // (Unless it was opened with the alert's Live button: then live does, from the start.) Full screen closes for
+        // the moment, which is on the card under it: the card's frame took the picture, and full screen stayed up black.
+        .onChange(of: replay?.key, initial: true) { _, key in
+            guard key != nil else { return }
+            let live = replay?.live == true
+            showLive = live
+            if !live { fullScreen = false }
+        }
         #endif
         #if os(iOS)
         // Away from the app: its sound has stopped (`CameraStreams.background`), and its button says so.
@@ -1723,7 +1729,10 @@ struct CameraLiveView: View {
                 }
             }
         }
-        if let t = r.thumb, let d = Data(base64Encoded: t), let img = NSImage(data: d) { alertPicture = img }
+        // (A newer alert has taken over: its picture is its own load's to set.)
+        guard !Task.isCancelled else { return }
+        // With nothing for this alert, none: the picture of the alert before it stayed, under this one's words.
+        if let t = r.thumb, let d = Data(base64Encoded: t), let img = NSImage(data: d) { alertPicture = img } else { alertPicture = nil }
     }
     #endif
 
@@ -1879,6 +1888,8 @@ struct CameraLiveView: View {
                                                   at: Date(timeIntervalSince1970: event.at), media: file)
                     // (Picked to be looked at: it doesn't give way to live by itself, however new.)
                     settled = event.key
+                    // (Its file can come after Full Screen was tapped: that closes, for the event on the card under it.)
+                    fullScreen = false
                     withAnimation(.smooth(duration: 0.25)) { showLive = false }
                 }
                 #endif
@@ -1901,6 +1912,10 @@ struct CameraLiveView: View {
         .onAppear { withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) { appeared = true } }
         // Live shown or the replay: the live picture's sound only with the live picture.
         .onChange(of: showLive) { _, _ in applySound(player) }
+        // (An event picked from the list while live was the picture comes without that changing: the camera opened
+        // from its tile, whose live sound played on over the event. Only while the camera is up: closing it takes
+        // its replay away after its sound is turned off, and that stays off.)
+        .onChange(of: replay?.key) { _, _ in if noted { applySound(player) } }
         .fullScreenCover(isPresented: $fullScreen, onDismiss: { reattach += 1 }) {
             CameraFullScreen(camera: camera, player: player, muted: $muted)
                 // Over the camera's view, which stays in place underneath (a plain cover takes the view under it off
@@ -2001,7 +2016,11 @@ struct CameraLiveView: View {
                         .accessibilityLabel("Full Screen")
                 } else if let clip = clipOnCard {
                     // An event's clip playing: the system's player, from where the clip is.
-                    GlassCircle(symbol: "arrow.up.left.and.arrow.down.right", size: 30) { clip.openFullScreen() }
+                    GlassCircle(symbol: "arrow.up.left.and.arrow.down.right", size: 30) {
+                        // (Opened to be watched: it doesn't give way to live by itself, which closed the player.)
+                        settled = replay?.key
+                        clip.openFullScreen()
+                    }
                         .accessibilityLabel("Full Screen")
                 }
                 #endif
@@ -3659,6 +3678,8 @@ struct CamerasPhoneView: View {
                     ForEach(nest.cameras) { cam in
                         Button { open = cam } label: {
                             IconRow(symbol: "", color: .clear, title: cam.name, subtitle: !cam.online ? "Offline" : cam.webRTC ? (cam.doorbell ? "Doorbell · Live" : "Live") : "Live view not supported", value: cam.room)
+                                // (The whole row opens it: the gap between its name and its room took no tap.)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .disabled(!cam.webRTC || !cam.online)

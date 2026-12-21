@@ -875,7 +875,8 @@ struct DreoSection: View {
 
     var body: some View {
         Section {
-            if dreo.connected {
+            // A sign-in saves the email and password before Dreo answers: the form stays until it has.
+            if dreo.connected && !dreo.busy {
                 LabeledContent("Fans", value: "\(AccessoryStore.shared.fromDreo.count)")
                 Button("Refresh") { Task { await dreo.refresh(full: true) } }
                 Button("Disconnect", role: .destructive) { dreo.signOut() }

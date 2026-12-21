@@ -17,6 +17,10 @@ struct TVDetailView: View {
     /// Wake-on-LAN was just sent: "Turning On…" until the TV answers (or a minute passes).
     @State private var waking = false
     @State private var forgetting = false
+    #if os(tvOS)
+    /// Apple TV: this TV's small remote is open over the page ("Open the Remote": there's no Remote page there).
+    @State private var smallRemote = false
+    #endif
     /// On a page the Mac keeps behind the one showing (Home or Settings, behind another page): its health and its
     /// screen aren't asked for meanwhile (they were, every 15 and every 3 seconds, out of sight).
     @Environment(\.pageHidden) private var pageHidden
@@ -68,6 +72,15 @@ struct TVDetailView: View {
             }
             .sheet(item: Binding(get: { signIn.map { SignInGrant(grant: $0) } }, set: { signIn = $0?.grant }),
                    onDismiss: { Task { await fleet.loadHealth(tv) } }) { SignInSheet(grant: $0.grant, tv: tv).macResizable() }
+            #if os(tvOS)
+            // "Open the Remote" on Apple TV: the TV's small remote, as its tile on Home opens it (a panel in the middle
+            // of the screen, and a key that can't reach the TV says so over it).
+            .sheet(isPresented: $smallRemote) {
+                MiniRemote(tvID: tvID)
+                    .presentationBackground(.clear)
+                    .sheetBanner()
+            }
+            #endif
             .alert("Rename TV", isPresented: $renaming) {
                 TextField("Name", text: $newName)
                 Button("Save") { fleet.rename(tv, to: newName) }
@@ -246,8 +259,15 @@ struct TVDetailView: View {
                 PageLink("Smoothness Report") { DiagnosticsView(tv: tv) }
             }
             if fleet.extras[tv.id]?.mac != nil {
-                Button(waking ? "Turning On…" : "Turn On (Wake-on-LAN)") { waking = true; fleet.wake(tv) }
+                Button(waking ? "Turning On…" : "Turn On (Wake-on-LAN)") {
+                    guard !waking else { return }
+                    waking = true; fleet.wake(tv)
+                }
+                    // (Apple TV: a press while it waits is ignored instead, as a button that's turned off loses the
+                    // focus, which jumped to the row under it.)
+                    #if !os(tvOS)
                     .disabled(waking)
+                    #endif
             }
             // A link that stopped working already offers this at the top.
             if !tv.isHub && tv.link != "refused" { Button("Link Again…") { askRelink = true } }
@@ -265,12 +285,15 @@ struct TVDetailView: View {
 
     // MARK: Work
 
-    /// Puts the remote on [tv] and opens it (the remote's sidebar on the Mac, the Remote tab on iPhone).
+    /// Puts the remote on [tv] and opens it (the remote's sidebar on the Mac, the Remote tab on iPhone, the TV's small
+    /// remote on Apple TV, which has no Remote page: the tab chosen there was one nothing reads, so nothing opened).
     private func openRemote(_ tv: FleetTV) {
         fleet.remoteAll = false
         fleet.selectedID = tv.id
         #if os(macOS)
         withAnimation(.smooth) { fleet.remotePanel = true }
+        #elseif os(tvOS)
+        smallRemote = true
         #else
         UserDefaults.standard.set(AppSection.remote.rawValue, forKey: "section")
         #endif
@@ -491,6 +514,7 @@ struct DiagnosticsView: View {
     /// Record three minutes, and copy the report.
     @ViewBuilder private var reportButtons: some View {
         Button(left > 0 ? "Recording · \(left)s" : "Record 3 Min") {
+            guard left <= 0 else { return }
             Task {
                 do {
                     guard let c = client else { throw TVError.notPaired }
@@ -498,7 +522,11 @@ struct DiagnosticsView: View {
                 } catch { fleet.show(error) }
             }
         }
+        // (Apple TV: a press while it records is ignored instead. It's the only thing on the page the remote can be
+        // on, and a button that's turned off loses the focus, which left the page for the three minutes.)
+        #if !os(tvOS)
         .disabled(left > 0)
+        #endif
         #if !os(tvOS)
         Button { copyToClipboard(text) } label: { Image(systemName: "doc.on.doc") }
             .disabled(text.isEmpty)
@@ -644,7 +672,13 @@ struct LGSection: View {
                     TextField("TV’s address, e.g. 192.168.1.40", text: $host).autocorrectionDisabled()
                         .onSubmit { connect() }
                     Button(busy ? "Allow it on the TV…" : "Connect") { connect() }
+                        // (Apple TV: a press while one is under way is ignored instead, as a button that's turned
+                        // off loses the focus, which jumped away from it.)
+                        #if os(tvOS)
+                        .disabled(address.isEmpty)
+                        #else
                         .disabled(address.isEmpty || busy)
+                        #endif
                 }
             } header: { Text("LG Direct Control") } footer: {
                 Text("LG lets Woodruff take keys only while it’s on screen. Connected directly, the remote works in every app, types into any keyboard, switches inputs, and turns \(tv.name) off and on.")
@@ -693,13 +727,22 @@ struct AndroidRemoteSection: View {
                         .textInputAutocapitalization(.characters)
                         #endif
                         .onSubmit { finish(host) }
+                    // (Apple TV, here and below: a press while one is under way is ignored instead, as a button that's
+                    // turned off loses the focus, which jumped to the row under it.)
                     Button(busy ? "Checking…" : "Done") { finish(host) }
+                        #if os(tvOS)
+                        .disabled(code.filter(\.isHexDigit).count != 6)
+                        #else
                         .disabled(busy || code.filter(\.isHexDigit).count != 6)
+                        #endif
                     Button("Cancel") { cancel(host) }
                 } else if let refused = remote.refusal(host: host) {
                     // Saved, but the TV turned it down when last used: Pair Again, not On.
                     LabeledContent("Remote for Every App") {
-                        Button(busy ? "Pairing…" : "Pair Again") { start(host) }.disabled(busy)
+                        Button(busy ? "Pairing…" : "Pair Again") { start(host) }
+                            #if !os(tvOS)
+                            .disabled(busy)
+                            #endif
                     }
                     Text(refused == .identityChanged ? "It was reset, or another TV has its address." : "\(tv.name) turned the remote down.")
                         .font(.footnote).foregroundStyle(Palette.attention)
@@ -712,7 +755,12 @@ struct AndroidRemoteSection: View {
                         TextField("TV’s address, e.g. 192.168.1.40", text: $typedHost).autocorrectionDisabled()
                     }
                     LabeledContent("Remote for Every App") {
-                        Button(busy ? "Pairing…" : "Pair") { start(host) }.disabled(busy || host.isEmpty)
+                        Button(busy ? "Pairing…" : "Pair") { start(host) }
+                            #if os(tvOS)
+                            .disabled(host.isEmpty)
+                            #else
+                            .disabled(busy || host.isEmpty)
+                            #endif
                     }
                 }
             } footer: {
@@ -848,7 +896,14 @@ struct PairFoundTVView: View {
                     .textInputAutocapitalization(.never)
                     #endif
                     .onSubmit { pair(key) }
-                Button(busy ? "Pairing…" : "Pair") { pair(key) }.disabled(key.trimmingCharacters(in: .whitespaces).isEmpty || busy)
+                Button(busy ? "Pairing…" : "Pair") { pair(key) }
+                    // (Apple TV: a press while one is under way is ignored instead, as a button that's turned off
+                    // loses the focus, which jumped away from it.)
+                    #if os(tvOS)
+                    .disabled(key.trimmingCharacters(in: .whitespaces).isEmpty)
+                    #else
+                    .disabled(key.trimmingCharacters(in: .whitespaces).isEmpty || busy)
+                    #endif
                 if let note { Text(note).font(.footnote).foregroundStyle(Palette.attention) }
             } footer: {
                 #if os(iOS)

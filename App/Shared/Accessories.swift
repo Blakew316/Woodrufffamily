@@ -291,7 +291,7 @@ struct DeviceDetailView: View {
             .toolbar {
                 if inSheet { ToolbarItem(placement: .cancellationAction) { Button(role: .close) { dismiss() } } }
             }
-            .refreshable { await reread(d) }
+            .refreshable { await reread(d, asked: true) }
             // Read afresh as its page opens (as an appliance's and the thermostat's already are): a change made
             // elsewhere that never arrived otherwise stayed until the app was left and opened again.
             .task(id: d.id) { await reread(d) }
@@ -303,14 +303,15 @@ struct DeviceDetailView: View {
         }
     }
 
-    /// Pull down on a device's page: it's asked again.
-    private func reread(_ d: HomeDevice) async {
+    /// Pull down on a device's page: it's asked again. [asked]: someone pulled (SmartThings then reads it again after
+    /// five seconds, not the thirty its page's own reads wait).
+    private func reread(_ d: HomeDevice, asked: Bool = false) async {
         #if os(iOS) || os(tvOS)
         if d.source == "home" { HomeKitLights.shared.refresh(device: d.id) }
         #else
         if d.source == "home" { HomeBridgeClient.shared.refresh(device: d.id) }
         #endif
-        if d.source == "smartthings" { await SmartThings.shared.refresh(device: d.id) }
+        if d.source == "smartthings" { await SmartThings.shared.refresh(device: d.id, asked: asked) }
         if d.source == "dreo" { await Dreo.shared.refresh(full: false) }
     }
 
@@ -390,7 +391,7 @@ struct DevicesListView: View {
                 if let problem = store.homeProblem { Text(problem).font(.footnote).foregroundStyle(Palette.attention) }
                 if store.all.isEmpty { Text("No devices yet.").foregroundStyle(.secondary) }
                 ForEach(store.all) { d in
-                    PageLink(d.name) { DeviceDetailView(deviceID: d.id) } label: {
+                    PageLink(d.name, named: true) { DeviceDetailView(deviceID: d.id) } label: {
                         IconRow(symbol: "", color: .clear, title: d.name, subtitle: "\(d.sourceName) · \(d.reachable ? d.status : "Not Responding")",
                                 value: roomOf[d.id])
                     }
