@@ -65,6 +65,21 @@ struct WatchView: View {
     // iPad: whether the top bar has room for this page's controls at its two ends (`PadBar`).
     @Environment(\.tabBarPlacement) private var tabs
     @Environment(\.windowWidth) private var windowWidth
+    @Environment(\.verticalSizeClass) private var heightClass
+    /// The size of the type on the banner's buttons, as the banner has it (`Billboard`).
+    @ScaledMetric(relativeTo: .subheadline) private var buttonType: CGFloat = 15
+    #endif
+
+    #if !os(tvOS)
+    /// An iPhone on its side with Movies | TV Shows over the banner (a Max has it in its bar): the size of the type on
+    /// the banner's buttons, for the room its words need there (`WatchMetrics`). Nil anywhere else.
+    private var sideways: CGFloat? {
+        #if os(iOS)
+        return sizeClass != .regular && heightClass == .compact ? buttonType : nil
+        #else
+        return nil
+        #endif
+    }
     #endif
 
     /// Posters sized so each row fills the page: on the Mac and iPad about 150 points each, as many as fit; 112 on
@@ -121,7 +136,7 @@ struct WatchView: View {
         .modifier(WatchScrollReader())
         #else
         // The Apple TV's shape: under the bars at the page's top, its size known to everything on it (`WatchPageShape`).
-        .modifier(WatchPageShape(metrics: $metrics))
+        .modifier(WatchPageShape(metrics: $metrics, sideways: sideways))
         #endif
         .scrollIndicators(.hidden)
         // Pulled down: the rows read again too (otherwise at most every ten minutes), the Drive library's folders first,
@@ -193,6 +208,7 @@ struct WatchView: View {
             TitleSheet(id: ref.id).zoomDestination(ref.id, zoom)
             #endif
         }
+        .closesWhenPageAsked { openTitle = nil }
         .environment(\.openTitle, OpenTitleAction(page: "watch") { openTitle = $0 })
         #if os(tvOS)
         // The title page open on this library, kept: after an update (the app closed and opened again by the Mac
@@ -354,12 +370,12 @@ struct WatchView: View {
         let featured = worked.featured.isEmpty ? (shown?.featured ?? []).filter { ($0.kind == "show") == (place == "shows") } : worked.featured
         // The first row is Continue Watching's stills when there's anything in it (less what was just taken off it
         // here), else a row of posters, which is taller and so starts higher.
-        let rowsTop = m.rowsTop(stills: watching.contains(where: { !removed.contains($0.key) }))
+        let rowsTop = m.rowsTop(stills: watching.contains(where: { !removed.contains($0.key) }), sideways: sideways)
         // How far the page has to move before the banner has faded away.
         let fade = max(300, m.height * 0.6)
         ZStack(alignment: .top) {
             if m.width > 0, shown != nil, !featured.isEmpty {
-                Billboard(titles: featured, page: $page, client: client, metrics: m, rowsTop: rowsTop,
+                Billboard(titles: featured, page: $page, client: client, metrics: m, rowsTop: rowsTop, sideways: sideways,
                           paused: openTitle != nil || !bannerShows)
                     .id(place)
                     // Fading out as the page moves down to the rows (and back in on the way up), as the Apple TV's.
@@ -872,10 +888,37 @@ struct WatchMetrics: Equatable, Sendable {
     var banner: CGFloat { height + bottom }
     /// Where the first row starts, from the top of the page: far enough up that all of it shows above the page's
     /// foot (a row of wide stills, or the taller row of posters), and never above the page's middle.
-    func rowsTop(stills: Bool) -> CGFloat {
+    /// [sideways]: an iPhone on its side (`WatchView.sideways`), which is too short for that: the banner's words ran up
+    /// across Movies | TV Shows and under the title bar. There it starts lower, by just what they need, but never so
+    /// low that its heading is off the page.
+    func rowsTop(stills: Bool, sideways: CGFloat? = nil) -> CGFloat {
         let picture = stills ? still * 9 / 16 : poster * 1.5
         let row = heading * 1.25 + headingGap + picture + 8 + tileWords
-        return max((height * 0.4).rounded(), (height - row - 14).rounded())
+        let usual = max((height * 0.4).rounded(), (height - row - 14).rounded())
+        guard let sideways, width > height else { return usual }
+        return max(usual, min(lowest, clearOfWords(sideways, withStory: storyFits(sideways: sideways))))
+    }
+
+    /// Whether the banner has room for a title's story: everywhere but on an iPhone on its side that's too short for it
+    /// (what's playing over its tab bar, say), where the name, the line about it and the buttons go first.
+    func storyFits(sideways: CGFloat?) -> Bool {
+        guard let sideways, width > height else { return true }
+        return clearOfWords(sideways, withStory: true) <= lowest
+    }
+
+    /// The lowest the first row can start with its heading still on the page.
+    private var lowest: CGFloat { (height - heading * 1.25).rounded(.down) }
+
+    /// Where the first row starts for the banner's words and buttons to show whole between Movies | TV Shows (32 points
+    /// tall) and it, spaced as the banner has them (`Billboard`), the name on one line. [button]: their type's size.
+    private func clearOfWords(_ button: CGFloat, withStory: Bool) -> CGFloat {
+        let grow = min(1.7, max(1, line / 13))
+        var words = name * 1.2 + max(3, (name * 0.1).rounded()) + line * 1.2
+        if withStory { words += max(8, (name * 0.26).rounded()) + story * 2.4 + (story * 0.18).rounded() }
+        words += max(14, (name * 0.38).rounded())
+        words += (button * grow).rounded() * 1.2 + (10 * grow).rounded() * 2
+        let picker = max(top, 59) + 8 + 32
+        return (picker + 8 + words + max(16, (heading * 0.9).rounded())).rounded(.up)
     }
 }
 
@@ -896,6 +939,8 @@ extension EnvironmentValues {
 /// blues, whatever the device's own appearance: the banner's shade and the rows over its foot are drawn for that.
 private struct WatchPageShape: ViewModifier {
     @Binding var metrics: WatchMetrics
+    /// An iPhone on its side (`WatchView.sideways`).
+    var sideways: CGFloat?
     /// The page's height without the bars at its top (what's left under them).
     @State private var under: CGFloat = 0
     #if os(iOS)
@@ -906,7 +951,7 @@ private struct WatchPageShape: ViewModifier {
     func body(content: Content) -> some View {
         #if os(iOS)
         // How far the page moves before its first row reaches the bars at its top.
-        let reach = max(60, metrics.rowsTop(stills: false) - metrics.top - 12)
+        let reach = max(60, metrics.rowsTop(stills: false, sideways: sideways) - metrics.top - 12)
         #endif
         return content
             #if os(iOS)
@@ -1037,6 +1082,8 @@ struct Billboard: View {
     /// the page. The banner's words and buttons sit just above it.
     var metrics = WatchMetrics()
     var rowsTop: CGFloat = 0
+    /// An iPhone on its side (`WatchView.sideways`): the name on one line, and the story only where there's room.
+    var sideways: CGFloat?
     #endif
     /// A title's page is open over it, or the page has moved down until it faded away: it doesn't turn (nor fetch
     /// the next title's picture) until it shows again.
@@ -1390,14 +1437,14 @@ struct Billboard: View {
             Text(t.title)
                 .font(.system(size: m.name, weight: .heavy))
                 .foregroundStyle(.white)
-                .lineLimit(2)
+                .lineLimit(sideways == nil ? 2 : 1)
                 .minimumScaleFactor(0.6)
                 .shadow(color: .black.opacity(0.5), radius: 12)
             // What it is, close under its name (type that large has room of its own under it); then its story, which
             // looks as far under that as that does under the name, with a little more room between its two lines.
             Text(meta(t)).font(.system(size: m.line, weight: .semibold)).foregroundStyle(.white.opacity(0.9)).lineLimit(1)
                 .padding(.top, max(3, (m.name * 0.1).rounded()))
-            if let o = overviews[t.id], !o.isEmpty {
+            if m.storyFits(sideways: sideways), let o = overviews[t.id], !o.isEmpty {
                 Text(o)
                     .font(.system(size: m.story, weight: .medium))
                     .foregroundStyle(.white.opacity(0.9))
@@ -3098,6 +3145,7 @@ struct LibraryGrid: View {
         // And one played on a TV: what it plays started, paused or stopped (the TV saves where it got to).
         .background { PlayingWatcher { await reloadShown() } }
         .titleSheet(Binding(get: { openTitle.map { TitleRef(id: $0) } }, set: { openTitle = $0?.id })) { TitleSheet(id: $0.id) }
+        .closesWhenPageAsked { openTitle = nil }
         #if os(tvOS)
         .onChange(of: openTitle) { _, now in UserDefaults.standard.set(now, forKey: Self.keptTitleKey(place)) }
         .onAppear {
@@ -3292,6 +3340,7 @@ struct SearchPage: View {
             TitleSheet(id: ref.id)
             #endif
         }
+        .closesWhenPageAsked { openTitle = nil }
         .environment(\.openTitle, OpenTitleAction(page: "search") { openTitle = $0 })
         #if os(iOS)
         .environment(\.zoomNamespace, zoom)

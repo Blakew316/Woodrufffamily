@@ -1081,9 +1081,9 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
     private var nextUp: PlayAction?
     /// Next Episode is showing over the picture.
     private var offeringNext = false
+    #endif
     /// Hears a film play to its end (kept from the first film on, as `memoryWatch` is).
     private var endWatch: NSObjectProtocol?
-    #endif
 
     private static func titleItem(_ title: String) -> AVMetadataItem {
         let t = AVMutableMetadataItem()
@@ -1187,13 +1187,38 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
         p.seek(to: .zero)
         p.play()
     }
+    #endif
 
-    /// Apple TV: the film played to its end. The player closes, back to the page it was started from. Nothing is
-    /// marked here: closing keeps where it got to (`finish`), and a film that got to its end is marked watched by that.
+    /// The film played to its end. The player closes, back to the page it was started from. Nothing is marked here:
+    /// closing keeps where it got to (`finish`), and a film that got to its end is marked watched by that.
     private func playedToEnd(_ ended: AVPlayerItem?) {
-        guard let ended, ended === item, let c = controller, !c.isBeingDismissed,
-              let under = c.presentingViewController else { return }
-        under.dismiss(animated: true)
+        guard let ended, ended === item, let c = controller, !c.isBeingDismissed else { return }
+        #if os(iOS)
+        guard !inPictureInPicture, c.presentedViewController == nil, !comingUp(c) else { closeOnceClear(ended, c); return }
+        #endif
+        guard let under = c.presentingViewController else { return }
+        // (At once with the app put away, the film playing on another screen: there's no one to see it slide.)
+        under.dismiss(animated: UIApplication.shared.applicationState != .background)
+    }
+
+    #if os(iOS)
+    /// The film got to its end where its player can't close yet: in picture in picture (its small window stays, on the
+    /// last frame, for whoever is watching to close), under something up over it (a camera opened from an alert would
+    /// go with it), or still on its way up. It closes once it's back on the screen with nothing over it, unless
+    /// someone has gone back in the film or played it again meanwhile.
+    private func closeOnceClear(_ ended: AVPlayerItem, _ c: PlayerController) {
+        // (Nothing of it is left for the app's own player to go on with once it's back.)
+        owedToOwnPlayer = false
+        Task { @MainActor [weak self, weak c] in
+            while true {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard let self, let c, self.controller === c, self.item === ended, let p = self.player, p.rate == 0,
+                      p.currentTime().seconds >= ended.duration.seconds - 1 else { return }
+                if self.inPictureInPicture || c.presentedViewController != nil || self.comingUp(c) { continue }
+                self.playedToEnd(ended)
+                return
+            }
+        }
     }
     #endif
 
@@ -1283,9 +1308,8 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
                 MainActor.assumeIsolated { self?.putAway() }
             }
         }
-        #if os(tvOS)
-        // Apple TV: a film that plays to its end closes the player (it stayed on its last frame). Heard for every
-        // item, since the one playing can change mid-film; `playedToEnd` acts only on the one playing now.
+        // A film that plays to its end closes the player (it stayed on its last frame). Heard for every item, since the
+        // one playing can change mid-film; `playedToEnd` acts only on the one playing now.
         if endWatch == nil {
             endWatch = NotificationCenter.default.addObserver(forName: Notification.Name.AVPlayerItemDidPlayToEndTime,
                                                               object: nil, queue: .main) { [weak self] note in
@@ -1293,7 +1317,6 @@ final class NativePlayer: NSObject, AVPlayerViewControllerDelegate {
                 MainActor.assumeIsolated { self?.playedToEnd(ended) }
             }
         }
-        #endif
 
         PhonePlayback.quickStart(item)
 
@@ -2533,6 +2556,8 @@ final class MacPlayer: NSObject, NSWindowDelegate, AVPlayerViewDelegate, AVPlaye
     private var rateWatch: NSObjectProtocol?
     /// Hears an item give up before its end.
     private var gaveUpWatch: NSObjectProtocol?
+    /// Hears the film play to its end.
+    private var endWatch: NSObjectProtocol?
     /// Tells a film that has frozen from one that's waiting for more of itself (`FilmFreeze`), looked at once a
     /// second from the film's start to its close (`look`). Apple's player can stop for good with the film still up
     /// and nothing said, as it did on an iPad; on a Mac nothing would have noticed.
@@ -2648,7 +2673,7 @@ final class MacPlayer: NSObject, NSWindowDelegate, AVPlayerViewDelegate, AVPlaye
     }
 
     /// Hears [item] stop to wait for more of itself (written in the Macs' log with what the stream was waiting for),
-    /// and give up before the film's end (the player stops by itself then, its item still open).
+    /// give up before the film's end (the player stops by itself then, its item still open), and play to its end.
     private func watchStalls(_ item: AVPlayerItem, _ p: AVPlayer, _ play: PhonePlay) {
         if let w = stallWatch { NotificationCenter.default.removeObserver(w) }
         stallWatch = NotificationCenter.default.addObserver(forName: Notification.Name.AVPlayerItemPlaybackStalled, object: item,
@@ -2679,6 +2704,49 @@ final class MacPlayer: NSObject, NSWindowDelegate, AVPlayerViewDelegate, AVPlaye
                 Diagnostics.shared.notePlayback("\(play.title): the player gave up at \(PhonePlayback.clock(p.currentTime().seconds)), before the film’s end (\(PlayCrumb.trail(error)))")
             }
         }
+        if let w = endWatch { NotificationCenter.default.removeObserver(w) }
+        endWatch = NotificationCenter.default.addObserver(forName: Notification.Name.AVPlayerItemDidPlayToEndTime, object: item,
+                                                          queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.player === p, self.begun else { return }
+                self.playedToEnd(p)
+            }
+        }
+    }
+
+    /// The film played to its end: its window closes, as the app's own player's does (it stayed on its last frame).
+    /// Closed as by its own button: where it got to is kept (`letGo`), and a film that got to its end is marked
+    /// watched by that.
+    ///
+    /// Not while Apple's picture is in a window of the system's instead (`giveWindow`), which could be left behind with
+    /// nothing in it. From the player's own full screen the picture is asked back first; in picture in picture the
+    /// small window stays, on the last frame, for whoever is watching to close. The film's window closes once the
+    /// picture is back in it (and no alert over it waits for an answer), unless someone has gone back in the film or
+    /// played it again meanwhile.
+    private func playedToEnd(_ p: AVPlayer) {
+        guard let item = p.currentItem else { return }
+        guard pictureAway || window?.attachedSheet != nil else { window?.close(); return }
+        if !applePicture, let full = appleView?.window, full !== window, full.styleMask.contains(.fullScreen),
+           full.attachedSheet == nil {
+            full.toggleFullScreen(nil)
+        }
+        Task { @MainActor [weak self] in
+            while true {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard let self, self.player === p, p.currentItem === item, p.rate == 0,
+                      p.currentTime().seconds >= item.duration.seconds - 1 else { return }
+                if self.pictureAway || self.window?.attachedSheet != nil { continue }
+                self.window?.close()
+                return
+            }
+        }
+    }
+
+    /// Apple's picture is in a window of the system's, not the film's own: in picture in picture, or in full screen
+    /// from the player's own button.
+    private var pictureAway: Bool {
+        guard let w = window else { return false }
+        return applePicture || appleView?.window !== w || (appleFullScreen && !w.styleMask.contains(.fullScreen))
     }
 
     /// Requests Apple's player has made from two places far apart while the film played. Not those an item makes as
@@ -3343,6 +3411,8 @@ final class MacPlayer: NSObject, NSWindowDelegate, AVPlayerViewDelegate, AVPlaye
         rateWatch = nil
         if let w = gaveUpWatch { NotificationCenter.default.removeObserver(w) }
         gaveUpWatch = nil
+        if let w = endWatch { NotificationCenter.default.removeObserver(w) }
+        endWatch = nil
         stoppedItself = false
         pausedBySomeone = false
         if let t = ticker { player?.removeTimeObserver(t) }

@@ -72,6 +72,7 @@ struct TVDetailView: View {
             }
             .sheet(item: Binding(get: { signIn.map { SignInGrant(grant: $0) } }, set: { signIn = $0?.grant }),
                    onDismiss: { Task { await fleet.loadHealth(tv) } }) { SignInSheet(grant: $0.grant, tv: tv).macResizable() }
+            .closesWhenPageAsked { showScreen = false; signIn = nil }
             #if os(tvOS)
             // "Open the Remote" on Apple TV: the TV's small remote, as its tile on Home opens it (a panel in the middle
             // of the screen, and a key that can't reach the TV says so over it).
@@ -929,6 +930,7 @@ struct PairFoundTVView: View {
                 scanner.toolbar { ToolbarItem(placement: .cancellationAction) { Button(role: .close) { scanning = false } } }
             }
         }
+        .closesWhenPageAsked { scanning = false }
         #endif
     }
 

@@ -20,7 +20,7 @@ struct SpeakerDetailView: View {
             ScrollView {
                 VStack(spacing: 16) {
                     nowPlaying(r)
-                    if r.parts.count > 1 { SurroundCard(room: r, sound: $sound).disabled(r.isOffline) }
+                    if r.parts.count > 1 { SurroundCard(room: r, sound: $sound).disabled(r.isOffline).environment(\.inSheet, inSheet) }
                     if loaded && !r.isOffline { SoundCard(room: r, sound: $sound) }
                     GroupCard(room: r)
                     NameRoomCard(id: r.id, current: r.name, original: r.zone)
@@ -347,6 +347,7 @@ struct SurroundCard: View {
         .sheet(item: $picked) { p in
             partInfo(p).presentationDetents([.height(220)])
         }
+        .closesWhenPageAsked { picked = nil }
         #endif
     }
 

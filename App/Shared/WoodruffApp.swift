@@ -127,6 +127,8 @@ struct WoodruffApp: App {
         SceneHook.run = { id in _ = await SceneRunner.run(id: id) }
         ControlHook.lights = { on in await ControlActions.lights(on) }
         ControlHook.sonosVolume = { up in await ControlActions.sonosVolume(up: up) }
+        // Control Center's Remote and Woodruff buttons open a page: a sheet open over it closes.
+        ControlHook.pageAsked = { PageAsked.shared.ask() }
         // The Lock Screen's and the widgets' play and pause bring the Lock Screen player and the widgets up to date
         // through this (`TVIntentActions.updateActivity`). A button can start the app in the background, with no
         // window, where the window's start below never runs: set now, or that TV paused while both still showed it
@@ -294,6 +296,9 @@ struct WoodruffApp: App {
                         return
                     }
                     if url.scheme == "woodruff" && url.host == "home" {   // an appliance's Live Activity
+                        #if os(iOS)
+                        PageAsked.shared.ask()
+                        #endif
                         UserDefaults.standard.set("home", forKey: "section")
                         return
                     }
@@ -316,6 +321,10 @@ struct WoodruffApp: App {
                                 CameraStreams.shared.openFromAlert(id)
                             }
                         }
+                        #if os(iOS)
+                        // After the camera's asked for: a sheet it opens over closes once the camera has (`PageAsked`).
+                        PageAsked.shared.ask()
+                        #endif
                         return
                     }
                     if url.scheme == "woodruff" && url.host == "remote" {
@@ -336,6 +345,7 @@ struct WoodruffApp: App {
                         #if os(macOS)
                         fleet.remotePanel = true
                         #else
+                        PageAsked.shared.ask()
                         UserDefaults.standard.set("remote", forKey: "section")
                         #endif
                     } else if let local = pairingLinkIsLocal(url) {
@@ -359,6 +369,7 @@ struct WoodruffApp: App {
                     MainWindowOpener.front()
                     fleet.remotePanel = true
                     #else
+                    PageAsked.shared.ask()
                     UserDefaults.standard.set("remote", forKey: "section")
                     #endif
                 }
@@ -577,7 +588,76 @@ final class PhoneSearch {
     static let shared = PhoneSearch()
     var query = ""
 }
+
+/// One of the pages asked for from outside the app (a tapped TV alert, Open Remote, a widget's link, Handoff, Siri):
+/// each page with a sheet open over it hears, and closes it (`closesWhenPageAsked`). It stayed up over the page asked
+/// for, so the tap seemed to do nothing. (The page's own state is what holds it open, which nothing else can reach.)
+@Observable @MainActor
+final class PageAsked {
+    static let shared = PageAsked()
+    /// One more each time it's asked.
+    private(set) var count = 0
+    /// Waiting for what's over the pages to go.
+    @ObservationIgnored private var waiting = false
+
+    /// A film or a camera that's open is shown over the topmost screen, a sheet too: closing the sheet under it would
+    /// take it down. The page asked for is chosen under it as ever, and the sheet closes once it has gone.
+    func ask() {
+        guard covered else { count += 1; return }
+        guard !waiting else { return }
+        waiting = true
+        Task { @MainActor in
+            while self.covered { try? await Task.sleep(nanoseconds: 250_000_000) }
+            self.waiting = false
+            self.count += 1
+        }
+    }
+
+    /// A film or a camera is over the pages (or a camera is on its way), or a screen is on its way up or down.
+    private var covered: Bool {
+        let cameras = CameraStreams.shared
+        if cameras.requested != nil || cameras.opening != nil || cameras.expanded != nil { return true }
+        guard let top = NativePlayer.top() else { return false }
+        if top.presentedViewController != nil || top.isBeingPresented || top.transitionCoordinator != nil { return true }
+        var screen: UIViewController? = top
+        while let s = screen {
+            if s is PlayerController || s is PhoneFilmScreen || s is ReplayClipController || s is UIHostingController<CameraLiveView> { return true }
+            screen = s.presentingViewController
+        }
+        return false
+    }
+}
 #endif
+
+private struct InSheetKey: EnvironmentKey { static let defaultValue = false }
+extension EnvironmentValues {
+    /// A page that's also shown in a sheet is in one: a sheet of its own goes with that one (`closesWhenPageAsked`).
+    var inSheet: Bool {
+        get { self[InSheetKey.self] }
+        set { self[InSheetKey.self] = newValue }
+    }
+}
+
+private struct ClosesWhenPageAsked: ViewModifier {
+    var close: () -> Void
+    #if os(iOS)
+    @Environment(\.inSheet) private var inSheet
+    #endif
+
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        content.onChange(of: PageAsked.shared.count) { _, _ in if !inSheet { close() } }
+        #else
+        content
+        #endif
+    }
+}
+
+extension View {
+    /// iPhone and iPad: for a page with a sheet over it, beside the sheet. [close] lets go of what holds the sheet open,
+    /// as its own Close does, when a page is asked for from outside the app (`PageAsked`).
+    func closesWhenPageAsked(_ close: @escaping () -> Void) -> some View { modifier(ClosesWhenPageAsked(close: close)) }
+}
 
 /// The phone page's five sections.
 enum AppSection: String, CaseIterable, Identifiable, Hashable {
@@ -705,6 +785,8 @@ struct RootView: View {
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
+        // (The iPad's popover too: the same state.)
+        .closesWhenPageAsked { ThermostatUI.shared.open = false }
         #endif
         #if os(iOS)
         // iPhone and iPad: opened from the topmost screen, so it comes up over a sheet or the film player too

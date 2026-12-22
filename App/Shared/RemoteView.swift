@@ -24,6 +24,8 @@ struct RemoteView: View {
         guard let id = pairingAgain?.id else { return false }
         return fleet.tv(id)?.online == true
     }
+    /// The keyboard is in the remote (`handleKey`).
+    @FocusState private var keysFocused: Bool
     #endif
 
     private var tv: FleetTV? { fleet.selected }
@@ -226,9 +228,11 @@ struct RemoteView: View {
                 PairFoundTVView(tv: tv)
                     .toolbar { ToolbarItem(placement: .cancellationAction) { Button(role: .close) { pairingAgain = nil } } }
             }
+            .environment(\.inSheet, true)
             .sheetBanner()
             .macResizable(width: 480, height: 460)
         }
+        .closesWhenPageAsked { typing = false; nowPlaying = false; pairingAgain = nil }
         #if os(macOS)
         // Paired: the sheet closes. It shows the TV as it was when it opened, so it went on saying its key had
         // changed, with Pair ready to press again. Once the TV answers, not once it's no longer turned down: one
@@ -253,7 +257,12 @@ struct RemoteView: View {
         .navigationTitle("Remote")
         .focusable()
         .focusEffectDisabled()
+        .focused($keysFocused)
         .onKeyPress { press in handleKey(press) }
+        // The pages beside the sidebar's remote leave Esc to it while the keyboard is in it (`Fleet.remoteHasKeys`).
+        .onAppear { if embedded { fleet.remoteFocused = keysFocused } }
+        .onChange(of: keysFocused) { _, on in if embedded { fleet.remoteFocused = on } }
+        .onDisappear { if embedded { fleet.remoteFocused = false } }
         #elseif os(iOS)
         // iPad with a keyboard: the arrows, Return, Esc and Space drive the remote, as the Mac's keyboard does.
         .focusable(Self.takesKeys)

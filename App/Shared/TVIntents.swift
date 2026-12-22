@@ -135,6 +135,9 @@ struct OpenWoodruffRemoteIntent: AppIntent {
         // (as an alert's Remote button does).
         MainWindowOpener.show()
         #else
+        #if os(iOS)
+        PageAsked.shared.ask()
+        #endif
         UserDefaults.standard.set("remote", forKey: "section")
         #endif
         return .result()

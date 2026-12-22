@@ -473,6 +473,7 @@ struct TVsView: View {
             .frame(minWidth: 520, idealWidth: 520, maxWidth: .infinity, minHeight: 600, idealHeight: 600, maxHeight: .infinity)
             #endif
         }
+        .closesWhenPageAsked { pairing = false }
     }
 }
 
@@ -974,6 +975,7 @@ struct DriveView: View {
         .onChange(of: hub.s?.google?.clientId) { _, _ in fill() }
         // A finished sign-in shows here (and on Accounts) as soon as the sheet closes.
         .sheet(isPresented: $signIn, onDismiss: { Task { await hub.load(fleet.hubClient()) } }) { HubSignIn(grant: "drive") }
+        .closesWhenPageAsked { signIn = false }
     }
 
     private func fill() { if clientID.isEmpty { clientID = hub.s?.google?.clientId ?? "" } }
@@ -1052,6 +1054,7 @@ struct CamerasView: View {
         .onChange(of: hub.s?.nest?.project) { _, _ in fill() }
         .onChange(of: hub.s?.nest?.doorbell) { _, _ in fill() }
         .sheet(isPresented: $signIn, onDismiss: { Task { await hub.load(fleet.hubClient()) } }) { HubSignIn(grant: "cameras") }
+        .closesWhenPageAsked { signIn = false }
     }
 
     private func fill() {
@@ -1144,6 +1147,7 @@ struct MailView: View {
         .navigationTitle("Mail").inlineTitle()
         .task(id: pageHidden) { guard !pageHidden else { return }; await hub.follow(fleet) }
         .sheet(isPresented: $adding) { AddMailSheet(providers: hub.s?.providers ?? []) { if let s = $0 { hub.s = s } }.macResizable() }
+        .closesWhenPageAsked { adding = false }
     }
 
     private func remove(_ m: TVSettings.MailAccount) {

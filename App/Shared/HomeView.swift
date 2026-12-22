@@ -288,9 +288,9 @@ struct HomeView: View {
                     #if os(macOS)
                     .onExitCommand { close() }
                     // Esc closes it wherever the focus is (onExitCommand only hears it while something in it has focus);
-                    // a camera opened over it takes Esc first.
+                    // a camera opened over it takes Esc first, and with the keyboard in the remote Esc is the TV's Back.
                     .background {
-                        if CameraStreams.shared.full == nil {
+                        if CameraStreams.shared.full == nil && !fleet.remoteHasKeys {
                             Button("Close") { close() }.keyboardShortcut(.cancelAction).opacity(0).frame(width: 0, height: 0).accessibilityHidden(true)
                         }
                     }
@@ -338,6 +338,7 @@ struct HomeView: View {
         #endif
         .sheet(isPresented: Binding(get: { editing }, set: { layout.editing = $0 })) { EditHomeView().macResizable(width: 520, height: 720) }
         .sheet(item: Binding(get: { player.map { TitleRef(id: $0) } }, set: { playerTV = $0?.id })) { NowPlayingSheet(tvID: $0.id).sheetBanner().macResizable(width: 560, height: 780) }
+        .closesWhenPageAsked { layout.editing = false; playerTV = nil }
         #if os(tvOS)
         // Menu closes a TV's page opened over Home (and otherwise does what it always does).
         .onExitCommand(perform: exitAction)

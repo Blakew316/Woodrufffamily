@@ -26,8 +26,9 @@ Every feature request or bug fix ends with exactly one release:
 - GitHub keeps the code, the releases and the files. It isn't the family's test bench, and the owner isn't made to
   wait on it (his words, 21 December 2026, twice: "we're not waiting on that GitHub", "no testing there"). Run what
   `check` runs yourself before a `[release]` push (the script tests anywhere; `swift test` in `Packages/AlertRules`
-  where there's a Swift: Foundation only, silent, and a cloud session has none), and when GitHub is slow or refusing
-  jobs move `release` yourself (`git push origin <sha>:release`, a fast-forward): the Mac Studio builds at once. Its
+  where there's a Swift: Foundation only, silent; a cloud session can unpack swift.org's 6.0.3 for Ubuntu 24.04 in its
+  scratch folder, which runs them and `swiftc -parse` too), and when GitHub is slow or refusing jobs move `release`
+  yourself (`git push origin <sha>:release`, a fast-forward): the Mac Studio builds at once. Its
   jobs still run on every push. Hold nothing for them and bring them up only when one is red, with one exception he
   hasn't been asked to drop: the cameras' simulator check (Rules, below) is still read before a release that touches
   the cameras' views, since nothing else catches the black big view.

@@ -687,6 +687,7 @@ struct FilesView: View {
         .onChange(of: showHidden) { _, _ in rearrange() }
         #if os(iOS) || os(tvOS)
         .sheet(item: Binding(get: { saving.map { ShareItem(url: $0) } }, set: { saving = $0?.url })) { ShareSheet(items: [$0.url]) }
+        .closesWhenPageAsked { saving = nil }
         #endif
     }
 

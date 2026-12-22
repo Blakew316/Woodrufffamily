@@ -42,6 +42,7 @@ struct DevicesSection: View {
             .sheet(item: $open) { d in
                 NavigationStack { DeviceDetailView(deviceID: d.id, inSheet: true) }
             }
+            .closesWhenPageAsked { open = nil }
             #endif
         }
     }

@@ -631,12 +631,12 @@ struct DevicePopover: View {
 
 /// Esc goes back a page, on a page that used to be a sheet (a title in Watch, a TV's page from All Devices, Wi-Fi from
 /// Home), as it closed the sheet: wherever the focus is, but not while a camera fills the window (it takes Esc first)
-/// or the remote is out (there Esc is the TV's Back).
+/// or the keyboard is in the remote (there Esc is the TV's Back).
 struct MacEscBack: View {
     @Environment(Fleet.self) private var fleet
 
     var body: some View {
-        if CameraStreams.shared.full == nil && !fleet.remotePanel {
+        if CameraStreams.shared.full == nil && !fleet.remoteHasKeys {
             Button("Back") { MacNav.shared.pop() }
                 .keyboardShortcut(.cancelAction).opacity(0).frame(width: 0, height: 0).accessibilityHidden(true)
         }

@@ -152,6 +152,7 @@ struct AllDevicesView: View {
                     #endif
             }
                 #if os(iOS)
+                .environment(\.inSheet, true)
                 // iPhone and iPad: what it says back shows over it too (the screen's own alert can't while it's open).
                 // A sheet of its own that's open (Now Playing) shows it instead.
                 .sheetBanner(afterOwnSheets: true)
@@ -175,6 +176,7 @@ struct AllDevicesView: View {
                 // open, so the key seemed to do nothing).
                 .sheetBanner()
         }
+        .closesWhenPageAsked { openSpeaker = nil; openLight = nil; openDevice = nil; openTV = nil; miniTV = nil }
         #endif
         #if os(iOS)
         // "Open the Remote" on a TV's page chooses the Remote tab: the page, a sheet over this one, closes with it.

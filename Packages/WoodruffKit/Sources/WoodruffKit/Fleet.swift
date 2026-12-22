@@ -190,6 +190,11 @@ public final class Fleet {
     }
     /// Mac: the remote's sidebar is out.
     public var remotePanel = false
+    /// Mac: the remote in the sidebar last said the keyboard is in it (`RemoteView` keeps it).
+    public var remoteFocused = false
+    /// Mac: the keyboard is in the remote: Esc is the TV's Back, and closes no page beside it. Never with the sidebar
+    /// away, whatever the remote last said.
+    public var remoteHasKeys: Bool { remotePanel && remoteFocused }
     /// Mac: this is the Mac Studio (the updater's hub), told once as the app starts. It sees to an LG TV that has just
     /// come on at once; any other Mac gives it two minutes first (`lookForLGJustOn`).
     @ObservationIgnored public var isUpdaterHub = false

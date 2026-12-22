@@ -214,6 +214,7 @@ struct OpenRemoteIntent: AppIntent {
     static let title: LocalizedStringResource = "Open the Woodruff Remote"
     static let openAppWhenRun: Bool = true
     @MainActor func perform() async throws -> some IntentResult {
+        ControlHook.pageAsked?()
         UserDefaults.standard.set("remote", forKey: "section")
         return .result()
     }
@@ -223,6 +224,7 @@ struct OpenHomeIntent: AppIntent {
     static let title: LocalizedStringResource = "Open Woodruff"
     static let openAppWhenRun: Bool = true
     @MainActor func perform() async throws -> some IntentResult {
+        ControlHook.pageAsked?()
         UserDefaults.standard.set("home", forKey: "section")
         return .result()
     }
@@ -292,6 +294,8 @@ struct SonosVolumeControlIntent: LiveActivityIntent {
 enum ControlHook {
     @MainActor static var lights: ((Bool) async -> Void)?
     @MainActor static var sonosVolume: ((Bool) async -> Void)?
+    /// A button opens one of the app's pages: a sheet open over it closes.
+    @MainActor static var pageAsked: (@MainActor () -> Void)?
 }
 
 enum SceneHook {

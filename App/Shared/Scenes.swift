@@ -32,14 +32,38 @@ final class SceneStore {
 
     private(set) var scenes: [HomeScene]
 
+    /// The two scenes a new install starts with.
+    static let builtIn = [
+        HomeScene(id: HomeScene.movieNight, name: "Movie Night", lights: ["Living Room": 15]),
+        HomeScene(id: HomeScene.bedtime, name: "Bedtime", allTVsOff: true, lights: ["": 0], pauseSonos: true),
+    ]
+
     private init() {
-        scenes = Saved.load("scenes", as: [HomeScene].self) ?? [
-            HomeScene(id: HomeScene.movieNight, name: "Movie Night", lights: ["Living Room": 15]),
-            HomeScene(id: HomeScene.bedtime, name: "Bedtime", allTVsOff: true, lights: ["": 0], pauseSonos: true),
-        ]
+        scenes = Saved.load("scenes", as: [HomeScene].self) ?? SceneStore.builtIn
     }
 
     func scene(_ id: String) -> HomeScene? { scenes.first { $0.id == id } }
+
+    /// Puts [builtIn] (one of the two, deleted since) back as a new install has it: Movie Night with the living room's
+    /// TV, now or once that TV is known (`fillDefaults`). Already here, it's left as it is.
+    func putBack(_ builtIn: HomeScene) {
+        guard scene(builtIn.id) == nil else { return }
+        // The button can have started Woodruff just now, where the settings sync isn't running. It takes its starting
+        // point first (safe to do again), so the scene counts as put back here: taken after it, the family's copy, which
+        // still has it as deleted, took it away again.
+        if !Demo.isOn {
+            #if os(macOS)
+            MacPairingBackup.attach(Fleet.shared)   // before the sync's starting point, as at launch
+            #endif
+            SettingsSync.shared.prepare(Fleet.shared)
+        }
+        save(builtIn)
+        if builtIn.id == HomeScene.movieNight {
+            UserDefaults.standard.set(false, forKey: "scenes.filled")
+            fillDefaults()
+        }
+        if !Demo.isOn { Task { await SettingsSync.shared.syncNow() } }
+    }
 
     /// The scenes came from another device.
     func reload() {
@@ -100,16 +124,21 @@ enum SceneRunner {
     /// Runs the scene with [id] (Control Center's buttons). What didn't work; empty when everything did.
     @discardableResult
     static func run(id: String) async -> [String] {
-        let store = SceneStore.shared
-        var found = store.scene(id)
-        // Control Center's two buttons and the widget's carry the built-in ids. One of those scenes deleted and made
-        // again has an id of its own: the scene of the button's name is the one run.
-        let builtIn: [String: String] = [HomeScene.movieNight: "Movie Night", HomeScene.bedtime: "Bedtime"]
-        if found == nil, let name = builtIn[id] {
-            found = store.scenes.first(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame })
-        }
-        guard let s = found else { return ["That scene isn’t here any more."] }
+        guard let s = scene(for: id) else { return ["That scene isn’t here any more."] }
         return await run(s)
+    }
+
+    /// The scene [id] stands for. Control Center's two buttons and the widget's carry the built-in ids, and so does a
+    /// shortcut made with one of those scenes. One of them deleted and made again has an id of its own: the scene of
+    /// its name is the one meant. With none of its name either, the built-in one is put back, in Scenes again to
+    /// change or delete (the button was still there, and did nothing).
+    static func scene(for id: String) -> HomeScene? {
+        let store = SceneStore.shared
+        if let s = store.scene(id) { return s }
+        guard let builtIn = SceneStore.builtIn.first(where: { $0.id == id }) else { return nil }
+        if let s = store.scenes.first(where: { $0.name.caseInsensitiveCompare(builtIn.name) == .orderedSame }) { return s }
+        store.putBack(builtIn)
+        return store.scene(id)
     }
 
     /// Everything in [s] at once. What didn't work; empty when everything did.
@@ -315,6 +344,7 @@ struct ScenesStrip: View {
                     .frame(minWidth: 460, minHeight: 560)
                     #endif
             }
+            .closesWhenPageAsked { editing = nil }
         }
     }
 
@@ -372,6 +402,7 @@ struct ScenesSettingsView: View {
                 .frame(minWidth: 460, minHeight: 560)
                 #endif
         }
+        .closesWhenPageAsked { adding = nil }
         .onAppear { store.fillDefaults() }
     }
 }
@@ -534,7 +565,10 @@ struct SceneEntity: AppEntity {
 
 struct SceneQuery: EntityQuery {
     @MainActor func entities(for identifiers: [String]) async throws -> [SceneEntity] {
-        SceneStore.shared.scenes.filter { identifiers.contains($0.id) }.map { SceneEntity(id: $0.id, name: $0.name) }
+        let store = SceneStore.shared
+        // A built-in scene deleted since is still found by its id: a shortcut made with it puts it back as it runs.
+        let deleted = SceneStore.builtIn.filter { store.scene($0.id) == nil }
+        return (store.scenes + deleted).filter { identifiers.contains($0.id) }.map { SceneEntity(id: $0.id, name: $0.name) }
     }
     @MainActor func suggestedEntities() async throws -> [SceneEntity] {
         SceneStore.shared.scenes.map { SceneEntity(id: $0.id, name: $0.name) }
@@ -547,7 +581,7 @@ struct RunSceneIntent: AppIntent {
     @Parameter(title: "Scene") var scene: SceneEntity
 
     @MainActor func perform() async throws -> some IntentResult & ProvidesDialog {
-        guard let s = SceneStore.shared.scene(scene.id) else { return .result(dialog: "I can’t find \(scene.name).") }
+        guard let s = SceneRunner.scene(for: scene.id) else { return .result(dialog: "I can’t find \(scene.name).") }
         let problems = await SceneRunner.run(s)
         return .result(dialog: "\(problems.isEmpty ? "\(s.name) is set." : problems.joined(separator: " "))")
     }

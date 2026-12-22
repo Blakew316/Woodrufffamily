@@ -41,6 +41,7 @@ struct SpeakersSection: View {
                 NavigationStack { SpeakerDetailView(speakerID: r.id, inSheet: true) }
                     .presentationBackground(.clear)
             }
+            .closesWhenPageAsked { open = nil }
             #endif
         }
     }
@@ -219,6 +220,7 @@ struct LightsSection: View {
             }
             #if !os(macOS)
             .sheet(item: $open) { l in LightSheet(lightID: l.id) }
+            .closesWhenPageAsked { open = nil }
             #endif
         }
     }

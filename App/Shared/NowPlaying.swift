@@ -264,6 +264,7 @@ struct TabViewNowPlaying: ViewModifier {
     func body(content: Content) -> some View {
         attach(content, playing: fleet.selected?.nowPlaying != nil)
             .sheet(isPresented: $open) { NowPlayingSheet().sheetBanner() }
+            .closesWhenPageAsked { open = false }
     }
 
     /// The accessory, there only while it has something to show:

@@ -456,6 +456,7 @@ struct HomeBoard: View, Equatable {
         }
         .sheet(item: $openLight) { l in LightSheet(lightID: l.id) }
         .sheet(item: $openDevice) { d in NavigationStack { DeviceDetailView(deviceID: d.id, inSheet: true) } }
+        .closesWhenPageAsked { openSpeaker = nil; openLight = nil; openDevice = nil }
         #endif
         .cameraPresenter($openCamera)
     }

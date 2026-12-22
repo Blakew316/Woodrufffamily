@@ -565,6 +565,7 @@ struct WifiSection: View {
             }
             #if !os(macOS)
             .sheet(isPresented: $open) { NavigationStack { WifiView(inSheet: true) } }
+            .closesWhenPageAsked { open = false }
             #endif
         }
     }

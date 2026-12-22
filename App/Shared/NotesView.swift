@@ -155,6 +155,8 @@ struct NoteEditor: View {
         .inlineTitle()
         // Something written: only Cancel or Done closes it (a swipe down lost what was being written).
         .interactiveDismissDisabled(title != note.title || text != note.body)
+        // The same when a page is asked for from outside the app: it closes, unless something's written.
+        .closesWhenPageAsked { if title == note.title && text == note.body { dismiss() } }
         .onAppear { title = note.title; text = note.body }
         .toolbar {
             ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }

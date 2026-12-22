@@ -413,6 +413,7 @@ struct WeatherPill: View {
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
             }
+            .closesWhenPageAsked { showing = false }
             #elseif os(tvOS)
             .sheet(isPresented: $showing) {
                 WeatherSheet()

@@ -203,6 +203,10 @@ final class NotificationHandler: NSObject, UNUserNotificationCenterDelegate, @un
                 // Its live picture starts connecting now, before the camera's view is up and ahead of anything else
                 // the app is starting.
                 CameraStreams.shared.openFromAlert(cameraID)
+                #if os(iOS)
+                // After the camera's asked for: a sheet it opens over closes once the camera has (`PageAsked`).
+                PageAsked.shared.ask()
+                #endif
                 #if os(macOS)
                 // The camera opens in Woodruff's window: bring it forward if it's tucked away in the Dock or hidden
                 // with the app. (Closed, the menu bar's icon opens a new one for it: `MenuBarIcon`.)
@@ -222,10 +226,14 @@ final class NotificationHandler: NSObject, UNUserNotificationCenterDelegate, @un
                 fleet.remotePanel = true
                 MainWindowOpener.show()
                 #else
+                PageAsked.shared.ask()
                 UserDefaults.standard.set("remote", forKey: "section")
                 #endif
             default:
                 if tvID != nil {
+                    #if os(iOS)
+                    PageAsked.shared.ask()
+                    #endif
                     // iPhone and iPad: Settings opens that TV's page (`SettingsView`). The Mac: Settings shows TVs,
                     // whichever of its pages was picked last (`MacSettingsView`).
                     UserDefaults.standard.set(tvID, forKey: "settingsTV")
